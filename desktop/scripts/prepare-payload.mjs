@@ -14,9 +14,8 @@ const desktop = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const root = path.dirname(desktop);
 const payload = path.join(desktop, 'payload');
 
-// Every non-node: import at the top of server.mjs, nothing else.
-// zod rides into the root tree as a transitive dep, so its version is
-// read from the installed copy when package.json doesn't pin it.
+// Every non-node: import at the top of server.mjs, nothing else. A
+// dependency package.json doesn't pin takes the installed copy's version.
 const SERVER_DEPS = [
   'express',
   'cors',
