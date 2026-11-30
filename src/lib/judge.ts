@@ -262,18 +262,34 @@ export function cleanForJudge<T>(v: T): T {
   return v;
 }
 
+/** A question set as every transport accepts it. The TypeSafe contract makes
+ *  a `noul` question's criteria optional, but some servers are stricter and
+ *  reject a noul that omits it, demanding `{"true": …, "false": …}`. Give
+ *  every noul question a plain true/false pair rather than let a stricter
+ *  server read as a broken configuration. */
+function withNoulCriteria(questions: Record<string, JudgeQuestion>): Record<string, JudgeQuestion> {
+  const out: Record<string, JudgeQuestion> = {};
+  for (const [id, q] of Object.entries(questions)) {
+    out[id] = q.type === 'noul' && !q.criteria
+      ? { ...q, criteria: { true: 'the state satisfies the instructions', false: 'it does not' } }
+      : q;
+  }
+  return out;
+}
+
 /** Ask the configured judge. Throws when none is configured or the call fails. */
 export async function judge(rawState: unknown, questions: Record<string, JudgeQuestion>, opts: { settings?: JudgeSettings; signal?: AbortSignal; timeoutMs?: number; force?: boolean } = {}): Promise<JudgeResult> {
   const s = opts.settings ?? judgeSettings();
   if (opts.force ? !judgeConfigured(s) : !judgeAvailable(s)) throw new Error('no judge configured');
   const state = cleanForJudge(rawState);
+  const qs = withNoulCriteria(questions);
   const t0 = Date.now();
   if (effectiveProvider(s) === 'llm') {
     // a chat model writing JSON needs longer than a judge endpoint, but not a background call's three minutes
-    const r = await llmJudge(state, questions, Math.max(opts.timeoutMs ?? 0, LLM_JUDGE_TIMEOUT_MS));
+    const r = await llmJudge(state, qs, Math.max(opts.timeoutMs ?? 0, LLM_JUDGE_TIMEOUT_MS));
     return { provider: 'llm', model: r.model, answers: r.answers, ms: Date.now() - t0, calibrated: false };
   }
-  const w = wireFor(s, state, questions);
+  const w = wireFor(s, state, qs);
   const signal = opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? JUDGE_TIMEOUT_MS);
   try {
     let res: Response;
