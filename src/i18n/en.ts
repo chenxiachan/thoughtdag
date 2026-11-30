@@ -820,6 +820,8 @@ export const en = {
   'judge.token': 'API token',
   'judge.url': 'Endpoint',
   'judge.urlHint': 'Anything that serves POST /v1/systemone, this machine included.',
+  'judge.model': 'Model ID',
+  'judge.modelHint': 'The model id your endpoint expects; leave empty for jev-latest.',
   'judge.openrouterStored': 'The OpenRouter key saved with your model providers is filled in; a change here affects the decision model only.',
   'judge.openrouterHint': 'Leave empty to use the OpenRouter key saved under model access. Billed per input token; output is free.',
   'judge.typesafeHint': 'Your TypeSafe key. Requests go through the local proxy.',

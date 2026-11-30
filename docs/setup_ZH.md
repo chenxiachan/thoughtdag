@@ -90,7 +90,7 @@ ThoughtDAG 会处理预设 endpoint、读取可用模型、保留你的选择，
 | OpenRouter | 模型接入里已有 OpenRouter 就不用填；否则填一个 OpenRouter key | 已保存的 key 会自动用上。模型 `typesafe/jev-1.13`。按输入 token 计费，一次判断不到一美分的零头。 |
 | TypeSafe | TypeSafe 的 API key | 官方接口；请求经本机代理。 |
 | Cloudflare Workers AI | 账户 ID 和有 Workers AI 权限的 token | 模型 `typesafe/jev`；经本机代理。 |
-| 自建 | 任何 `/v1/systemone` 服务的地址，key 可选 | Kev、Laya、Von 等开源复刻，跑在本机或局域网。 |
+| 自建 | 任何 `/v1/systemone` 服务的地址，key 与模型 ID 可选 | Kev、Laya、Von 等开源复刻，跑在本机或局域网；模型留空用 `jev-latest`。 |
 | 对话模型代答 | 不用填 | 用当前回答模型按 JSON 回答同样的问题。能用，但慢、花输出 token，数字是它的意见，不是校准过的概率。 |
 
 **测试**发一个极小的判断，报出模型、延迟和是否校准。六秒内没回应的判断会触发一分钟熔断：界面会说明，期间每个判断走规则。
