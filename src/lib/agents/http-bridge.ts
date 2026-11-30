@@ -17,7 +17,14 @@ export async function installAgentsHttpBridge(apiBase: string): Promise<boolean>
   } catch { return false; }
   const post = async <T,>(path: string, body: unknown): Promise<T> => {
     const r = await fetch(api + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(body ?? {}) });
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    // The status alone cannot say why a write was refused: an oversized canvas
+    // is a 413 and a rejected folder a 400, and the canvas shows only this
+    // message. Carry the host's own words so the toast explains the failure.
+    if (!r.ok) {
+      let detail = '';
+      try { detail = await r.text(); } catch { /* the status still says something */ }
+      throw new Error(`${path}: ${r.status}${detail ? ': ' + detail : ''}`);
+    }
     return r.json() as Promise<T>;
   };
   const listeners: ((p: { runId: string; event: Record<string, unknown> & { type: string } }) => void)[] = [];

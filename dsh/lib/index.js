@@ -116,6 +116,14 @@ function agentsHttp() {
 const MAX_BODY_BYTES = 32 * 1024
 // a compiled canvas context can be long; the write endpoints take up to this
 const MAX_WRITE_BODY_BYTES = 4 * 1024 * 1024
+// The canvas's whole state travels in ONE body: nodes, edges, the event log and
+// any attachment data URLs (a pasted screenshot is inline base64). A working
+// canvas passes 4 MiB the moment one image lands in it — 2026-11 an 11 MB state
+// turned every manual and automatic backup into a 400 that the canvas could not
+// explain. The backup file is written to the person's own folder, so this stays
+// a large-but-finite ceiling rather than a stream: 128 MiB is ~10x the biggest
+// state seen and still refuses a runaway body.
+const MAX_BACKUP_BODY_BYTES = 128 * 1024 * 1024
 // a model call carries the whole context the canvas compiled
 const MAX_CALL_BODY_BYTES = 24 * 1024 * 1024
 const MIME = {
@@ -151,7 +159,9 @@ async function readJson(req, limit = MAX_BODY_BYTES) {
   let length = 0
   for await (const chunk of req) {
     length += chunk.length
-    if (length > limit) throw new HttpError(413, 'request body too large')
+    // say the ceiling in the error: an oversized body on a write endpoint is
+    // otherwise indistinguishable from a malformed one at the canvas
+    if (length > limit) throw new HttpError(413, `request body too large: more than ${limit} bytes`)
     chunks.push(chunk)
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw new HttpError(400, 'request body is not valid JSON') }
@@ -1533,7 +1543,25 @@ export async function apply(ctx, config) {
       // The path rules live in runtime/backup-write.cjs so they can be tested
       // without a harness: scripts/test-backup-write.mjs.
       if (path === '/backup' && req.method === 'POST') {
-        const body = await readJson(req, MAX_WRITE_BODY_BYTES).catch(() => null)
+        // A parse failure used to be swallowed into null, so an oversized canvas
+        // (413) or a truncated body came back as the misleading 400 "dir must be
+        // an absolute path" — the canvas showed only "backup HTTP 400" and the
+        // automatic write failed into a console warning nobody sees. Keep the
+        // reason and its status instead: the canvas now shows what went wrong.
+        let body
+        try {
+          body = await readJson(req, MAX_BACKUP_BODY_BYTES)
+        } catch (error) {
+          if (error instanceof HttpError) {
+            return sendJson(res, error.status, {
+              error: error.status === 413
+                ? `the canvas is too large for one backup request (limit ${MAX_BACKUP_BODY_BYTES} bytes); the backup was not written`
+                : error.message,
+              limitBytes: MAX_BACKUP_BODY_BYTES,
+            })
+          }
+          return sendJson(res, 400, { error: 'backup body could not be read: ' + (error instanceof Error ? error.message : String(error)) })
+        }
         try {
           return sendJson(res, 200, { file: await writeBackup(body) })
         } catch (error) {

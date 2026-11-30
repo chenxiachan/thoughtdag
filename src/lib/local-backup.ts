@@ -127,7 +127,10 @@ function schedule(): void {
     if (!dirty) return;
     dirty = false;
     void backupActiveProject().catch((err) => {
-      console.warn('[thoughtdag] auto-backup write failed:', err);
+      // an automatic backup has no dialog to fail in: this line is the only
+      // trace, so it belongs in the host log (console.error), not a warning
+      // that the harness drops
+      console.error('[thoughtdag] auto-backup write failed:', err);
     });
   }, DEBOUNCE_MS);
 }
