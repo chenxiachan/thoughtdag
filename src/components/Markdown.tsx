@@ -1,5 +1,5 @@
 import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import ReactMarkdown, { type ExtraProps } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
@@ -7,7 +7,7 @@ import rehypeKatex from 'rehype-katex';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import type { Schema } from 'hast-util-sanitize';
-import type { Element, ElementContent } from 'hast';
+import type { Element, ElementContent, Root, RootContent } from 'hast';
 import type { PluggableList } from 'unified';
 import { Check, Code2, Copy, Workflow } from 'lucide-react';
 import { fuzzyHighlightRegex, proseClipper } from '../lib/highlight-match';
@@ -42,6 +42,13 @@ const SANITIZE_SCHEMA: Schema = {
   // footnote ids already carry mdast's own user-content- prefix; a second one would break their links
   clobberPrefix: '',
   tagNames: [...(defaultSchema.tagNames ?? []), 'mark'],
+  // a Windows image path ("D:\fig.png") reads as an unknown "d:" protocol
+  // and its src is dropped; localImageUrls() rewrites it to file: first, and
+  // only src may use that protocol (LocalImage reads images, never opens them)
+  protocols: {
+    ...defaultSchema.protocols,
+    src: [...(defaultSchema.protocols?.src ?? []), 'file'],
+  },
   attributes: {
     ...defaultSchema.attributes,
     // remark-math marks its code as language-math plus math-inline / math-display; KaTeX reads all three
@@ -50,7 +57,43 @@ const SANITIZE_SCHEMA: Schema = {
     mark: [['className', 'highlight-mark', 'explore-mark'], 'dataExploreTarget'],
   },
 };
-const REHYPE_PLUGINS: PluggableList = [rehypeRaw, [rehypeSanitize, SANITIZE_SCHEMA], rehypeHighlight, rehypeKatex];
+// An image the answer points at can be written as a Windows path
+// ("D:\fig.png"), which rehype-sanitize reads as an unknown "d:" protocol and
+// drops before the img component ever sees it. Rewrite it to the file: form
+// LocalImage decodes; the sanitizer then sees the one extra protocol this app
+// allows on image sources only.
+const LOCAL_IMAGE_URL = /^(?:[a-zA-Z]:[\\/]|\\\\[^\\])/;
+const tryDecode = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };
+function localImageUrls() {
+  return (tree: Root): void => {
+    const walk = (n: Root | RootContent): void => {
+      if (n.type === 'element') {
+        const src = n.properties?.src;
+        // remark-rehype percent-encodes a markdown URL, so "D:\fig.png"
+        // arrives as "D:%5Cfig.png": decode before deciding, or the drive
+        // letter still reads as a protocol and the sanitizer drops the src
+        const local = typeof src === 'string' ? tryDecode(src) : '';
+        if (n.tagName === 'img' && LOCAL_IMAGE_URL.test(local)) {
+          n.properties!.src = local.startsWith('\\\\')
+            ? `file:${local.replace(/\\/g, '/')}`
+            : `file:///${local.replace(/\\/g, '/')}`;
+        }
+        for (const child of n.children) walk(child);
+      } else if (n.type === 'root') {
+        for (const child of n.children) walk(child);
+      }
+    };
+    walk(tree);
+  };
+}
+const REHYPE_PLUGINS: PluggableList = [rehypeRaw, localImageUrls, [rehypeSanitize, SANITIZE_SCHEMA], rehypeHighlight, rehypeKatex];
+
+// react-markdown filters URLs once more after the plugins, keeping only
+// http(s)/mailto/…; that would empty the file: source localImageUrls() just
+// wrote. Only an image source may keep it — LocalImage reads it from disk.
+const LOCAL_FILE_URL = /^file:\/\//i;
+const urlTransform = (url: string, key: string): string =>
+  key === 'src' && LOCAL_FILE_URL.test(url) ? url : defaultUrlTransform(url);
 
 // Code blocks get a hover copy button (no toast: too frequent an action —
 // the icon flashes a check instead).
@@ -237,7 +280,7 @@ export const Markdown = memo(function Markdown({ children, base, diagrams = 'ren
   return (
     <BaseContext.Provider value={base}>
       <DiagramContext.Provider value={diagrams}>
-        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} components={COMPONENTS}>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} urlTransform={urlTransform} components={COMPONENTS}>
           {text}
         </ReactMarkdown>
       </DiagramContext.Provider>
@@ -286,7 +329,7 @@ export interface ExploreMarkSpec { text: string; nodeId: string; title: string }
 // Markdown with user highlights (and explore traces) wrapped in <mark>
 // before rendering. Callers rebuild the Set/array props every render, so
 // memo compares by CONTENT (see areMarkPropsEqual below).
-export const HighlightedMarkdown = memo(function HighlightedMarkdown({ content, highlights, exploreMarks, diagrams }: HMProps) {
+export const HighlightedMarkdown = memo(function HighlightedMarkdown({ content, highlights, exploreMarks, diagrams, base }: HMProps) {
   // Fuzzy-locate every span in the CLEAN markdown source first, then splice
   // tags in back-to-front. A second replace pass over already-tagged text
   // would let the fuzzy noise classes swallow pieces of the inserted tags
@@ -322,12 +365,14 @@ export const HighlightedMarkdown = memo(function HighlightedMarkdown({ content, 
   for (const s of kept) {
     processed = processed.slice(0, s.start) + wrapMatch(processed.slice(s.start, s.end), s.open) + processed.slice(s.end);
   }
-  return <Markdown diagrams={diagrams}>{processed}</Markdown>;
+  return <Markdown diagrams={diagrams} base={base}>{processed}</Markdown>;
 }, areMarkPropsEqual);
 
-type HMProps = { content: string; highlights: Set<string>; exploreMarks?: ExploreMarkSpec[]; diagrams?: DiagramMode };
+// base is the source session's cwd: without it a relative "./fig.png" in a
+// highlighted answer is a web address and the image breaks on the canvas
+type HMProps = { content: string; highlights: Set<string>; exploreMarks?: ExploreMarkSpec[]; diagrams?: DiagramMode; base?: string };
 function areMarkPropsEqual(prev: HMProps, next: HMProps): boolean {
-  if (prev.content !== next.content || prev.diagrams !== next.diagrams) return false;
+  if (prev.content !== next.content || prev.diagrams !== next.diagrams || prev.base !== next.base) return false;
   if (prev.highlights.size !== next.highlights.size) return false;
   for (const h of prev.highlights) if (!next.highlights.has(h)) return false;
   const a = prev.exploreMarks ?? [];

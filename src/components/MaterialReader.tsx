@@ -1091,7 +1091,7 @@ function ReaderOverlay({ node, onLocate, dock }: { node: ThoughtNode; onLocate: 
                   ) : (
                     <div className="markdown-body text-sm text-ink leading-relaxed" data-turn-answer={turn.id}>
                       {(turn.data.highlights?.length ?? 0) > 0 ? (
-                        <HighlightedMarkdown content={turn.data.response} highlights={new Set(turn.data.highlights.map((h) => h.text))} />
+                        <HighlightedMarkdown content={turn.data.response} highlights={new Set(turn.data.highlights.map((h) => h.text))} base={turn.data.importSource?.cwd} />
                       ) : (
                         <Markdown base={turn.data.importSource?.cwd}>{turn.data.response}</Markdown>
                       )}

@@ -36,6 +36,8 @@
 //   GET  /roots/<key>/head?rel&bytes     the first bytes of one file, as text
 //   GET  /roots/<key>/read?rel           one whole file
 //   GET  /roots/<key>/range?rel&start&length   a line-aligned byte window
+//   GET  /local/image?path                one local image as a data URL (images only, bounded),
+//                                         so a response's relative "./fig.png" renders in the canvas
 // Everything the model then sees is on the child's log, in DSH's own
 // event vocabulary: switching back to the chat shows exactly that.
 //
@@ -74,6 +76,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
+import { readLocalImage } from './local-image.js'
 
 export const name = 'thoughtdag'
 export const inject = ['webServer', 'sessions', 'sessionController', 'agents', 'llm', 'attachments', 'web', 'tools', 'commands', 'systemPrompt', 'approval']
@@ -1461,6 +1464,14 @@ export async function apply(ctx, config) {
         if (path === '/why/dossier/new') return sendJson(res, 200, await whyLib.dossierNewTurns(url.searchParams.get('id') ?? '', { limit: Number(url.searchParams.get('limit') ?? 120) || 120 }))
       }
       if (path === '/version' && req.method === 'GET') return sendJson(res, 200, { version: PLUGIN_VERSION, latest: await latestPluginVersion(), checkedAt: latestLookup.at || null })
+      // ── one local image a response points at ──
+      // The SPA cannot read the disk; the desktop shell hands it the same
+      // data URL over IPC. The rules live in local-image.js so they can be
+      // tested without a harness (scripts/test-local-image.mjs).
+      if (path === '/local/image' && req.method === 'GET') {
+        const img = await readLocalImage(url.searchParams.get('path'))
+        return img.ok ? sendJson(res, 200, { data: img.data }) : sendJson(res, img.status, { error: img.error })
+      }
       // ── the other agents' session files ──
       if (path === '/roots' && req.method === 'GET') {
         const roots = []

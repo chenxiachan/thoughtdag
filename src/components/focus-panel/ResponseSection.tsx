@@ -212,7 +212,7 @@ export default function ResponseSection({
           )}
           <div className="markdown-body text-sm text-ink leading-relaxed cursor-text py-1" onClick={handleExploreMarkClick}>
             {highlightedTexts.size > 0 || exploreSpecs.length > 0 ? (
-              <HighlightedMarkdown content={data.response} highlights={highlightedTexts} exploreMarks={exploreSpecs} />
+              <HighlightedMarkdown content={data.response} highlights={highlightedTexts} exploreMarks={exploreSpecs} base={data.importSource?.cwd} />
             ) : (
               <Markdown base={data.importSource?.cwd}>{data.response}</Markdown>
             )}

@@ -31,7 +31,8 @@
   "scripts": {
     "build": "node scripts/build.mjs ..",
     "prepack": "npm run build",
-    "verify": "node scripts/verify-write-bridge.mjs"
+    "verify": "node scripts/verify-write-bridge.mjs",
+    "test:local-image": "node scripts/test-local-image.mjs"
   },
   "dsh": {
     "bundle": {
