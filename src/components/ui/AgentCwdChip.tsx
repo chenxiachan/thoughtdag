@@ -66,8 +66,11 @@ export default function AgentCwdChip() {
     else if (window.desktopAgents?.capabilities?.nativePicker === false) rerender((n) => n + 1);
   };
   const submitTyped = async () => {
-    const v = typed.trim();
-    if (v.startsWith('/')) await choose(v);
+    // Explorer's "Copy as path" wraps the path in double quotes; a Windows
+    // path (C:\, C:/, \\server\share) does not begin with "/", which is all
+    // this field used to accept, so "Use" silently did nothing there.
+    const v = typed.trim().replace(/^"(.*)"$/, '$1');
+    if (/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(v)) await choose(v);
   };
 
   return (
