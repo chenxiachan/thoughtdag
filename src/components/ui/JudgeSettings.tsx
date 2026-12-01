@@ -91,6 +91,7 @@ export default function JudgeSettings() {
               </>)}
               {judgeCfg.provider === 'custom' && (<>
                 {field(t('judge.url'), judgeCfg.customUrl, (v) => setJudge({ customUrl: v }), { placeholder: 'http://127.0.0.1:8000/v1/systemone', hint: t('judge.urlHint') })}
+                {field(t('judge.model'), judgeCfg.customModel, (v) => setJudge({ customModel: v }), { placeholder: 'jev-latest', hint: t('judge.modelHint') })}
                 {field(t('judge.keyOptional'), judgeCfg.customKey, (v) => setJudge({ customKey: v }), { secret: true })}
               </>)}
               {judgeCfg.provider === 'llm' && <p className="text-2xs text-ink-faint leading-relaxed">{t('judge.llmHint')}</p>}

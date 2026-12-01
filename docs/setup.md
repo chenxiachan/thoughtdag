@@ -90,7 +90,7 @@ It speaks the System One contract (`POST /v1/systemone`: a state plus typed ques
 | OpenRouter | nothing, if OpenRouter is already among your model connections; else an OpenRouter key | The saved key is used automatically. Model `typesafe/jev-1.13`. Billed by input tokens, roughly a fraction of a cent per decision. |
 | TypeSafe | a TypeSafe API key | The official endpoint; requests go through the local proxy. |
 | Cloudflare Workers AI | account id and an API token with Workers AI access | Model `typesafe/jev`; through the local proxy. |
-| Self-hosted | the URL of any `/v1/systemone` server, key optional | Open reproductions such as Kev, Laya or Von, on your own machine or LAN. |
+| Self-hosted | the URL of any `/v1/systemone` server; key and model id optional | Open reproductions such as Kev, Laya or Von, on your own machine or LAN. The model id defaults to `jev-latest` when left empty. |
 | Chat model | nothing | Your current answering model answers the same questions as JSON. Works, but slower, costs output tokens, and the numbers are opinions, not calibrated probabilities. |
 
 **Test** sends one tiny decision and reports the model, the latency and whether it is calibrated. A decision that does not answer within six seconds trips a one-minute breaker: the app says so, and every decision uses its rule until then.
