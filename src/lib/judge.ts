@@ -7,6 +7,7 @@
 // Off by default. Everything that asks the judge falls back to rules when
 // no judge answers, so the app works the same without one.
 import { backgroundCall } from './background-model';
+import { API_BASE } from './constants';
 import { storedProviders } from './runtime-providers';
 import { toast, useUiStore } from './ui-store';
 import { t, fmt } from '../i18n';
@@ -56,7 +57,6 @@ export interface JudgeResult {
 }
 
 export const DEFAULT_JUDGE: JudgeSettings = { enabled: true, provider: 'none', openrouterKey: '', typesafeKey: '', cloudflareAccount: '', cloudflareToken: '', customUrl: '', customKey: '', customModel: '' };
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '';
 
 export const JUDGE_LABELS: Record<JudgeProviderId, string> = {
   none: '—', openrouter: 'OpenRouter · Jev', typesafe: 'TypeSafe · Jev', cloudflare: 'Cloudflare · Jev', custom: 'System One endpoint', llm: 'chat model', off: '—',
