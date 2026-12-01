@@ -127,7 +127,10 @@ function schedule(): void {
     if (!dirty) return;
     dirty = false;
     void backupActiveProject().catch((err) => {
-      console.warn('[thoughtdag] auto-backup write failed:', err);
+      // an automatic backup has no dialog to fail in: this line is the only
+      // trace, so it belongs in the host log (console.error), not a warning
+      // that the harness drops
+      console.error('[thoughtdag] auto-backup write failed:', err);
     });
   }, DEBOUNCE_MS);
 }
@@ -203,18 +206,45 @@ export async function disableAutoBackup(): Promise<void> {
   useUiStore.getState().setAutoBackupDir(null);
 }
 
+let waitingForBridge = false;
+/** The agents bridge arrives from a dynamic import that starts beside this
+ *  module's own boot import. Until it lands, `hostWrite()` is null and a
+ *  folder recorded in DIR_PATH_KEY looks absent — the dialog then offers
+ *  "enable auto-backup" and clicking it does nothing. Re-run boot once the
+ *  bridge says it is ready (main.tsx dispatches td:agents-ready), so a
+ *  harness restart restores the folder that is still on disk. */
+function retryWhenAgentsReady(): void {
+  if (waitingForBridge || typeof window === 'undefined') return;
+  waitingForBridge = true;
+  window.addEventListener('td:agents-ready', () => {
+    waitingForBridge = false;
+    void bootAutoBackup();
+  }, { once: true });
+}
+
 /** Boot: restore the stored folder. In the host-written mode that is a path
     string — nothing to re-authorize, so the backup is live immediately; in
     the handle mode permission may need a gesture, so surface one sticky
     toast whose button re-activates it. */
 export async function bootAutoBackup(): Promise<void> {
-  if (isViewerMode || !backupCapable()) return;
+  if (isViewerMode) return;
+  if (!backupCapable()) {
+    retryWhenAgentsReady();
+    return;
+  }
   if (hostWrite()) {
     const dir = localStorage.getItem(DIR_PATH_KEY);
     if (!dir) return;
     hostDir = dir;
     useUiStore.getState().setAutoBackupDir(dirLabel(dir));
     ensureWatch();
+    return;
+  }
+  // A recorded host path means this canvas belongs to the host-written mode:
+  // wait for that bridge instead of falling through to the handle mode, which
+  // cannot exist inside the harness frame.
+  if (localStorage.getItem(DIR_PATH_KEY)) {
+    retryWhenAgentsReady();
     return;
   }
   const stored = await idbGet<DirHandle>(HANDLE_KEY).catch(() => null);
