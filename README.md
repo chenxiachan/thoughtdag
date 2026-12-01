@@ -84,6 +84,7 @@ Canvases, documents and the history index stay on your machine. Remote model cal
 <a href="https://github.com/Archiloss" title="@Archiloss"><img src="https://github.com/Archiloss.png?size=80" width="40" height="40" alt="@Archiloss" /></a>
 <a href="https://github.com/realysy" title="@realysy"><img src="https://github.com/realysy.png?size=80" width="40" height="40" alt="@realysy" /></a>
 <a href="https://github.com/lumiai101" title="@lumiai101"><img src="https://github.com/lumiai101.png?size=80" width="40" height="40" alt="@lumiai101" /></a>
+<a href="https://github.com/Zhang-Ranxu" title="@Zhang-Ranxu"><img src="https://github.com/Zhang-Ranxu.png?size=80" width="40" height="40" alt="@Zhang-Ranxu" /></a>
 
 Contributions are welcome. Start with [CONTRIBUTING.md](./CONTRIBUTING.md).
 
