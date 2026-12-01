@@ -22,9 +22,11 @@
 
 ```bash
 npm install
-npm run server   # LLM 代理运行在 :3001
-npm run dev      # Vite 应用运行在 :5173
+npm run dev:vite-server   # 一条命令同时启动 :3001 的代理和 :5173 的应用
 ```
+
+也可以分两个终端运行 `npm run server` 与 `npm run dev`。两种方式都会读取
+`.env` 中的 `PORT` 和 `VITE_API_BASE`，shell 里已设置的变量优先于文件。
 
 提交前，请运行与改动相关的检查：
 
