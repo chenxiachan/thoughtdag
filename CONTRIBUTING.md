@@ -22,9 +22,12 @@ Early discussion avoids duplicate work and confirms that the proposed behavior f
 
 ```bash
 npm install
-npm run server   # LLM proxy on :3001
-npm run dev      # Vite app on :5173
+npm run dev:vite-server   # proxy on :3001 and the app on :5173, one command
 ```
+
+`npm run server` and `npm run dev` still work in two terminals. Both routes
+read `PORT` and `VITE_API_BASE` from `.env`, with the shell's environment
+winning over the file.
 
 Before submitting, run the checks relevant to your change:
 
