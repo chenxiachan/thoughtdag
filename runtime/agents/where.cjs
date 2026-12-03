@@ -126,35 +126,45 @@ function codexNative(packageDir) {
 function agentCommand(bin, args) {
   if (!isWin || path.extname(bin).toLowerCase() !== '.cmd') return [bin, args];
 
-  const shimDir = path.dirname(bin);
+  const shimDir = path.dirname(path.resolve(bin));
   const name = path.basename(bin, path.extname(bin)).toLowerCase();
   if (!Object.hasOwn(NPM_PACKAGES, name)) throw new Error(`Unsupported agent batch file: ${bin}`);
-  for (const pkg of NPM_PACKAGES[name]) {
-    const dir = path.resolve(shimDir, 'node_modules', pkg);
-    const manifest = path.join(dir, 'package.json');
-    if (!isFile(manifest)) continue;
-    const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-    if (metadata.name !== pkg) continue;
-    const native = name === 'codex' ? codexNative(dir) : null;
-    if (native) return [native, args];
+  const unsupported = () => new Error(`Cannot launch ${name}: no supported npm executable or JavaScript entry for ${bin}`);
+  // Read only the quoted, shim-relative target of the generated command.
+  // Multiple versions can coexist, so use the package this shim points to.
+  const normalize = (file) => file.replaceAll('\\', '/').toLowerCase();
+  const shim = fs.readFileSync(bin, 'utf8');
+  const targets = new Set(Array.from(
+    shim.matchAll(/"%(?:dp0%[\\/]|~dp0[\\/]?)([^"\r\n]+)"[ \t]+%\*/gi),
+    (match) => normalize(match[1]),
+  ));
+  if (targets.size !== 1) throw unsupported();
+  const [relativeTarget] = targets;
+  const pkg = NPM_PACKAGES[name].find((candidate) => relativeTarget.startsWith(`node_modules/${candidate}/`));
+  if (!pkg) throw unsupported();
 
-    const entry = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[name];
-    if (typeof entry !== 'string') continue;
-    const target = path.resolve(dir, entry);
-    const relative = path.relative(dir, target);
-    if (path.isAbsolute(relative) || relative.split(path.sep)[0] === '..' || !isFile(target)) continue;
-    const extension = path.extname(target).toLowerCase();
-    if (extension === '.exe') return [target, args];
-    if (!['.js', '.cjs', '.mjs'].includes(extension)) continue;
+  const dir = path.join(shimDir, 'node_modules', pkg);
+  const manifest = path.join(dir, 'package.json');
+  if (!isFile(manifest)) throw unsupported();
+  const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  const entry = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[name];
+  if (metadata.name !== pkg || typeof entry !== 'string') throw unsupported();
+  const target = path.resolve(dir, entry);
+  const relative = normalize(path.relative(shimDir, target));
+  if (relative !== relativeTarget || !relative.startsWith(`node_modules/${pkg}/`) || !isFile(target)) throw unsupported();
 
-    const interpreter = [shimDir, ...dirsSync([], loginSeen)]
-      .filter(path.isAbsolute)
-      .map((directory) => path.join(directory, 'node.exe'))
-      .find(isFile);
-    if (!interpreter) throw new Error(`Cannot launch ${name}: node.exe was not found`);
-    return [interpreter, [target, ...args]];
-  }
-  throw new Error(`Cannot launch ${name}: no supported npm executable or JavaScript entry for ${bin}`);
+  const native = name === 'codex' ? codexNative(dir) : null;
+  if (native) return [native, args];
+  const extension = path.extname(target).toLowerCase();
+  if (extension === '.exe') return [target, args];
+  if (!['.js', '.cjs', '.mjs'].includes(extension)) throw unsupported();
+
+  const interpreter = [shimDir, ...dirsSync([], loginSeen)]
+    .filter(path.isAbsolute)
+    .map((directory) => path.join(directory, 'node.exe'))
+    .find(isFile);
+  if (!interpreter) throw new Error(`Cannot launch ${name}: node.exe was not found`);
+  return [interpreter, [target, ...args]];
 }
 
 function spawnAgent(bin, args, options) {

@@ -15,19 +15,25 @@ const runFile = (file, args) => new Promise((resolveOutput, reject) => {
   });
 });
 
-function installFixture(t, cli, pkg, entry) {
+function installPackage(prefix, cli, pkg, entry) {
+  const packageDir = join(prefix, 'node_modules', pkg);
+  const target = join(packageDir, entry);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ name: pkg, bin: { [cli]: entry } }));
+  return target;
+}
+
+function installFixture(t, cli, pkg, entry, shimBase = '%dp0%\\') {
   const root = realpathSync(tmpdir());
   const prefix = realpathSync(mkdtempSync(join(root, 'thoughtdag agent & ')));
   t.after(() => {
     assert.equal(dirname(prefix), root);
     rmSync(prefix, { recursive: true, force: true });
   });
-  const packageDir = join(prefix, 'node_modules', pkg);
   const shim = join(prefix, `${cli}.cmd`);
-  const target = join(packageDir, entry);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ name: pkg, bin: { [cli]: entry } }));
-  writeFileSync(shim, '@exit /b 71\r\n');
+  const target = installPackage(prefix, cli, pkg, entry);
+  const relativeTarget = ['node_modules', pkg, entry].join('/').replaceAll('/', '\\');
+  writeFileSync(shim, `@exit /b 71\r\n"${shimBase}${relativeTarget}" %*\r\n`);
   return { prefix, shim, target };
 }
 
@@ -48,6 +54,14 @@ test('bypasses the Pi npm shim and preserves literal arguments', windowsOnly, as
   child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
   assert.deepEqual(await once(child, 'close'), [0, null]);
   assert.deepEqual(JSON.parse(stdout), args);
+});
+
+test('follows the Pi shim when both npm packages are installed', windowsOnly, async (t) => {
+  const { prefix, shim, target } = installFixture(t, 'pi', '@mariozechner/pi-coding-agent', 'dist/cli.js', '%~dp0');
+  const other = installPackage(prefix, 'pi', '@earendil-works/pi-coding-agent', 'dist/cli.js');
+  writeFileSync(target, 'console.log("selected package");');
+  writeFileSync(other, 'console.log("other package");');
+  assert.equal(await runFile(shim, []), 'selected package');
 });
 
 test('uses the native npm entry for Claude Code', windowsOnly, async (t) => {
@@ -71,5 +85,12 @@ test('uses the Codex platform binary when installed', { skip: process.platform !
 
 test('reports an npm shim that has no supported package entry', windowsOnly, (t) => {
   const { shim } = installFixture(t, 'pi', '@earendil-works/pi-coding-agent', 'missing.js');
+  assert.throws(() => launcher.spawnAgent(shim, [], options()), /no supported npm executable or JavaScript entry/);
+});
+
+test('rejects a shim whose target disagrees with the package manifest', windowsOnly, (t) => {
+  const { shim, target } = installFixture(t, 'pi', '@earendil-works/pi-coding-agent', 'dist/cli.js');
+  writeFileSync(target, 'process.exitCode = 71;');
+  writeFileSync(shim, '"%~dp0node_modules\\@earendil-works\\pi-coding-agent\\different.js" %*\r\n');
   assert.throws(() => launcher.spawnAgent(shim, [], options()), /no supported npm executable or JavaScript entry/);
 });
