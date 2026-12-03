@@ -13,7 +13,6 @@
 
 'use strict';
 
-const { spawn, execFile } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -23,7 +22,7 @@ const fsp = fs.promises;
 const GUARD = path.join(__dirname, 'pi-guard.mjs');
 const IDLE_MS = Number(process.env.TD_AGENT_IDLE_MS) || 10 * 60 * 1000; // a Pi process (session or catalog) retires after this long without a listener
 const RESPONSE_MS = 30 * 1000;
-const { locate, childEnv: envWith } = require('./where.cjs');
+const { locate, childEnv: envWith, spawnAgent, execAgentFile } = require('./where.cjs');
 const EXTRA_HOMES = [path.join(os.homedir(), '.pi', 'bin')];   // pi's own home, on top of the usual ones (see where.cjs)
 
 /** The pi binary and the directories walked to find it (PATH, the login shell's PATH, the usual homes). */
@@ -48,7 +47,7 @@ class PiProcess {
     // extra extensions for development and tests (colon-separated paths)
     const extra = (process.env.TD_PI_EXTRA_EXTENSIONS || '').split(':').filter(Boolean).flatMap((e) => ['-e', e]);
     const args = ['--mode', 'rpc', ...(opts.noSession ? ['--no-session'] : ['-e', GUARD, ...extra])];
-    this.proc = spawn(bin, args, { cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    this.proc = spawnAgent(bin, args, { cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc.stdout.on('data', (d) => this.feed(d.toString()));
     this.proc.stderr.on('data', (d) => this.log('[pi stderr] ' + d.toString().trim().slice(0, 400)));
     this.proc.on('error', (e) => { this.log('[pi] spawn error: ' + e.message); this.die('spawn error: ' + e.message); });
@@ -184,7 +183,7 @@ function createPiRuntime({ log } = {}) {
   let levelsPromise = null;
   const levelsOf = (b) => {
     if (!levelsPromise) levelsPromise = new Promise((resolve) => {
-      execFile(b, ['--help'], { env: childEnv(), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
+      execAgentFile(b, ['--help'], { env: childEnv(), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
         const m = String(stdout || '').match(/--thinking[^\n]*?level:\s*([a-z0-9_, -]+)/i);
         resolve(m ? m[1].split(',').map((s) => s.trim()).filter(Boolean) : []);
       });
