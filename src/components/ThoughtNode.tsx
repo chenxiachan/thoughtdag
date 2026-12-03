@@ -21,6 +21,7 @@ import { collectExploreMarksKey, type ExploreMark } from '../lib/explore-marks';
 import { withinOneCodeBlock } from '../lib/highlight-match';
 import { useUiStore, toast } from '../lib/ui-store';
 import SearchToggles from './ui/SearchToggles';
+import ThinkingChip from './ui/ThinkingChip';
 import { Markdown, HighlightedMarkdown } from './Markdown';
 import FanOutModal from './FanOutModal';
 import ReasoningDisclosure from './ui/ReasoningDisclosure';
@@ -1102,6 +1103,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
                   className="flex-1 bg-transparent text-sm text-ink placeholder-ink-faint focus:outline-none resize-none leading-relaxed max-h-[120px] overflow-y-auto nowheel nopan nodrag"
                 />
                 <SearchToggles size={15} />
+                <ThinkingChip iconOnly size={15} modelHint={data.model} />
                 <button
                   onClick={handleSubmitBranch}
                   disabled={!inputValue.trim()}

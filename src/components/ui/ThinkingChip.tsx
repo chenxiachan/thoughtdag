@@ -18,7 +18,7 @@ import { useT, fmt } from '../../i18n';
 // A model nobody has chosen for yet follows the mode declared in its settings.
 // Models with nothing to choose (an unknown id, or an agent's own effort)
 // show no chip — the model list is where capabilities are declared.
-export default function ThinkingChip({ nodeId, modelHint, iconOnly }: { nodeId?: string; modelHint?: string; iconOnly?: boolean } = {}) {
+export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }: { nodeId?: string; modelHint?: string; iconOnly?: boolean; size?: number } = {}) {
   const t = useT();
   const selectedModel = useUiStore((s) => s.selectedModel);
   const choices = useUiStore((s) => s.thinkingChoices);
@@ -106,7 +106,7 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly }: { nodeId?:
         data-thinking-mode={resolved.mode}
         data-thinking-level={resolved.mode === 'level' ? resolved.level : undefined}
       >
-        <Brain size={13} strokeWidth={1.75} />
+        <Brain size={size} strokeWidth={1.75} />
         {!iconOnly && <span>{text}</span>}
       </button>
       {open && createPortal(

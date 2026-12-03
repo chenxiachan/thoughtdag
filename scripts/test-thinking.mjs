@@ -24,7 +24,7 @@ await build({
 });
 const {
   builtinThinkingSpec, thinkingSpec, resolveThinking, thinkingWire,
-  canDisableThinking, thinkingBodyFields, defaultThinkingChoice,
+  canDisableThinking, thinkingBodyFields, defaultThinkingChoice, parseThinkingBody,
 } = await import(pathToFileURL(bundle).href);
 
 const eq = (actual, expected, label) => assert.deepEqual(actual, expected, label);
@@ -89,6 +89,22 @@ eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning_effort: 
 eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning_effort: 'high' } }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter maps to reasoning.effort');
 eq(thinkingBodyFields({ mode: 'off', body: { reasoning_effort: 'none' } }, true), { reasoning: { enabled: false } }, 'direct OpenRouter off');
 eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning: { effort: 'high' } } }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter passthrough');
+
+// ── the person's JSON is checked, multi-line included ───────────────────
+eq(parseThinkingBody(`{
+  "thinking": {
+    "type": "disabled"
+  }
+}`).body,
+  { thinking: { type: 'disabled' } }, 'multi-line JSON parses');
+eq(parseThinkingBody('[1, 2]').error, 'object', 'an array is refused');
+eq(parseThinkingBody('"x"').error, 'object', 'a scalar is refused');
+eq(parseThinkingBody('{"a": ').error, 'syntax', 'broken JSON is refused');
+eq(parseThinkingBody('{"__proto__": {"polluted": true}}').error, 'dangerous', 'prototype keys are refused');
+eq(parseThinkingBody('{"a": {"constructor": 1}}').error, 'dangerous', 'nested prototype keys are refused');
+eq(parseThinkingBody('{"model": "other"}').error, 'reserved', 'keys that define the call are refused');
+eq(parseThinkingBody(`{"a": "${'x'.repeat(5000)}"}`).error, 'large', 'oversized bodies are refused');
+eq(parseThinkingBody('   ').body, null, 'blank means none');
 
 // ── the proxy puts those fields on the upstream body ────────────────────
 const seen = [];
@@ -165,6 +181,18 @@ try {
   // any JSON the person declared rides along untouched
   const custom = await ask({ mode: 'level', level: 'high', body: { thinking: { type: 'enabled', budget_tokens: 7000 } } });
   assert.deepEqual(custom.thinking, { type: 'enabled', budget_tokens: 7000 }, 'declared fields reach the upstream body');
+
+  // …but the call's own keys and prototype keys never do, even from a client
+  // that skipped the page's checks
+  const filtered = await ask({
+    mode: 'level', level: 'low',
+    body: JSON.parse('{"reasoning_effort":"low","model":"evil","messages":[],"stream":false,"__proto__":{"polluted":true},"thinking":{"polluted":{"__proto__":{"x":1}}}}'),
+  });
+  assert.equal(filtered.reasoning_effort, 'low', 'the allowed field survives');
+  assert.equal(filtered.model, 'test-think', 'model is not overridable');
+  assert.equal(filtered.stream, true, 'stream is not overridable');
+  assert.equal(Object.prototype.hasOwnProperty.call(filtered, '__proto__'), false, 'prototype key is dropped');
+  assert.equal(Object.prototype.hasOwnProperty.call(filtered.thinking, '__proto__'), false, 'nested prototype key is dropped');
 
   // the capability report must let the picker know the transport
   const models = await (await fetch(`http://127.0.0.1:${port}/api/runtime-providers`, {

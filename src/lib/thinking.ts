@@ -191,6 +191,43 @@ export function thinkingBodyFields(wire: ThinkingWire | undefined, openrouter = 
   return b;
 }
 
+// ── The person's JSON, checked before it is stored ───────────────────────
+// Multi-line is fine (JSON.parse does not care about whitespace). What is not
+// fine: a non-object, a body that would rewrite the call itself, or prototype
+// keys — those are refused here and filtered again by the proxy.
+
+export const THINKING_BODY_MAX = 4096;
+export type ThinkingBodyError = 'syntax' | 'object' | 'dangerous' | 'reserved' | 'large';
+
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const RESERVED_KEYS = new Set(['model', 'messages', 'stream', 'tools', 'tool_choice', 'input', 'prompt', 'images']);
+
+function badKey(v: unknown, top: boolean): ThinkingBodyError | null {
+  if (!v || typeof v !== 'object') return null;
+  if (Array.isArray(v)) {
+    for (const item of v) { const e = badKey(item, false); if (e) return e; }
+    return null;
+  }
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (DANGEROUS_KEYS.has(k)) return 'dangerous';
+    if (top && RESERVED_KEYS.has(k)) return 'reserved';
+    const e = badKey(val, false);
+    if (e) return e;
+  }
+  return null;
+}
+
+export function parseThinkingBody(text: string): { body: Record<string, unknown> | null; error: ThinkingBodyError | null } {
+  if (!text.trim()) return { body: null, error: null };
+  if (text.length > THINKING_BODY_MAX) return { body: null, error: 'large' };
+  let v: unknown;
+  try { v = JSON.parse(text); } catch { return { body: null, error: 'syntax' }; }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return { body: null, error: 'object' };
+  const keyError = badKey(v, true);
+  if (keyError) return { body: null, error: keyError };
+  return { body: v as Record<string, unknown>, error: null };
+}
+
 // ── Persistence ──────────────────────────────────────────────────────────
 
 const CHOICES_KEY = 'thoughtdag.thinkingChoices';

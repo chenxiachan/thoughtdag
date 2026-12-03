@@ -262,6 +262,30 @@ function makeTools(sources, onSearch, prefs = {}) {
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
 
+// The body is the person's own JSON, so it is filtered before it becomes
+// provider options: prototype keys are dropped at any depth, and the keys
+// that define the call itself (model / messages / stream …) never come from
+// here. A body beyond the client's size limit is ignored whole.
+const THINKING_RESERVED = new Set(['model', 'messages', 'stream', 'tools', 'tool_choice', 'input', 'prompt', 'images']);
+const THINKING_DANGEROUS = new Set(['__proto__', 'constructor', 'prototype']);
+function thinkingBody(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (JSON.stringify(raw).length > 8192) return {};
+  const walk = (v, depth) => {
+    if (depth > 8 || v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (THINKING_DANGEROUS.has(k)) continue;
+      out[k] = walk(x, depth + 1);
+    }
+    return out;
+  };
+  const out = walk(raw, 0);
+  for (const k of THINKING_RESERVED) delete out[k];
+  return out;
+}
+
 // Mirror of server.mjs: the client sends the body fields its thinking choice
 // resolved to; a compatible provider takes them through the SDK's
 // provider-options key, which is spread into the request body.
@@ -269,7 +293,8 @@ function thinkingProviderOptions(entry, thinking) {
   const base = entry.providerOptions;
   if (!thinking || !entry.optionsKey || !thinking.body) return base;
   const key = entry.optionsKey;
-  const body = thinking.body;
+  const body = thinkingBody(thinking.body);
+  if (Object.keys(body).length === 0) return base;
   const cur = base?.[key] ?? {};
   const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
   if (key === 'openrouter') {
