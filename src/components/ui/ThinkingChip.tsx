@@ -71,7 +71,14 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
     : resolved.mode === 'level'
       ? resolved.level
       : t('thinking.default');
-  const explicit = resolved.mode !== 'default';
+  // Three distinguishable states: a strength is the loud one (accent), off is
+  // grey and carries no mark, and default is a quiet neutral outline — the
+  // person let the model decide, which is neither "off" nor a strength.
+  const tone = resolved.mode === 'level'
+    ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25'
+    : resolved.mode === 'off'
+      ? 'text-ink-faint opacity-50 hover:opacity-80 hover:bg-line'
+      : 'text-ink ring-1 ring-line-strong hover:bg-wash';
   const text = fmt(t('thinking.chip'), { v: label });
   const seg = (key: string, active: boolean, disabled: boolean, text: string, onClick: () => void, title?: string) => (
     <button
@@ -99,9 +106,7 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
         aria-expanded={!!open}
         aria-label={text}
         title={text}
-        className={iconOnly
-          ? `w-8 h-8 rounded-full flex items-center justify-center transition-colors ${explicit ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25' : 'text-ink-muted opacity-50 hover:opacity-90 hover:bg-line'}`
-          : `h-8 px-2.5 rounded-full flex items-center gap-1.5 text-2xs font-medium transition-colors ${explicit ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25' : 'text-ink-muted opacity-60 hover:opacity-100 hover:bg-line'}`}
+        className={`transition-colors ${iconOnly ? 'w-8 h-8 rounded-full flex items-center justify-center' : 'h-8 px-2.5 rounded-full flex items-center gap-1.5 text-2xs font-medium'} ${tone}`}
         data-thinking-toggle
         data-thinking-mode={resolved.mode}
         data-thinking-level={resolved.mode === 'level' ? resolved.level : undefined}
@@ -122,8 +127,8 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
           <div className="flex items-center justify-between gap-2">
             <span className="text-ink-faint whitespace-nowrap">{t('thinking.menuOn')}</span>
             <div className="flex flex-wrap gap-0.5 justify-end" data-thinking-menu-options>
-              {seg('default', resolved.mode === 'default', false, t('thinking.default'), () => apply({ mode: 'default' }))}
               {seg('off', resolved.mode === 'off', !canOff, t('thinking.menuOff'), () => apply({ mode: 'off' }), canOff ? undefined : t('thinking.alwaysOn'))}
+              {seg('default', resolved.mode === 'default', false, t('thinking.default'), () => apply({ mode: 'default' }))}
               {spec.levels.map((level) => seg(level, resolved.mode === 'level' && resolved.level === level, false, level, () => apply({ mode: 'level', level })))}
             </div>
           </div>
