@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { describeModel } from '../lib/use-models';
 import { toolFingerprint, turnComposition, footprint, conclusionOf } from '../lib/turn-insight';
 import { Handle, Position, useReactFlow, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
@@ -12,7 +12,6 @@ import type { ThoughtNode as ThoughtNodeType } from '../types';
 import { useStore } from '../store';
 import { staleHiddenByJudge, currentStaleVerdict } from '../lib/stale-judge';
 import { CONCLUSIVE_SETTLED } from '../lib/judge';
-import { useZoomTier } from '../lib/use-map-mode';
 import { generateId, isImeComposing , activeSummary, activeTopic, awaitingInput, formatStamp } from '../utils';
 import { processFile } from '../lib/attachments';
 import { copyText } from '../lib/export';
@@ -26,10 +25,20 @@ import FanOutModal from './FanOutModal';
 import ReasoningDisclosure from './ui/ReasoningDisclosure';
 import ZoomText from './ZoomText';
 import { useLocalLadder } from '../lib/local-ladder-cache';
-import { estimateNodeHeight } from '../lib/layout';
-import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_V_GAP } from '../lib/constants';
+import {
+  estimateNodeHeight,
+  getCachedWorkHeight,
+  getSharedZoomTier,
+  isZoomedOutThought,
+  setCachedWorkHeight,
+  subscribeSharedZoomTier,
+  workHeightSignature,
+} from '../lib/layout';
+import { COLLAPSED_LAYOUT_HEIGHT, QUESTION_MAX_HEIGHT } from '../lib/constants';
 import { levelText } from '../lib/ladder-core';
 import { usePlaqueClip } from '../lib/use-plaque-clip';
+import { scrollKey } from '../lib/scroll-memory';
+import { useScrollMemory } from '../lib/use-scroll-memory';
 import { ApprovalCard } from './ui/ApprovalCard';
 import { AgentTrace } from './ui/AgentTrace';
 import { AgentRerunButton } from './ui/AgentRerunButton';
@@ -84,13 +93,13 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
     if (!data.question) useUiStore.getState().setDraft(askDraftKey, v);
   };
   const [editResponseValue, setEditResponseValue] = useState(data.response);
+  const questionRef = useRef<HTMLDivElement>(null);
   const responseRef = useRef<HTMLDivElement>(null);
   const nodeRef = useRef<HTMLDivElement>(null);
   const questionTaRef = useRef<HTMLTextAreaElement>(null);
   const addQuestion = useStore((s) => s.addQuestion);
   const rf = useReactFlow();
-  const zoomTier = useZoomTier();
-  const mapMode = zoomTier !== 'work';
+  const zoomTier = useSyncExternalStore(subscribeSharedZoomTier, getSharedZoomTier, getSharedZoomTier);
 
   // ── Paradigm run semantics (instantiated human/prompt steps) ──
   const isHuman = data.stepKind === 'human';
@@ -124,13 +133,45 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   // (waiting/running states are what the human watches), not a map. Both
   // keep their working form at every zoom.
   // a running agent waiting on the person keeps its card open at any zoom
-  const hasOpenQuestion = !!data.isLoading && (data.pendingApprovals ?? []).some((p) => !p.answered);
-  const zoomedOut = mapMode && !isAwaitingHuman && !isAwaitingAsk && !hasOpenQuestion && !(isParadigmNode && runLocked);
+  const zoomedOut = isZoomedOutThought(data, zoomTier, runLocked);
   // Glyph tier: the node collapses to one seal — the thinking's skeleton
   const glyphTier = zoomTier === 'glyph' && zoomedOut;
-  // Handles move to hug the seal at glyph tier — tell React Flow to re-measure
+  const workSig = workHeightSignature(data);
+  const canMeasureWork = zoomTier === 'work' && !data.isCollapsed && !data.isEditing && !data.isEditingResponse && !isAwaitingAsk && !isAwaitingHuman;
+
+  // Record exact work-tier outer height so map & glyph tiers lock to the same bounding box.
+  useLayoutEffect(() => {
+    if (!canMeasureWork) return;
+    const el = nodeRef.current;
+    if (!el) return;
+    const record = () => {
+      const h = el.offsetHeight;
+      if (h > 0) setCachedWorkHeight(id, h, workSig, panelOwnsComposer);
+    };
+    record();
+    const ro = new ResizeObserver(record);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [canMeasureWork, id, workSig, panelOwnsComposer]);
+
+  let lockedHeight: number | undefined;
+  if (zoomedOut) {
+    if (data.isCollapsed) {
+      lockedHeight = COLLAPSED_LAYOUT_HEIGHT;
+    } else {
+      const cached = getCachedWorkHeight(id, workSig);
+      if (cached !== undefined) {
+        lockedHeight = cached;
+      } else {
+        const measured = rf.getNode(id)?.measured?.height ?? 0;
+        lockedHeight = Math.max(measured, estimateNodeHeight({ id, data } as ThoughtNodeType));
+      }
+    }
+  }
+
+  // Re-measure handles when zoom folding or lockedHeight changes
   const updateNodeInternals = useUpdateNodeInternals();
-  useEffect(() => { updateNodeInternals(id); }, [glyphTier, id, updateNodeInternals]);
+  useEffect(() => { updateNodeInternals(id); }, [zoomedOut, glyphTier, lockedHeight, id, updateNodeInternals]);
   // Upstream changed since this answer was written (see recomputeStaleness)
   const isStale = useStore((s) => s.staleIds.includes(id) && !staleHiddenByJudge(s, id));
   const staleVerdict = useStore((s) => currentStaleVerdict(s, id));
@@ -153,7 +194,12 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
     useUiStore.getState().setReaderNodeId(anchorMaterialId, { page: data.anchor.page, threadId: id });
   };
 
-  // Sync local edit buffer when the response changes externally (streaming, undo)
+  // Sync local edit buffers when question/response change externally (streaming, undo, focus panel)
+  const [prevQuestion, setPrevQuestion] = useState(data.question);
+  if (prevQuestion !== data.question) {
+    setPrevQuestion(data.question);
+    setEditValueState(data.question || useUiStore.getState().drafts[askDraftKey] || '');
+  }
   const [prevResponse, setPrevResponse] = useState(data.response);
   if (prevResponse !== data.response) {
     setPrevResponse(data.response);
@@ -310,7 +356,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   const autoGrowTa = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(400, el.scrollHeight)}px`;
+    el.style.height = `${Math.min(QUESTION_MAX_HEIGHT, el.scrollHeight)}px`;
   };
 
   const handleResponseEditKeyDown = (e: React.KeyboardEvent) => {
@@ -395,9 +441,8 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   const versionTopic = activeTopic(data);
   const localLadder = useLocalLadder((zoomedOut || data.isCollapsed) && !storedLadder, id, data.question, data.response, versionSummary, versionTopic);
   const versionLadder = storedLadder ?? localLadder ?? undefined;
-  const plaqueCap = Math.max(COLLAPSED_LAYOUT_HEIGHT + LAYOUT_V_GAP / 2, estimateNodeHeight({ id, data } as ThoughtNodeType));
   const plaqueLine = useRef<HTMLDivElement>(null);
-  usePlaqueClip(plaqueLine, zoomedOut && !glyphTier && !!versionLadder, plaqueCap, versionLadder);
+  usePlaqueClip(plaqueLine, zoomedOut && !glyphTier && !!versionLadder, lockedHeight ?? COLLAPSED_LAYOUT_HEIGHT, versionLadder);
   const takeawayType = data.summaryTypes?.[data.responseIndex] ?? undefined;
   const takeawayConfidence = data.summaryTypeConfidences?.[data.responseIndex] ?? undefined;
   const conclusive = data.summaryConclusiveness?.[data.responseIndex] ?? undefined;
@@ -431,13 +476,19 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   // "Continue last thread" hover: this node is the flight destination
   const isBeacon = useUiStore((s) => s.beaconNodeId === id);
   const showSummaryCard = !!versionSummary && data.response.length > 400 && !data.isLoading && !data.isEditingResponse;
+  const questionActive = !zoomedOut && !data.isCollapsed && !((data.isEditing && !panelOwnsEditor) || isAwaitingHuman || isAwaitingAsk);
+  const responseActive = !zoomedOut && !data.isCollapsed && !(isHuman || isAwaitingAsk) && !isWaitingUpstream && !data.isLoading && !data.isEditingResponse && !showSummaryCard;
+  useScrollMemory(questionRef, scrollKey.cardQuestion(id), { active: questionActive, restoreTrigger: data.question });
+  useScrollMemory(responseRef, data.responseIndex >= 0 ? scrollKey.cardResponse(id, data.responseIndex) : null, { active: responseActive, restoreTrigger: data.responses?.length ?? 0 });
+  const sealHalf = (data.isEvaluator || data.digestOf || glyphSeal) ? 56 : 28;
 
   return (
     <div
       ref={nodeRef}
+      style={lockedHeight !== undefined ? { height: lockedHeight } : undefined}
       className={glyphTier
-        ? `w-[520px] animate-fade-in transition-all duration-200 ${isBeacon ? 'beacon-node ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${selectedNodeId === id ? 'glyph-selected ' : ''}`
-        : `thought-node relative rounded-xl w-[520px] animate-fade-in transition-all duration-200 ${isBeacon ? 'beacon-node ' : ''}${zoomedOut ? 'map-node ' : ''}${condenseLit ? 'condense-lit ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${isWaitingUpstream ? 'opacity-60 ' : ''}${
+        ? `relative w-[520px] animate-fade-in transition-opacity duration-200 ${isBeacon ? 'beacon-node ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${selectedNodeId === id ? 'glyph-selected ' : ''}`
+        : `thought-node relative rounded-xl w-[520px] animate-fade-in ${isBeacon ? 'beacon-node ' : ''}${zoomedOut ? 'map-node ' : ''}${condenseLit ? 'condense-lit ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${isWaitingUpstream ? 'opacity-60 ' : ''}${
         data.isEvaluator ? 'evaluator-node' : isHuman ? 'human-node' : isBranch ? 'orange-node' : isRoot ? 'root-node' : 'branch-node'
       } ${data.isLoading ? 'loading-border' : ''} ${selectedNodeId === id ? 'ring-2 ring-accent !border-accent selected-glow' : ''} ${isDropTarget ? 'ring-2 ring-accent/50 ring-dashed' : ''}`}
       onClick={() => setSelectedNodeId(id)}
@@ -474,7 +525,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
           reference edges through them so cross-chain lines never cut across
           the vertical chain grammar. Two handles for people (top in, bottom
           out); four anchors for the layout. */}
-      <Handle type="target" position={Position.Left} id="left" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={glyphTier ? { top: '50%', left: 'calc(50% - 56px)' } : { top: '40%' }} />
+      <Handle type="target" position={Position.Left} id="left" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={glyphTier ? { top: '50%', left: `calc(50% - ${sealHalf}px)` } : { top: '40%' }} />
 
       {/* Stale dot pins to the CARD's corner — at glyph tier the card is
           gone (one centered seal), so the seal wears an amber ring instead
@@ -496,10 +547,11 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
       )}
       {glyphTier ? (
         // Glyph tier: the node IS one seal — the skeleton of the thinking.
-        // Typed moves keep their color, takeaway-bearing steps spark ✦,
-        // evaluators wear the red eye, digests the book, plain steps a dot.
+        // Outer wrapper stays at lockedHeight so bounding box & top/bottom
+        // edge anchors never shift; a subtle vertical spine connects through
+        // to the centered seal.
         <div
-          className="drag-handle cursor-grab active:cursor-grabbing w-full h-32 flex items-center justify-center"
+          className="drag-handle cursor-grab active:cursor-grabbing relative w-full h-full flex items-center justify-center"
           title={[
             data.isEvaluator
               ? t('evaluator.badge')
@@ -513,20 +565,21 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
           ].filter(Boolean).join('\n')}
           data-glyph-node
         >
+          <div aria-hidden className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-[3px] bg-line/70 pointer-events-none" />
           {data.isEvaluator ? (
-            <span className={`w-28 h-28 rounded-[2rem] bg-watch text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
+            <span className={`relative z-10 w-28 h-28 rounded-[2rem] bg-watch text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
               <Eye size={60} strokeWidth={2} />
             </span>
           ) : data.digestOf ? (
-            <span className={`w-28 h-28 rounded-[2rem] bg-teal-500 text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
+            <span className={`relative z-10 w-28 h-28 rounded-[2rem] bg-teal-500 text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
               <BookOpen size={60} strokeWidth={2} />
             </span>
           ) : glyphSeal ? (
-            <span title={takeawayType && takeawayType !== 'insight' ? badgeTitle : undefined} data-map-seal={takeawayType ?? 'insight'} className={`w-28 h-28 rounded-[2rem] text-7xl font-bold flex items-center justify-center border-4 border-card shadow-lg ${glyphSeal.solid}${staleRing}`}>
+            <span title={takeawayType && takeawayType !== 'insight' ? badgeTitle : undefined} data-map-seal={takeawayType ?? 'insight'} className={`relative z-10 w-28 h-28 rounded-[2rem] text-7xl font-bold flex items-center justify-center border-4 border-card shadow-lg ${glyphSeal.solid}${staleRing}`}>
               <span className={glyphSeal.nudge}>{glyphSeal.glyph}</span>
             </span>
           ) : (
-            <span className={`w-14 h-14 rounded-full bg-ink/25 border-4 border-card shadow-md${staleRing}`} />
+            <span className={`relative z-10 w-14 h-14 rounded-full bg-ink/25 border-4 border-card shadow-md${staleRing}`} />
           )}
         </div>
       ) : zoomedOut ? (
@@ -537,8 +590,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
         // title — the reader's entry point — so there question leads and
         // the takeaway is the subtitle.
         <div
-          className="drag-handle cursor-grab active:cursor-grabbing px-6 py-5 relative flex flex-col overflow-hidden"
-          style={{ maxHeight: plaqueCap }}
+          className="drag-handle cursor-grab active:cursor-grabbing px-6 py-5 relative flex flex-col h-full overflow-hidden rounded-[23px]"
           onDoubleClick={(e) => {
             e.stopPropagation();
             // a plaque is a map label: double-click dives to working scale
@@ -728,7 +780,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
                 onInput={(e) => autoGrowTa(e.currentTarget)}
                 ref={(el) => { questionTaRef.current = el; autoGrowTa(el); }}
                 placeholder={data.instruction || (isAwaitingAsk ? t('node.askPlaceholder') : undefined)}
-                className={`w-full bg-wash border rounded-xl p-3 text-sm text-ink resize-none focus:outline-none focus:ring-2 ${
+                className={`w-full bg-wash border rounded-xl p-3 text-sm text-ink resize-none focus:outline-none focus:ring-2 max-h-[180px] overflow-y-auto nowheel nopan nodrag ${
                   isHuman ? 'border-warm focus:ring-warm/20' : 'border-accent focus:ring-accent/20'
                 }`}
                 rows={2}
@@ -791,6 +843,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
             // as the answer block — cap the height, scroll inside (nowheel
             // keeps the wheel on the text, not the canvas zoom).
             <div
+              ref={questionRef}
               onDoubleClick={handleDoubleClickQuestion}
               className="question-md markdown-body text-sm text-ink font-semibold mb-3 cursor-pointer hover:bg-wash rounded-xl px-2 py-1.5 -mx-1 transition-colors max-h-[180px] overflow-y-auto nowheel nopan"
             >
@@ -1169,7 +1222,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
         id="branch"
         isConnectable={false}
         className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none"
-        style={glyphTier ? { top: '50%', left: 'calc(50% + 56px)', right: 'auto' } : { top: '50%' }}
+        style={glyphTier ? { top: '50%', left: `calc(50% + ${sealHalf}px)`, right: 'auto' } : { top: '50%' }}
       />
 
       {/* Floating toolbar for text selection */}

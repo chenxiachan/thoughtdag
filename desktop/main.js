@@ -623,6 +623,7 @@ function setupSessionAtlas() {
     'claude-code': (id) => `claude --resume ${shq(id)}`,
     codex: (id) => `codex resume ${shq(id)}`,
     pi: (id) => `pi --session ${shq(id)}`,
+    agy: (id) => `agy --conversation ${shq(id)}`,
   };
   // mode is the user's explicit per-click choice ('app' | 'terminal') —
   // no stored preference decides between the two roads.
@@ -814,6 +815,7 @@ const RUNTIME_FACTORIES = {
   pi: () => require(path.join(RUNTIME_DIR, 'agents', 'pi.cjs')).createPiRuntime({ log: (line) => console.log(line) }),
   codex: () => require(path.join(RUNTIME_DIR, 'agents', 'codex.cjs')).createCodexRuntime({ log: (line) => console.log(line) }),
   'claude-code': () => require(path.join(RUNTIME_DIR, 'agents', 'claude.cjs')).createClaudeRuntime({ log: (line) => console.log(line) }),
+  agy: () => require(path.join(RUNTIME_DIR, 'agents', 'agy.cjs')).createAgyRuntime({ log: (line) => console.log(line) }),
 };
 const runtimes = new Map();
 function agentsRuntime(name = 'pi') {

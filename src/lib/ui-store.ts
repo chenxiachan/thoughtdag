@@ -237,7 +237,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   recallOverride: null,
   setRecallOverride: (o) => set((s) => ({ recallOverride: o === null ? null : { ...(s.recallOverride ?? {}), ...o } })),
   judge: (() => {
-    const base = { enabled: true, provider: 'none' as const, openrouterKey: '', typesafeKey: '', cloudflareAccount: '', cloudflareToken: '', customUrl: '', customKey: '', customModel: '' };
+    const base = { enabled: true, provider: 'none' as const, openrouterKey: '', typesafeKey: '', cloudflareAccount: '', cloudflareToken: '', dashscopeKey: '', dashscopeModel: 'qwen-plus', dashscopeRegion: 'cn' as const, customUrl: '', customKey: '', customModel: '' };
     let j: import('./judge').JudgeSettings = base;
     try { const raw = localStorage.getItem(JUDGE_KEY); if (raw) j = { ...base, ...JSON.parse(raw) }; } catch { /* the defaults */ }
     // the on/off switch became the provider dropdown's "off" entry: a judge switched off before stays off

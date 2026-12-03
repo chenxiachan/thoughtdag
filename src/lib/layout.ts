@@ -1,6 +1,129 @@
-import type { ThoughtNode, ThoughtEdge } from '../types';
+import type { ThoughtNode, ThoughtEdge, ThoughtData } from '../types';
 import { getDescendantIds } from './graph';
-import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_COL_WIDTH, LAYOUT_H_GAP, LAYOUT_V_GAP } from './constants';
+import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_COL_WIDTH, LAYOUT_H_GAP, LAYOUT_V_GAP, NODE_CSS_WIDTH, QUESTION_MAX_HEIGHT } from './constants';
+import { activeSummary, awaitingInput } from '../utils';
+
+// Module-level shared semantic zoom tier (synced from ZoomTierTag via
+// useSyncExternalStore so viewport-culled ThoughtNodes remounted inside
+// hysteresis bands always read the active tier synchronously without touching React
+// context or importing React here).
+export type SharedZoomTier = 'work' | 'map' | 'glyph';
+let sharedZoomTier: SharedZoomTier = 'work';
+const zoomTierListeners = new Set<() => void>();
+
+export function getSharedZoomTier(): SharedZoomTier {
+  return sharedZoomTier;
+}
+
+export function setSharedZoomTier(tier: SharedZoomTier): void {
+  if (sharedZoomTier === tier) return;
+  sharedZoomTier = tier;
+  for (const listener of zoomTierListeners) listener();
+}
+
+export function subscribeSharedZoomTier(listener: () => void): () => void {
+  zoomTierListeners.add(listener);
+  return () => { zoomTierListeners.delete(listener); };
+}
+
+// Module-level work-tier height caches (survives viewport culling / zoom changes
+// without writing transient UI state into Zustand / IndexedDB).
+// Multi-slot LRU per nodeId keeps recent workHeightSignatures (e.g. S0 before
+// editing to S1) so zoomed-out undo() restores S0's exact cached work height.
+const WORK_HEIGHT_CACHE_SLOTS = 8;
+const workHeightCache = new Map<string, Map<string, number>>();
+const expandedHeightCache = new Map<string, { sig: string; height: number }>();
+
+/**
+ * Structural content signature for a ThoughtNode's work-tier height.
+ * Deliberately excludes selection, panelOwnsComposer, isCollapsed, and edit
+ * flags so clicking/deselecting or collapsing does not invalidate the cached
+ * expanded work-tier height.
+ */
+export function workHeightSignature(d: ThoughtData): string {
+  const q = d.question || '';
+  const r = d.response || '';
+  const qBreaks = (q.match(/\n/g)?.length ?? 0);
+  const rBreaks = (r.match(/\n/g)?.length ?? 0);
+  const showSummary = !!activeSummary(d) && r.length > 400 && !d.isLoading && !d.isEditingResponse ? 1 : 0;
+  const hasReasoning = d.reasonings?.[d.responseIndex] ? 1 : 0;
+  return [
+    q.length,
+    qBreaks,
+    r.length,
+    rBreaks,
+    d.responseIndex,
+    showSummary,
+    d.stepKind ?? '',
+    d.isLoading ? 1 : 0,
+    d.generationFailed ? 1 : 0,
+    d.highlights?.length ?? 0,
+    d.references?.length ?? 0,
+    d.branchContext ? 1 : 0,
+    d.attachments?.length ?? 0,
+    d.pendingApprovals?.length ?? 0,
+    d.agentTrace?.length ?? 0,
+    hasReasoning,
+    d.condensedFrom?.length ? 1 : 0,
+  ].join(':');
+}
+
+export function setCachedWorkHeight(id: string, height: number, sig: string, preserveMax = false): void {
+  if (!(height > 0) || !Number.isFinite(height)) return;
+  let slots = workHeightCache.get(id);
+  if (!slots) {
+    slots = new Map<string, number>();
+    workHeightCache.set(id, slots);
+  }
+  const prev = slots.get(sig);
+  const nextH = preserveMax && prev !== undefined ? Math.max(prev, height) : height;
+  if (slots.has(sig)) slots.delete(sig);
+  slots.set(sig, nextH);
+  while (slots.size > WORK_HEIGHT_CACHE_SLOTS) {
+    const oldest = slots.keys().next().value;
+    if (oldest === undefined) break;
+    slots.delete(oldest);
+  }
+}
+
+export function getCachedWorkHeight(id: string, sig: string): number | undefined {
+  return workHeightCache.get(id)?.get(sig);
+}
+
+export function saveExpandedHeight(id: string, sig: string, height: number): void {
+  if (!(height > 0) || !Number.isFinite(height)) return;
+  expandedHeightCache.set(id, { sig, height });
+}
+
+export function consumeExpandedHeight(id: string, sig: string): number | undefined {
+  const entry = expandedHeightCache.get(id);
+  if (!entry || entry.sig !== sig) return undefined;
+  expandedHeightCache.delete(id);
+  return entry.height;
+}
+
+export function deleteCachedWorkHeights(ids: Iterable<string>): void {
+  for (const id of ids) {
+    workHeightCache.delete(id);
+    expandedHeightCache.delete(id);
+  }
+}
+
+/** Shared zoom-folding predicate for ThoughtNode and App dimension guards. */
+export function isZoomedOutThought(
+  data: Pick<ThoughtData, 'stepKind' | 'question' | 'response' | 'isLoading' | 'generationFailed' | 'pendingApprovals' | 'isCollapsed'>,
+  zoomTier: 'work' | 'map' | 'glyph',
+  runLocked = false,
+): boolean {
+  if (zoomTier === 'work') return false;
+  if (data.isCollapsed) return true;
+  if (awaitingInput(data) !== null) return false;
+  const hasOpenQuestion = !!data.isLoading && (data.pendingApprovals ?? []).some((p) => !p.answered);
+  if (hasOpenQuestion) return false;
+  const isParadigmNode = data.stepKind === 'human' || data.stepKind === 'prompt';
+  if (isParadigmNode && runLocked) return false;
+  return true;
+}
 
 // Estimated rendered height of a node — fallback when React Flow hasn't
 // measured the DOM yet (fresh nodes) and for collapse shifting. Every
@@ -9,30 +132,310 @@ import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_COL_WIDTH, LAYOUT_H_GAP, LAYOUT_V_GAP }
 // — an uncapped formula here would keep spreading nodes for content the
 // card no longer grows for.
 export function estimateNodeHeight(node: ThoughtNode): number {
-  if (node.data.isCollapsed) return COLLAPSED_LAYOUT_HEIGHT;
-  // Calibrated against measured DOM heights (2026-08): CJK markdown renders
-  // ~1px per char at card width before the 400px CSS cap, chrome (header +
-  // takeaway line + follow-up input + paddings) runs ~215px, and each
-  // highlight row adds its own line. Under-estimating here is what made
-  // map-mode relayout overlap once zoomed back in.
-  const questionH = Math.min(180, 40 + (node.data.question || '').length / 1.2);
-  const responseH = Math.min(400, (node.data.response || '').length / 1.05);
-  const highlightsH = (node.data.highlights?.length ?? 0) * 26;
-  // tool fingerprints + composition bar render an extra header row on
-  // imported turns — un-counted, tool-heavy codex cards overlapped
-  const insightH = (node.data.attachments?.length ?? 0) > 0 ? 30 : 0;
-  const estimated = 215 + questionH + responseH + highlightsH + insightH;
-  return Math.max(260, Math.min(930, estimated));
+  const d = node.data;
+  if (d.isCollapsed) return COLLAPSED_LAYOUT_HEIGHT;
+
+  const branchH = d.branchContext ? 54 : 0;
+  const highlightsH = (d.highlights?.length ?? 0) * 26;
+  const insightH = (d.attachments?.length ?? 0) > 0 ? 30 : 0;
+  const awaiting = awaitingInput(d);
+
+  if (awaiting) {
+    const base = awaiting === 'human' ? 260 : 210;
+    return base + branchH + highlightsH;
+  }
+
+  const q = d.question || '';
+  const qLines = (q.match(/\n/g)?.length ?? 0) + 1;
+  // Calibrated against measured DOM heights: CJK markdown renders ~1px per
+  // char before the 180px/400px CSS caps, while explicit line breaks expand
+  // short multiline content faster than raw char count.
+  const questionH = Math.min(QUESTION_MAX_HEIGHT, Math.max(36 + q.length / 1.2, qLines * 22 + 12));
+
+  if (d.stepKind === 'human') {
+    const estimated = 155 + questionH + highlightsH + branchH + insightH;
+    return Math.max(220, Math.min(520, estimated));
+  }
+
+  const r = d.response || '';
+  const summary = activeSummary(d);
+  const showSummary = !!summary && r.length > 400 && !d.isLoading && !d.isEditingResponse;
+
+  let responseH = 0;
+  let chromeH = 215;
+  if (d.isLoading) {
+    chromeH = 125;
+    if (d.pendingApprovals?.length) {
+      responseH = Math.min(400, d.pendingApprovals.length * 160);
+    } else if (d.agentTrace?.length && (!r || d.restreaming)) {
+      responseH = Math.min(260, d.agentTrace.length * 42 + (d.reasoning ? 102 : 0));
+    } else if (r && !d.restreaming) {
+      responseH = Math.min(180, 40 + r.length / 1.2) + (d.reasoning ? 102 : 0);
+    } else if (d.reasoning) {
+      responseH = Math.min(140, 40 + d.reasoning.length / 1.5);
+    } else {
+      responseH = 28;
+    }
+  } else if (showSummary) {
+    responseH = Math.min(140, 48 + (summary?.length ?? 0) / 1.1);
+  } else {
+    const rLines = (r.match(/\n/g)?.length ?? 0) + 1;
+    responseH = r ? Math.min(400, Math.max(r.length / 1.05, rLines * 24)) : 0;
+  }
+
+  const refsH = (d.references?.length ?? 0) > 0 && !d.isLoading && !d.isEditingResponse ? 28 : 0;
+  const reasoningH = !showSummary && !d.isLoading && !d.isEditingResponse && d.reasonings?.[d.responseIndex] ? 26 : 0;
+  const failedH = d.generationFailed && !d.isLoading ? 48 : 0;
+
+  const estimated = chromeH + questionH + responseH + highlightsH + insightH + branchH + refsH + reasoningH + failedH;
+  return Math.max(260, Math.min(1020, estimated));
 }
 
-// Height used for layout: the larger of the measured DOM height (React
-// Flow's ResizeObserver writes `measured` back through onNodesChange) and
-// the estimate. The max matters: while zoomed out, semantic zoom renders
-// small thumbnail cards, so `measured` under-reports the full-size height —
-// laying out with it would overlap once the user zooms back in. Slightly
-// generous spacing beats overlapping cards.
+// Height used for layout: collapsed nodes always use COLLAPSED_LAYOUT_HEIGHT so
+// stale pre-collapse measurements never leak into layout or toggleCollapse;
+// expanded nodes use the largest of cached work height, measured height, and
+// estimateNodeHeight.
 export function nodeHeight(node: ThoughtNode): number {
-  return Math.max(node.measured?.height ?? 0, estimateNodeHeight(node));
+  if (node.data.isCollapsed) return COLLAPSED_LAYOUT_HEIGHT;
+  const cached = getCachedWorkHeight(node.id, workHeightSignature(node.data));
+  return Math.max(cached ?? node.measured?.height ?? 0, estimateNodeHeight(node));
+}
+
+/**
+ * When a non-collapsed ThoughtNode grows in work tier (e.g. an awaiting input
+ * block receives an answer or an expanded card exceeds its estimate), push down
+ * colliding direct structural children (< 12px clearance) and their structural
+ * descendants, preserving vertical chain alignment.
+ */
+export function reconcileChildCollisions(
+  nodes: ThoughtNode[],
+  edges: ThoughtEdge[],
+  grownNodeId: string,
+  newHeight: number,
+): ThoughtNode[] {
+  const parent = nodes.find((n) => n.id === grownNodeId);
+  if (!parent || parent.data.isCollapsed) return nodes;
+  if (['note', 'file', 'link', 'frame'].includes(parent.data.stepKind ?? '')) return nodes;
+
+  const contentIds = new Set(
+    nodes.filter((n) => ['note', 'file', 'link', 'frame'].includes(n.data.stepKind ?? '')).map((n) => n.id),
+  );
+  const structuralEdges = edges.filter(
+    (e) => !e.data?.isCrossLink && !contentIds.has(e.source) && !contentIds.has(e.target),
+  );
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+
+  const directChildren = structuralEdges
+    .filter((e) => e.source === grownNodeId && !e.data?.isBranchFromSelection)
+    .map((e) => byId.get(e.target))
+    .filter((c): c is ThoughtNode => !!c && !contentIds.has(c.id));
+
+  if (directChildren.length === 0) return nodes;
+
+  const parentBottom = parent.position.y + newHeight;
+  const targetY = parentBottom + LAYOUT_V_GAP;
+  const shifts = new Map<string, number>();
+
+  for (const child of directChildren) {
+    const horizOverlap =
+      child.position.x < parent.position.x + NODE_CSS_WIDTH &&
+      child.position.x + NODE_CSS_WIDTH > parent.position.x;
+    if (!horizOverlap) continue;
+    if (child.position.y >= parent.position.y && child.position.y < parentBottom + 12) {
+      const delta = targetY - child.position.y;
+      if (delta <= 0) continue;
+      shifts.set(child.id, Math.max(shifts.get(child.id) ?? 0, delta));
+      for (const dId of new Set(getDescendantIds(child.id, structuralEdges))) {
+        shifts.set(dId, Math.max(shifts.get(dId) ?? 0, delta));
+      }
+    }
+  }
+
+  if (shifts.size === 0) return nodes;
+
+  return nodes.map((n) => {
+    const delta = shifts.get(n.id);
+    return delta ? { ...n, position: { ...n.position, y: n.position.y + delta } } : n;
+  });
+}
+
+/**
+ * When a non-collapsed ThoughtNode shrinks (e.g. showSummaryCard replaces a
+ * tall streamed response after reconcileChildCollisions pushed children down),
+ * pull previously pushed direct structural children (and their structural
+ * descendants) back up toward their pre-push y, capped below the parent's new
+ * bottom + LAYOUT_V_GAP (and any other continued parents) and never above prePushY.
+ */
+export function restoreReconciledChildren(
+  nodes: ThoughtNode[],
+  edges: ThoughtEdge[],
+  shrunkNodeId: string,
+  newHeight: number,
+  pushedPreY: ReadonlyMap<string, number>,
+): { nodes: ThoughtNode[]; remainingPreY: Map<string, number> } {
+  const remainingPreY = new Map(pushedPreY);
+  const parent = nodes.find((n) => n.id === shrunkNodeId);
+  if (!parent || parent.data.isCollapsed || pushedPreY.size === 0) {
+    return { nodes, remainingPreY };
+  }
+  if (['note', 'file', 'link', 'frame'].includes(parent.data.stepKind ?? '')) {
+    return { nodes, remainingPreY };
+  }
+
+  const contentIds = new Set(
+    nodes.filter((n) => ['note', 'file', 'link', 'frame'].includes(n.data.stepKind ?? '')).map((n) => n.id),
+  );
+  const structuralEdges = edges.filter(
+    (e) => !e.data?.isCrossLink && !contentIds.has(e.source) && !contentIds.has(e.target),
+  );
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+
+  const directChildren = structuralEdges
+    .filter((e) => e.source === shrunkNodeId && !e.data?.isBranchFromSelection)
+    .map((e) => byId.get(e.target))
+    .filter((c): c is ThoughtNode => !!c && !contentIds.has(c.id));
+
+  if (directChildren.length === 0) {
+    remainingPreY.clear();
+    return { nodes, remainingPreY };
+  }
+
+  const minChildY = parent.position.y + newHeight + LAYOUT_V_GAP;
+  const directDesired = new Map<string, number>();
+
+  for (const child of directChildren) {
+    const prePushY = remainingPreY.get(child.id);
+    if (prePushY === undefined) continue;
+
+    const horizOverlap =
+      child.position.x < parent.position.x + NODE_CSS_WIDTH &&
+      child.position.x + NODE_CSS_WIDTH > parent.position.x;
+    if (!horizOverlap) {
+      remainingPreY.delete(child.id);
+      continue;
+    }
+
+    const targetY = Math.max(prePushY, minChildY);
+    const delta = child.position.y > targetY + 0.5 ? targetY - child.position.y : 0;
+    directDesired.set(child.id, delta);
+  }
+
+  if (directDesired.size === 0) {
+    return { nodes, remainingPreY };
+  }
+
+  // Collect affected subgraph (direct pushed children + all structural descendants) safely
+  const adj = new Map<string, string[]>();
+  for (const e of structuralEdges) {
+    let list = adj.get(e.source);
+    if (!list) {
+      list = [];
+      adj.set(e.source, list);
+    }
+    list.push(e.target);
+  }
+
+  const subgraphIds = new Set<string>(directDesired.keys());
+  const bfsQueue = [...subgraphIds];
+  while (bfsQueue.length > 0) {
+    const u = bfsQueue.shift()!;
+    for (const v of adj.get(u) ?? []) {
+      if (v !== shrunkNodeId && !subgraphIds.has(v)) {
+        subgraphIds.add(v);
+        bfsQueue.push(v);
+      }
+    }
+  }
+
+  // Topological sort across subgraphIds (with cycle-safe fallback)
+  const inDegree = new Map<string, number>();
+  const subParents = new Map<string, string[]>();
+  const subAdj = new Map<string, string[]>();
+  for (const id of subgraphIds) {
+    inDegree.set(id, 0);
+    subParents.set(id, []);
+    subAdj.set(id, []);
+  }
+  for (const e of structuralEdges) {
+    if (subgraphIds.has(e.source) && subgraphIds.has(e.target)) {
+      subAdj.get(e.source)!.push(e.target);
+      subParents.get(e.target)!.push(e.source);
+      inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
+    }
+  }
+
+  const topoQueue: string[] = [];
+  for (const [id, deg] of inDegree) {
+    if (deg === 0) topoQueue.push(id);
+  }
+  const topoOrder: string[] = [];
+  while (topoQueue.length > 0) {
+    const u = topoQueue.shift()!;
+    topoOrder.push(u);
+    for (const v of subAdj.get(u) ?? []) {
+      const nextDeg = (inDegree.get(v) ?? 0) - 1;
+      inDegree.set(v, nextDeg);
+      if (nextDeg === 0) topoQueue.push(v);
+    }
+  }
+  if (topoOrder.length < subgraphIds.size) {
+    const seen = new Set(topoOrder);
+    for (const id of subgraphIds) {
+      if (!seen.has(id)) topoOrder.push(id);
+    }
+  }
+
+  // Propagate upward shifts in topological order, clamping every node against external parents' floors
+  const finalDelta = new Map<string, number>();
+  let hasShift = false;
+  for (const id of topoOrder) {
+    const node = byId.get(id);
+    if (!node) {
+      finalDelta.set(id, 0);
+      continue;
+    }
+
+    let desired = -Infinity;
+    const direct = directDesired.get(id);
+    if (direct !== undefined) {
+      desired = Math.max(desired, direct);
+    }
+    for (const pId of subParents.get(id) ?? []) {
+      const pDelta = finalDelta.get(pId);
+      if (pDelta !== undefined) {
+        desired = Math.max(desired, pDelta);
+      }
+    }
+
+    let otherParentsFloor = -Infinity;
+    for (const e of structuralEdges) {
+      if (e.target !== id || e.source === shrunkNodeId || subgraphIds.has(e.source)) continue;
+      const other = byId.get(e.source);
+      if (!other) continue;
+      const floor = e.data?.isBranchFromSelection
+        ? other.position.y
+        : other.position.y + nodeHeight(other) + LAYOUT_V_GAP;
+      otherParentsFloor = Math.max(otherParentsFloor, floor);
+    }
+
+    const rawDelta = desired === -Infinity ? 0 : Math.min(0, Math.max(desired, otherParentsFloor - node.position.y));
+    const appliedDelta = rawDelta < -0.5 ? rawDelta : 0;
+    finalDelta.set(id, appliedDelta);
+    if (appliedDelta !== 0) hasShift = true;
+
+    const prePushY = remainingPreY.get(id);
+    if (prePushY !== undefined && direct !== undefined && node.position.y + appliedDelta <= prePushY + 0.5) {
+      remainingPreY.delete(id);
+    }
+  }
+
+  if (!hasShift) return { nodes, remainingPreY };
+
+  const updated = nodes.map((n) => {
+    const delta = finalDelta.get(n.id);
+    return delta ? { ...n, position: { ...n.position, y: n.position.y + delta } } : n;
+  });
+  return { nodes: updated, remainingPreY };
 }
 
 /**

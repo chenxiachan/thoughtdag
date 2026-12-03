@@ -32,7 +32,7 @@ import type { StoreState } from './types';
 // across plaques and classifications aware of what the thinking already
 // ruled out or decided — the lines read as one progression, not islands.
 export const SUMMARY_MIN_CHARS = 400;
-export function generateSummary(nodeId: string, question: string, response: string, setSummary: (id: string, summary: string, forResponse: string, type?: string, topic?: string, confidence?: number, conclusive?: number) => void, mapLines?: string[], ladder?: { model?: string; set: (id: string, forResponse: string, ladder: Ladder | null) => void } & LadderOptions) {
+export function generateSummary(nodeId: string, question: string, response: string, setSummary: (id: string, summary: string | undefined, forResponse: string, type?: string, topic?: string, confidence?: number, conclusive?: number) => void, mapLines?: string[], ladder?: { model?: string; set: (id: string, forResponse: string, ladder: Ladder | null) => void } & LadderOptions) {
   if (response.length < SUMMARY_MIN_CHARS) return;
   // One rule for who summarises: the model that answered when it is an API
   // model, then the shared background order (lib/background-model.ts), which
@@ -49,6 +49,11 @@ export function generateSummary(nodeId: string, question: string, response: stri
   const settle = (text: string, topic: string | undefined, modelType: string) => judged.then((j) => {
     if (j) setSummary(nodeId, text, response, j.kind, topic, j.p, j.conclusive);
     else setSummary(nodeId, text, response, modelType, topic);
+  });
+  // Persist the judge's epistemic verdict even when no API chat model can
+  // write the takeaway/ladder (e.g. agent-only setup with a configured judge).
+  const persistJudgedOnly = () => judged.then((j) => {
+    if (j) setSummary(nodeId, undefined, response, j.kind, undefined, j.p, j.conclusive);
   });
   // The plain line on its own: the route from before the ladder, still used when no
   // ladder is wanted, and as the fallback when the ladder call came back unusable.
@@ -70,7 +75,7 @@ export function generateSummary(nodeId: string, question: string, response: stri
     const text = three ? three[3].trim() : (two ? two[2].trim() : line);
     return settle(text, topic, modelType);
   });
-  if (!ladder) { void viaLine().catch(noteSummaryFailure); return; }
+  if (!ladder) { void viaLine().catch((e) => { noteSummaryFailure(e); return persistJudgedOnly(); }); return; }
   // The zoom ladder (lib/ladder.ts): ONE call writes topic, takeaway and brief with
   // the thread in view and points at the evidence sentences. Its takeaway IS the
   // plaque's line, so no second line is written; when it lands, setLadder also
@@ -85,7 +90,7 @@ export function generateSummary(nodeId: string, question: string, response: stri
     ladder.set(nodeId, response, l);
     if (l) await settle(levelText(l, 1), levelText(l, 0), l.move ?? 'insight');
     else await viaLine();
-  })().catch(noteSummaryFailure).finally(() => inFlight.delete(nodeId));
+  })().catch((e) => { noteSummaryFailure(e); return persistJudgedOnly(); }).finally(() => inFlight.delete(nodeId));
 }
 
 // A summary that no model wrote is said once per session, with what the

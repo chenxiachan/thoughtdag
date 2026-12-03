@@ -113,7 +113,7 @@ export interface HighlightSlice {
   addHighlight: (nodeId: string, highlight: Highlight) => void;
   removeHighlight: (nodeId: string, highlightId: string) => void;
   setHighlightMode: (nodeId: string, mode: 'off' | 'tag' | 'filter') => void;
-  setSummary: (nodeId: string, summary: string, forResponse: string, type?: string, topic?: string, confidence?: number, conclusive?: number) => void;
+  setSummary: (nodeId: string, summary: string | undefined, forResponse: string, type?: string, topic?: string, confidence?: number, conclusive?: number) => void;
   /** store a version's zoom ladder (lib/ladder.ts); also refreshes the plain summary and topic from it */
   setLadder: (nodeId: string, forResponse: string, ladder: Ladder | null) => void;
   setMaterialSummary: (nodeId: string, summary: string, topic?: string) => void;

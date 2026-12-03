@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
   ReactFlow,
   Background,
@@ -37,13 +37,13 @@ import MaterialReader from './components/MaterialReader';
 import ProjectSwitcher from './components/ProjectSwitcher';
 import SessionAtlas from './components/SessionAtlas';
 import { useStore } from './store';
-import { undoState } from './store/slices/history';
+import { sameGraph, undoState } from './store/slices/history';
 import { shownStaleIds } from './lib/stale-judge';
 import { frameMembers } from './lib/frames';
 import { useProjects, adoptImportedProject, markInstantiatedFrom } from './store/projects';
 import { projectStorageKey } from './store/projects';
 import { set as idbSet } from 'idb-keyval';
-import { instantiateParadigm } from './lib/paradigm';
+import { instantiateParadigm, isRunLocked } from './lib/paradigm';
 import { isContentKind, spawnContentNode, ingestFiles, fetchLinkIntoNode, clipboardTextToMarkdown } from './lib/content';
 import { generateId, isImeComposing } from './utils';
 import { recapToNote, recapCamera } from './lib/recap';
@@ -54,7 +54,8 @@ import { buildContext } from './store/context-builder';
 import { exportActiveParadigm, exportActiveProjectJson, exportEventLogCsv } from './lib/export';
 import { countTokens } from './utils';
 import { buildExampleGraph } from './lib/example-graph';
-import { COLORS, FRAME_COLORS, PANEL_INSET } from './lib/constants';
+import { COLORS, COLLAPSED_LAYOUT_HEIGHT, FRAME_COLORS, NODE_CSS_WIDTH, PANEL_INSET } from './lib/constants';
+import { estimateNodeHeight, getCachedWorkHeight, getSharedZoomTier, isZoomedOutThought, reconcileChildCollisions, restoreReconciledChildren, setSharedZoomTier, workHeightSignature } from './lib/layout';
 import { panelShift } from './lib/panel-shift';
 import { useReaderDock } from './lib/reader-dock';
 import { migrateActiveCanvasToVault, gcVaultAtBoot } from './lib/attachment-vault-boot';
@@ -89,7 +90,7 @@ import { pluginUpdateCommand } from './lib/plugin-update';
 import { useT, t as ti, fmt, useI18n } from './i18n';
 import { isViewerMode, buildViewerLink } from './lib/viewer';
 import { useModels } from './lib/use-models';
-import { useZoomTier } from './lib/use-map-mode';
+import { useZoomTier, type ZoomTier } from './lib/use-map-mode';
 import { TimelineBar } from './components/ui/TimelineBar';
 import TimelineOverviewModal from './components/ui/TimelineOverviewModal';
 import { useStore as useRfStore, useReactFlow } from '@xyflow/react';
@@ -346,6 +347,9 @@ function Canvas() {
   // reset the recenter baseline and refit the viewport.
   const afterProjectSwitch = useCallback(() => {
     prevNodeCount.current = useStore.getState().nodes.length;
+    reconcileBaseRef.current.clear();
+    unmountedOnUndoRef.current.clear();
+    reconcilePushedRef.current.clear();
     setTimeout(() => rfInstance.current?.fitView({ duration: 300, padding: 0.2 }), 50);
   }, []);
   // the memory page (rendered outside this component) switches canvases too
@@ -357,6 +361,10 @@ function Canvas() {
 
   // ── Content palette + canvas paste/drop: material lands where you point ──
   const lastMouse = useRef<{ x: number; y: number } | null>(null);
+  const zoomTierRef = useRef<ZoomTier>('work');
+  const reconcileBaseRef = useRef(new Map<string, number>());
+  const unmountedOnUndoRef = useRef(new Set<string>());
+  const reconcilePushedRef = useRef(new Map<string, Map<string, number>>());
 
   // Frame: a labeled background region for wayfinding — never in context
   const spawnFrame = useCallback((pos: { x: number; y: number }) => {
@@ -551,10 +559,144 @@ function Canvas() {
   // closure: a click that both mutates a node (e.g. submitting a human turn)
   // and emits a selection change in the same tick would otherwise clobber
   // the mutation with the stale pre-render snapshot.
+  // Also guard dimension updates when zoomed out so ResizeObserver can never
+  // overwrite measured.height below a ThoughtNode's work/estimated height,
+  // and reconcile colliding structural children on genuine work-tier growth.
   const onNodesChange: OnNodesChange = useCallback(
     (changes) => {
-      const current = useStore.getState().nodes;
-      setNodes(applyNodeChanges(changes, current) as typeof current);
+      const state = useStore.getState();
+      const current = state.nodes;
+      const tierAttr = document.querySelector('.react-flow')?.getAttribute('data-zoom-tier');
+      const tier: ZoomTier = tierAttr === 'map' || tierAttr === 'glyph' || tierAttr === 'work'
+        ? tierAttr
+        : getSharedZoomTier();
+      const hasParadigm = current.some((n) => n.data.stepKind === 'human' || n.data.stepKind === 'prompt');
+      const runLocked = hasParadigm && isRunLocked(current);
+      const prevMeasured = new Map(current.map((n) => [n.id, n.measured?.height ?? 0]));
+      const byId = new Map(current.map((n) => [n.id, n]));
+
+      const sanitized = changes.map((c) => {
+        if (c.type !== 'dimensions' || !c.dimensions) return c;
+        const n = byId.get(c.id);
+        if (!n) return c;
+        const sk = n.data.stepKind ?? '';
+        if (['note', 'file', 'link', 'frame'].includes(sk)) return c;
+        if (tier !== 'work' && isZoomedOutThought(n.data, tier, runLocked)) {
+          if (n.data.isCollapsed) {
+            return c.dimensions.height < COLLAPSED_LAYOUT_HEIGHT
+              ? { ...c, dimensions: { ...c.dimensions, height: COLLAPSED_LAYOUT_HEIGHT } }
+              : c;
+          }
+          const sig = workHeightSignature(n.data);
+          const cached = getCachedWorkHeight(n.id, sig);
+          const floor = cached !== undefined
+            ? cached
+            : Math.max(n.measured?.height ?? 0, estimateNodeHeight(n));
+          if (c.dimensions.height < floor) {
+            return { ...c, dimensions: { ...c.dimensions, height: floor } };
+          }
+        }
+        return c;
+      });
+
+      const appliedNext = applyNodeChanges(sanitized, current) as typeof current;
+      let next = appliedNext;
+      let reconciled = false;
+
+      for (const c of sanitized) {
+        if (c.type === 'position' && c.dragging) {
+          reconcilePushedRef.current.delete(c.id);
+          for (const [, childMap] of reconcilePushedRef.current) {
+            childMap.delete(c.id);
+          }
+          continue;
+        }
+        if (c.type !== 'dimensions' || !c.dimensions) continue;
+        const n = next.find((x) => x.id === c.id);
+        if (!n) continue;
+        const sk = n.data.stepKind ?? '';
+        if (['note', 'file', 'link', 'frame'].includes(sk)) continue;
+        const wasCulledOnUndo = unmountedOnUndoRef.current.delete(n.id);
+        const prevH = prevMeasured.get(n.id) ?? 0;
+        const newH = c.dimensions.height;
+        if (n.data.isCollapsed || newH <= 0 || (!wasCulledOnUndo && prevH <= 0)) {
+          reconcileBaseRef.current.delete(n.id);
+          if (n.data.isCollapsed) reconcilePushedRef.current.delete(n.id);
+          continue;
+        }
+        const base = prevH > 0
+          ? Math.min(prevH, reconcileBaseRef.current.get(n.id) ?? prevH)
+          : newH;
+        if (tier === 'work' && prevH > 0 && newH < prevH - 20) {
+          reconcileBaseRef.current.set(n.id, newH);
+          const pushedMap = reconcilePushedRef.current.get(n.id);
+          if (pushedMap && pushedMap.size > 0) {
+            const restored = restoreReconciledChildren(next, state.edges, n.id, newH, pushedMap);
+            if (restored.remainingPreY.size > 0) {
+              reconcilePushedRef.current.set(n.id, restored.remainingPreY);
+            } else {
+              reconcilePushedRef.current.delete(n.id);
+            }
+            if (restored.nodes !== next) {
+              next = restored.nodes;
+              reconciled = true;
+            }
+          }
+        } else if (wasCulledOnUndo || newH > base + 12) {
+          reconcileBaseRef.current.set(n.id, newH);
+          const beforeNodes = next;
+          const shifted = reconcileChildCollisions(beforeNodes, state.edges, n.id, newH);
+          if (shifted !== beforeNodes) {
+            let pushedMap = reconcilePushedRef.current.get(n.id);
+            if (!pushedMap) {
+              pushedMap = new Map<string, number>();
+              reconcilePushedRef.current.set(n.id, pushedMap);
+            }
+            const beforeById = new Map(beforeNodes.map((x) => [x.id, x]));
+            const afterById = new Map(shifted.map((x) => [x.id, x]));
+            for (const e of state.edges) {
+              if (e.source !== n.id || e.data?.isCrossLink || e.data?.isBranchFromSelection) continue;
+              const prevChild = beforeById.get(e.target);
+              const nextChild = afterById.get(e.target);
+              if (prevChild && nextChild && nextChild.position.y > prevChild.position.y && !pushedMap.has(e.target)) {
+                pushedMap.set(e.target, prevChild.position.y);
+              }
+            }
+            next = shifted;
+            reconciled = true;
+          }
+        } else {
+          reconcileBaseRef.current.set(n.id, Math.min(base, newH));
+        }
+      }
+
+      if (reconciled) {
+        const top = state.history[state.historyIndex];
+        if (top && sameGraph(top, { nodes: appliedNext, edges: state.edges })) {
+          const appliedById = new Map(appliedNext.map((n) => [n.id, n]));
+          const shiftedPositions = new Map<string, { x: number; y: number }>();
+          for (const n of next) {
+            const prevPos = appliedById.get(n.id)?.position;
+            if (!prevPos || n.position.x !== prevPos.x || n.position.y !== prevPos.y) {
+              shiftedPositions.set(n.id, n.position);
+            }
+          }
+          if (shiftedPositions.size > 0) {
+            const nextHistory = state.history.slice();
+            nextHistory[state.historyIndex] = {
+              ...top,
+              nodes: top.nodes.map((tn) => {
+                const pos = shiftedPositions.get(tn.id);
+                return pos ? { ...tn, position: pos } : tn;
+              }),
+            };
+            useStore.setState({ nodes: next, history: nextHistory });
+            return;
+          }
+        }
+      }
+
+      setNodes(next);
     },
     [setNodes]
   );
@@ -572,6 +714,10 @@ function Canvas() {
   const onNodeDragStart: OnNodeDrag<ThoughtNodeType> = useCallback((_e, node) => {
     // a move is a step of its own: settle anything unrecorded before it
     useStore.getState().pushHistory();
+    reconcilePushedRef.current.delete(node.id);
+    for (const [, childMap] of reconcilePushedRef.current) {
+      childMap.delete(node.id);
+    }
     // unlinked frames (frameCarry === false) move alone — the state while
     // the frame itself is still being adjusted over its nodes
     if (node.data.stepKind !== 'frame' || node.data.frameCarry === false) return;
@@ -585,6 +731,12 @@ function Canvas() {
       .filter((n) => !n.selected)
       .map((n) => ({ id: n.id, start: n.position }));
     if (members.length === 0) return;
+    for (const m of members) {
+      reconcilePushedRef.current.delete(m.id);
+      for (const [, childMap] of reconcilePushedRef.current) {
+        childMap.delete(m.id);
+      }
+    }
     frameDrag.current = { frameId: frame.id, start: frame.position, members };
   }, []);
   const onNodeDrag: OnNodeDrag<ThoughtNodeType> = useCallback((_e, node) => {
@@ -1245,7 +1397,13 @@ function Canvas() {
         ) : (
           <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--canvas-dot)" />
         )}
-        <ZoomTierTag />
+        <ZoomTierTag zoomTierRef={zoomTierRef} />
+        <UndoReconciler
+          displayNodes={displayNodes}
+          reconcileBaseRef={reconcileBaseRef}
+          unmountedOnUndoRef={unmountedOnUndoRef}
+          reconcilePushedRef={reconcilePushedRef}
+        />
         <ThoughtMapPill panelShiftWidth={panelOpen ? livePanelWidth : 0} />
         <TimelineBar />
         <Controls position="bottom-left" />
@@ -2216,14 +2374,204 @@ function ThoughtMapPill({ panelShiftWidth }: { panelShiftWidth: number }) {
 }
 
 // Must live inside <ReactFlow> to reach the flow store.
-function ZoomTierTag() {
+function ZoomTierTag({ zoomTierRef }: { zoomTierRef: MutableRefObject<ZoomTier> }) {
   const tier = useZoomTier();
   const zoom = useRfStore((s) => s.transform[2]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    zoomTierRef.current = tier;
+    setSharedZoomTier(tier);
     document.querySelector('.react-flow')?.setAttribute('data-zoom-tier', tier);
-  }, [tier]);
-  useEffect(() => {
+  }, [tier, zoomTierRef]);
+  useLayoutEffect(() => () => setSharedZoomTier('work'), []);
+  useLayoutEffect(() => {
     (document.querySelector('.react-flow') as HTMLElement | null)?.style.setProperty('--tdag-zoom', String(zoom));
   }, [zoom]);
+  return null;
+}
+
+// Reconciles structural child collisions after undo()/redo() once React Flow's
+// StoreUpdater commits the restored DOM, so persistent local UI expansions
+// (ReasoningDisclosure, DecisionsDisclosure, inline follow-up, !panelOwnsComposer)
+// never leave children overlapped while reverted awaiting nodes render at true
+// height and zoomed-out/offscreen nodes drop stale cur?.measured locks.
+function UndoReconciler({
+  displayNodes,
+  reconcileBaseRef,
+  unmountedOnUndoRef,
+  reconcilePushedRef,
+}: {
+  displayNodes: ThoughtNodeType[];
+  reconcileBaseRef: MutableRefObject<Map<string, number>>;
+  unmountedOnUndoRef: MutableRefObject<Set<string>>;
+  reconcilePushedRef: MutableRefObject<Map<string, Map<string, number>>>;
+}) {
+  const rfNodes = useRfStore((s) => s.nodes);
+  const lastEvent = useStore((s) => s.events[s.events.length - 1]);
+  const activeProjectId = useProjects((s) => s.activeId);
+  const prevActiveIdRef = useRef(activeProjectId);
+  const prevEventRef = useRef(lastEvent);
+  const pendingUndoRef = useRef(false);
+  const prevWorkSigRef = useRef<Map<string, string> | null>(null);
+  const undoFallbackRef = useRef<Map<string, number>>(new Map());
+
+  useLayoutEffect(() => {
+    const state = useStore.getState();
+    const current = state.nodes;
+    if (prevWorkSigRef.current === null) {
+      prevWorkSigRef.current = new Map(current.map((n) => [n.id, workHeightSignature(n.data)]));
+    }
+
+    if (activeProjectId !== prevActiveIdRef.current) {
+      prevActiveIdRef.current = activeProjectId;
+      prevEventRef.current = lastEvent;
+      pendingUndoRef.current = false;
+      unmountedOnUndoRef.current.clear();
+      reconcilePushedRef.current.clear();
+      undoFallbackRef.current.clear();
+      prevWorkSigRef.current = new Map(current.map((n) => [n.id, workHeightSignature(n.data)]));
+      return;
+    }
+
+    if (lastEvent !== prevEventRef.current) {
+      prevEventRef.current = lastEvent;
+      if (lastEvent?.op === 'undo' || lastEvent?.op === 'redo') {
+        pendingUndoRef.current = true;
+        reconcilePushedRef.current.clear();
+        undoFallbackRef.current.clear();
+        const prevSigs = prevWorkSigRef.current;
+        let sanitizedAny = false;
+        const sanitizedNodes = current.map((n) => {
+          const sk = n.data.stepKind ?? '';
+          if (['note', 'file', 'link', 'frame'].includes(sk)) return n;
+          const sig = workHeightSignature(n.data);
+          const prevSig = prevSigs.get(n.id);
+          if (prevSig !== undefined && sig !== prevSig) {
+            reconcileBaseRef.current.delete(n.id);
+            const fallbackH = n.data.isCollapsed
+              ? COLLAPSED_LAYOUT_HEIGHT
+              : (getCachedWorkHeight(n.id, sig) ?? estimateNodeHeight(n));
+            if (!n.data.isCollapsed) {
+              undoFallbackRef.current.set(n.id, fallbackH);
+            }
+            sanitizedAny = true;
+            return {
+              ...n,
+              measured: { width: n.measured?.width ?? NODE_CSS_WIDTH, height: fallbackH },
+            };
+          }
+          return n;
+        });
+        prevWorkSigRef.current = new Map(current.map((n) => [n.id, workHeightSignature(n.data)]));
+        if (sanitizedAny) {
+          useStore.setState({ nodes: sanitizedNodes });
+          return;
+        }
+      }
+    }
+
+    if (!pendingUndoRef.current) {
+      prevWorkSigRef.current = new Map(current.map((n) => [n.id, workHeightSignature(n.data)]));
+      return;
+    }
+
+    if (rfNodes !== displayNodes) return;
+
+    pendingUndoRef.current = false;
+    prevWorkSigRef.current = new Map(current.map((n) => [n.id, workHeightSignature(n.data)]));
+    const fallbackMap = undoFallbackRef.current;
+    undoFallbackRef.current = new Map();
+
+    let next = current;
+    let reconciled = false;
+    let measuredSynced = false;
+    const tierAttr = document.querySelector('.react-flow')?.getAttribute('data-zoom-tier');
+    const tier: ZoomTier = tierAttr === 'map' || tierAttr === 'glyph' || tierAttr === 'work'
+      ? tierAttr
+      : getSharedZoomTier();
+
+    const applyReconcile = (nodeId: string, height: number) => {
+      const shifted = reconcileChildCollisions(next, state.edges, nodeId, height);
+      if (shifted !== next) {
+        let pushedMap = reconcilePushedRef.current.get(nodeId);
+        if (!pushedMap) {
+          pushedMap = new Map<string, number>();
+          reconcilePushedRef.current.set(nodeId, pushedMap);
+        }
+        const beforeById = new Map(next.map((x) => [x.id, x]));
+        const afterById = new Map(shifted.map((x) => [x.id, x]));
+        for (const e of state.edges) {
+          if (e.source !== nodeId || e.data?.isCrossLink || e.data?.isBranchFromSelection) continue;
+          const prevChild = beforeById.get(e.target);
+          const nextChild = afterById.get(e.target);
+          if (prevChild && nextChild && nextChild.position.y > prevChild.position.y && !pushedMap.has(e.target)) {
+            pushedMap.set(e.target, prevChild.position.y);
+          }
+        }
+        next = shifted;
+        reconciled = true;
+      }
+    };
+
+    for (const n of current) {
+      const sk = n.data.stepKind ?? '';
+      if (['note', 'file', 'link', 'frame'].includes(sk)) continue;
+      if (n.data.isCollapsed) {
+        reconcileBaseRef.current.delete(n.id);
+        unmountedOnUndoRef.current.delete(n.id);
+        continue;
+      }
+      const el = document.querySelector(`.react-flow__node[data-id="${CSS.escape(n.id)}"]`) as HTMLElement | null;
+      const domH = el?.offsetHeight ?? 0;
+      if (!el || domH <= 0) {
+        unmountedOnUndoRef.current.add(n.id);
+        const fallbackH = fallbackMap.get(n.id);
+        const culledH = fallbackH !== undefined ? fallbackH : (n.measured?.height ?? 0);
+        if (culledH > 0) {
+          reconcileBaseRef.current.set(n.id, culledH);
+          applyReconcile(n.id, culledH);
+        } else {
+          reconcileBaseRef.current.delete(n.id);
+        }
+        continue;
+      }
+      unmountedOnUndoRef.current.delete(n.id);
+      reconcileBaseRef.current.set(n.id, domH);
+      if (tier === 'work' && n.measured?.height !== domH) {
+        next = next.map((x) => (x.id === n.id ? { ...x, measured: { width: x.measured?.width ?? NODE_CSS_WIDTH, height: domH } } : x));
+        measuredSynced = true;
+      }
+      applyReconcile(n.id, domH);
+    }
+
+    if (reconciled) {
+      const top = state.history[state.historyIndex];
+      if (top && sameGraph(top, { nodes: current, edges: state.edges })) {
+        const currentById = new Map(current.map((n) => [n.id, n]));
+        const shiftedPositions = new Map<string, { x: number; y: number }>();
+        for (const n of next) {
+          const prevPos = currentById.get(n.id)?.position;
+          if (!prevPos || n.position.x !== prevPos.x || n.position.y !== prevPos.y) {
+            shiftedPositions.set(n.id, n.position);
+          }
+        }
+        if (shiftedPositions.size > 0) {
+          const nextHistory = state.history.slice();
+          nextHistory[state.historyIndex] = {
+            ...top,
+            nodes: top.nodes.map((tn) => {
+              const pos = shiftedPositions.get(tn.id);
+              return pos ? { ...tn, position: pos } : tn;
+            }),
+          };
+          useStore.setState({ nodes: next, history: nextHistory });
+          return;
+        }
+      }
+      useStore.setState({ nodes: next });
+    } else if (measuredSynced) {
+      useStore.setState({ nodes: next });
+    }
+  }, [rfNodes, displayNodes, lastEvent, activeProjectId, reconcileBaseRef, unmountedOnUndoRef, reconcilePushedRef]);
+
   return null;
 }

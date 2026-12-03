@@ -33,7 +33,8 @@ try {
 } catch { /* .env is optional — env vars may come from the shell */ }
 
 const ZHIPU_KEY = process.env.ZHIPU_API_KEY;
-const QWEN_KEY = process.env.DASHSCOPE_API_KEY;
+const QWEN_KEY = (process.env.DASHSCOPE_API_KEY ?? '').trim();
+const DASHSCOPE_BASE_URL = (process.env.DASHSCOPE_BASE_URL || '').trim().replace(/\/$/, '');
 const PORT = Number(process.env.PORT) || 3001;
 
 // Optional dependency: poppler's pdftoppm renders PDF pages as images for Vision.
@@ -94,7 +95,7 @@ if (ZHIPU_KEY) {
 if (QWEN_KEY) {
   const qwen = createOpenAICompatible({
     name: 'dashscope', apiKey: QWEN_KEY,
-    baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    baseURL: DASHSCOPE_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
   });
   modelRegistry['qwen-plus'] = {
     name: 'Qwen Plus', provider: 'Qwen', vision: false, visionFallback: 'qwen-vl-plus', model: () => qwen('qwen-plus'),
@@ -693,18 +694,57 @@ app.post('/api/judge', async (req, res) => {
   try {
     const parsed = new URL(String(url));
     if (!/^https?:$/.test(parsed.protocol)) throw new Error('Only http(s) URLs are supported');
+    let targetUrl = parsed.href;
+    const isOfficialDashScope = parsed.protocol === 'https:' && (parsed.hostname === 'dashscope.aliyuncs.com' || parsed.hostname === 'dashscope-intl.aliyuncs.com');
+    let dashscopeMirror = null;
+    if (DASHSCOPE_BASE_URL) {
+      try {
+        const u = new URL(DASHSCOPE_BASE_URL);
+        dashscopeMirror = { origin: u.origin, prefix: u.pathname.replace(/\/+$/, '') };
+      } catch { /* ignore */ }
+      if (isOfficialDashScope) {
+        const suffix = parsed.pathname.replace(/^\/compatible-mode\/v1/, '') + parsed.search;
+        targetUrl = `${DASHSCOPE_BASE_URL}${suffix.startsWith('/') ? '' : '/'}${suffix}`;
+      }
+    }
+    const isMirrorDashScope = !!dashscopeMirror
+      && parsed.origin === dashscopeMirror.origin
+      && (!dashscopeMirror.prefix || parsed.pathname === dashscopeMirror.prefix || parsed.pathname.startsWith(`${dashscopeMirror.prefix}/`));
+    const isDashScope = isOfficialDashScope || isMirrorDashScope;
+    const incomingHeaders = headers && typeof headers === 'object' ? { ...headers } : {};
+    for (const k of Object.keys(incomingHeaders)) {
+      if (k.toLowerCase() === 'authorization') {
+        const v = String(incomingHeaders[k] ?? '').trim();
+        if (!v || /^Bearer\s*$/i.test(v)) delete incomingHeaders[k];
+      }
+    }
+    const hasAuth = Object.keys(incomingHeaders).some((k) => k.toLowerCase() === 'authorization');
+    if (isDashScope && !hasAuth) {
+      if (QWEN_KEY) {
+        incomingHeaders.Authorization = `Bearer ${QWEN_KEY}`;
+      } else {
+        res.status(401).json({ error: 'DASHSCOPE_API_KEY is not configured' });
+        return;
+      }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60000);
-    const r = await fetch(parsed.href, {
-      method: 'POST', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', ...(headers && typeof headers === 'object' ? headers : {}) },
-      body: JSON.stringify(body ?? {}),
-    });
-    clearTimeout(timer);
-    const text = await r.text();
-    res.status(r.status).type('application/json').send(text || '{}');
+    const onClose = () => { if (!res.writableFinished) controller.abort(); };
+    res.on('close', onClose);
+    try {
+      const r = await fetch(targetUrl, {
+        method: 'POST', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', ...incomingHeaders },
+        body: JSON.stringify(body ?? {}),
+      });
+      const text = await r.text();
+      res.status(r.status).type('application/json').send(text || '{}');
+    } finally {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    }
   } catch (e) {
-    res.status(502).json({ error: e instanceof Error ? e.message : String(e) });
+    if (!res.headersSent) res.status(502).json({ error: e instanceof Error ? e.message : String(e) });
   }
 });
 
@@ -827,6 +867,7 @@ function modelsPayload() {
       anysearch: true,
       // a DeepSeek key is at hand, so the DeepSeek engine can be picked
       deepseekSearch: !!DEEPSEEK_KEY,
+      dashscopeEnv: !!QWEN_KEY,
       scholarSearch: true,
       vision: models.some((m) => m.vision),
     },

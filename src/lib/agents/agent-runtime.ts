@@ -28,9 +28,10 @@ export const AGENT_RUNTIMES: Record<AgentRuntime, { prefix: string; label: strin
   pi: { prefix: 'pi/', label: 'Pi', rootKey: 'pi-sessions' },
   codex: { prefix: 'codex/', label: 'Codex', rootKey: 'codex-sessions' },
   'claude-code': { prefix: 'claude/', label: 'Claude Code', rootKey: 'claude-projects' },
+  agy: { prefix: 'agy/', label: 'Antigravity', rootKey: 'agy-sessions' },
 };
 /** The runtimes the shell implements today. */
-export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code'];
+export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code', 'agy'];
 
 
 /** The provider key the picker groups every agent-run model under. */
@@ -92,7 +93,7 @@ export async function agentModels(): Promise<ModelInfo[]> {
   return (await agentCatalog()).models;
 }
 
-export type AgentRoute = { cwd: string; sessionPath?: string; forkEntryId?: string; continue?: boolean };
+export type AgentRoute = { cwd: string; sessionPath?: string; sessionId?: string; forkEntryId?: string; continue?: boolean };
 
 export type CwdChoice = { cwd: string; kind: 'chosen' | 'mirrored' | 'session' | 'workspace' };
 
@@ -189,6 +190,12 @@ export async function agentOutbound(model: string | undefined, nodeId?: string):
     const { nodes, edges } = useStore.getState();
     const incoming = edges.filter((e) => e.target === nodeId);
     if (incoming.length !== 1) return { cwd: choice.cwd };
+    const isAgyExploreOrCrossLink = runtime === 'agy' && (
+      !!incoming[0].data?.isCrossLink
+      || !!incoming[0].data?.isBranchFromSelection
+      || !!nodes.find((n) => n.id === nodeId)?.data.branchContext
+    );
+    if (isAgyExploreOrCrossLink) return { cwd: choice.cwd };
     const parentId = incoming[0].source;
     const parent = nodes.find((n) => n.id === parentId);
     const sessionCwd = parent?.data.agentSession?.cwd ?? parent?.data.importSource?.cwd ?? null;
@@ -197,7 +204,29 @@ export async function agentOutbound(model: string | undefined, nodeId?: string):
     const entry = entries.find((e) => e.tailNodeId === parentId);
     if (entry) {
       const sessionPath = await agentSessionFile(runtime, entry.sessionId, parent);
-      return sessionPath ? { cwd: sessionCwd ?? choice.cwd, sessionPath, continue: true } : { cwd: choice.cwd };
+      if (sessionPath) return { cwd: sessionCwd ?? choice.cwd, sessionPath, continue: true };
+      if (runtime === 'agy') return { cwd: sessionCwd ?? choice.cwd, sessionId: entry.sessionId, continue: true };
+      return { cwd: choice.cwd };
+    }
+    if (runtime === 'agy') {
+      if (incoming[0].data?.isCrossLink || incoming[0].data?.isBranchFromSelection) return { cwd: choice.cwd };
+      if (nodes.find((n) => n.id === nodeId)?.data.branchContext) return { cwd: choice.cwd };
+      const parentSession = parent?.data.agentSession;
+      if (parentSession?.runtime === 'agy' && parentSession.sessionId) {
+        const siblingClaimed = edges.some((e) =>
+          e.source === parentId && e.target !== nodeId && !e.data?.isCrossLink && !e.data?.isBranchFromSelection
+          && nodes.find((n) => n.id === e.target)?.data.agentSession?.sessionId === parentSession.sessionId,
+        );
+        if (!siblingClaimed) {
+          return {
+            cwd: sessionCwd ?? choice.cwd,
+            sessionId: parentSession.sessionId,
+            ...(parentSession.sessionFile ? { sessionPath: parentSession.sessionFile } : {}),
+            continue: true,
+          };
+        }
+      }
+      return { cwd: choice.cwd };
     }
     // an earlier turn: Claude Code resumes at any entry of its transcript,
     // and a turn's last item is its last entry (a delegated run's items are
@@ -342,11 +371,11 @@ export async function agentCallStream(
   if (!cwd) throw new Error('no working directory for this canvas');
   const { question, context } = compileForAgent(messages);
   await writeGuard(cwd);
-  const continuing = !!route?.continue && !!route?.sessionPath;
+  const continuing = !!route?.continue && !!(route?.sessionPath || route?.sessionId);
   const materials = continuing ? '' : await materialsToDisk(nodeId, cwd);
   const ahead = continuing ? '' : [context, materials].filter(Boolean).join('\n\n');
   const prompt = ahead ? `${ahead}\n\n---\n\n${question}` : question;
-  const effort = useUiStore.getState().agentEffort || undefined;
+  const effort = target.runtime === 'agy' ? undefined : (useUiStore.getState().agentEffort || undefined);
   // what this conversation already allowed for good: every 'allowed-session'
   // decision on this canvas whose rule belongs to this runtime
   const allowRules = [...new Set(useStore.getState().nodes.flatMap((n) => (n.data.approvals ?? []).filter((a) => a.outcome === 'allowed-session' && typeof a.rule === 'string' && a.rule.startsWith(target.runtime === 'claude-code' ? 'claude:' : target.runtime + ':')).map((a) => a.rule as string)))];
@@ -359,6 +388,7 @@ export async function agentCallStream(
     void bridge.run({
       runtime: target.runtime, cwd, prompt,
       ...(route?.sessionPath ? { sessionPath: route.sessionPath } : {}),
+      ...(route?.sessionId ? { sessionId: route.sessionId } : {}),
       ...(route?.forkEntryId ? { forkEntryId: route.forkEntryId } : {}),
       images: (images ?? []).map((img) => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType })),
       model: { provider: target.provider, id: target.id },

@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Cpu, KeyRound, RefreshCw, Info, Loader2, ChevronRight, Scale } from 'lucide-react';
 import { toast, useUiStore } from '../../lib/ui-store';
 import { profileLines } from '../../lib/profile';
-import { useModels, setModelsCache, ensureAgentsFresh, recheckAgents, type ModelInfo } from '../../lib/use-models';
+import { useModels, useAgentsReady, setModelsCache, ensureAgentsFresh, recheckAgents, type ModelInfo } from '../../lib/use-models';
 import { AGENT_PROVIDER, AGENT_RUNTIMES, LIVE_RUNTIMES, isAgentModel, runtimeOf } from '../../lib/agents/agent-runtime';
-import { JUDGE_LABELS, effectiveProvider, judgeConfigured, judgeTripped } from '../../lib/judge';
+import { JUDGE_LABELS, effectiveProvider, judgeConfigured, judgeTripped, hasEnvDashScope, setEnvDashScope } from '../../lib/judge';
 
 // Agent-run models fold by runtime: each runtime lists many models, so only
 // the runtime holding the current pick opens by itself; the others show their
@@ -36,6 +36,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   const selectedModel = useUiStore((s) => s.selectedModel);
   const setSelectedModel = useUiStore((s) => s.setSelectedModel);
   const data = useModels();
+  const agentsReady = useAgentsReady();
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   // the effort step unfolded under a just-picked agent model (see pick); closes with the menu
@@ -48,12 +49,12 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   // the runtimes are asked for their catalogs the first time a picker
   // opens, not at launch: a CLI to start is seconds and memory the launch
   // should not pay for
-  useEffect(() => { if (open) ensureAgentsFresh(); }, [open]);
+  useEffect(() => { if (open && agentsReady) ensureAgentsFresh(); }, [open, agentsReady]);
   // …except on an install with no model at all: the button is then the
   // "connect a model" door and the picker never opens, so the agents on this
   // machine would never be asked — a fresh profile with Pi installed saw only
   // "connect a model". Asking once here costs what opening the picker costs.
-  const bare = !nodeMode && (data?.models.length ?? 0) === 0 && typeof window !== 'undefined' && !!window.desktopAgents;
+  const bare = !nodeMode && (data?.models.length ?? 0) === 0 && agentsReady;
   useEffect(() => { if (bare) ensureAgentsFresh(); }, [bare]);
 
   useEffect(() => {
@@ -85,7 +86,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   // Empty install: the picker IS the call to action. A grey "no model"
   // label reads as a dead control; a keyed accent button reads as the door.
   const noModels = !nodeMode && models.length === 0;
-  const agentsAsked = !!data?.runtimes && Object.keys(data.runtimes).length > 0;
+  const agentsAsked = !!data?.agentsPending || (agentsReady && !data?.runtimes) || (!!data?.runtimes && Object.keys(data.runtimes).length > 0);
 
   const globalId = selectedModel && models.some((m) => m.id === selectedModel) ? selectedModel : data?.default;
   const activeId = nodeMode ? (value ?? null) : globalId;
@@ -94,8 +95,8 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   // the agent group is listed while the runtimes are still answering, so the
   // picker has somewhere to say so
   if (data?.agentsPending && !providers.includes(AGENT_PROVIDER)) providers.push(AGENT_PROVIDER);
-  // a host that looked for runtimes and found none still gets the group: that is where the "not found" rows live
-  if (!providers.includes(AGENT_PROVIDER) && data?.runtimes && Object.values(data.runtimes).some((s) => s && !s.installed)) providers.push(AGENT_PROVIDER);
+  // a host that looked for runtimes and found none (or saw an error) still gets the group: that is where the status rows live
+  if (!providers.includes(AGENT_PROVIDER) && data?.runtimes && Object.values(data.runtimes).some((s) => s && (!s.installed || !!s.error))) providers.push(AGENT_PROVIDER);
 
 
   // Picking an agent model that reports effort levels keeps the menu open and
@@ -191,6 +192,19 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
                     </div>
                   );
                 });
+                const errored = LIVE_RUNTIMES.filter((rt) => data?.runtimes?.[rt]?.installed && !groups.has(AGENT_RUNTIMES[rt].label) && !!data.runtimes[rt]!.error);
+                const erroredRows = errored.map((rt) => {
+                  const st = data!.runtimes![rt]!; const def = AGENT_RUNTIMES[rt];
+                  const hint = fmt(t('model.runtimeErrorHint'), { name: def.label, error: st.error! });
+                  return (
+                    <div key={`error-${rt}`} className="px-3 py-1.5 text-xs flex items-center gap-2 text-ink-faint" title={hint} data-runtime-error={rt}>
+                      <span className="w-3 shrink-0" />
+                      <span className="truncate">{fmt(t('model.runtimeError'), { name: def.label })}</span>
+                      <Info size={11} strokeWidth={1.75} className="shrink-0 text-ink-faint/70" />
+                      <button onClick={(e) => { e.stopPropagation(); void recheckAgents(); }} className="ml-auto text-2xs text-accent hover:underline shrink-0" data-runtime-recheck={rt}>{t('model.recheck')}</button>
+                    </div>
+                  );
+                });
                 return [...[...groups.entries()].map(([label, list]) => {
                   const isOpen = openRuntimes.has(label) || label === activeLabel || groups.size === 1;
                   const current = list.find((m) => m.id === activeId);
@@ -223,7 +237,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
                       ))}
                     </div>
                   );
-                }), ...missingRows];
+                }), ...missingRows, ...erroredRows];
               })() : models.filter((m) => m.provider === provider).map((m) => (
                 <div key={m.id}>
                 <button
@@ -285,6 +299,13 @@ function JudgeRow({ onOpen }: { onOpen: () => void }) {
   const t = useT();
   const judgeCfg = useUiStore((s) => s.judge);
   const setJudge = useUiStore((s) => s.setJudge);
+  const modelsData = useModels();
+  const dashscopeEnv = !!(modelsData?.capabilities as { dashscopeEnv?: boolean } | undefined)?.dashscopeEnv;
+  const [, setEnvSynced] = useState(hasEnvDashScope);
+  useEffect(() => {
+    setEnvDashScope(dashscopeEnv);
+    setEnvSynced(dashscopeEnv);
+  }, [dashscopeEnv]);
   const on = judgeCfg.provider !== 'off';
   const configured = judgeConfigured(judgeCfg);
   const tripped = judgeTripped();
@@ -299,7 +320,20 @@ function JudgeRow({ onOpen }: { onOpen: () => void }) {
             <span className="block text-2xs text-ink-faint truncate">{state}{on && !configured ? <span className="text-accent ml-1">{t('judge.goConfigure')}</span> : null}</span>
           </span>
         </button>
-        <button role="switch" aria-checked={on} onClick={(e) => { e.stopPropagation(); setJudge({ provider: on ? 'off' : 'none' }); }} className={`relative w-8 h-[18px] rounded-full transition-colors shrink-0 ${on ? 'bg-accent' : 'bg-line-strong'}`} data-picker-judge-toggle>
+        <button
+          role="switch"
+          aria-checked={on}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (on) {
+              setJudge({ provider: 'off', prevProvider: judgeCfg.provider });
+            } else {
+              setJudge({ provider: judgeCfg.prevProvider && judgeCfg.prevProvider !== 'off' ? judgeCfg.prevProvider : 'none' });
+            }
+          }}
+          className={`relative w-8 h-[18px] rounded-full transition-colors shrink-0 ${on ? 'bg-accent' : 'bg-line-strong'}`}
+          data-picker-judge-toggle
+        >
           <span className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white shadow transition-transform ${on ? 'translate-x-3.5' : ''}`} />
         </button>
       </div>

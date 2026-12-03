@@ -64,7 +64,7 @@ export interface Highlight {
 
 /** A web source the model consulted while generating a response. */
 /** The agent runtimes the desktop shell can run a turn on. */
-export type AgentRuntime = 'pi' | 'codex' | 'claude-code';
+export type AgentRuntime = 'pi' | 'codex' | 'claude-code' | 'agy';
 
 /** An agent runtime asking the person whether one action may proceed —
     shown on the node while the turn waits. */

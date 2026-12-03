@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { API_BASE } from './constants';
 import { storedProviders, pushProviders } from './runtime-providers';
 import { agentCatalog, AGENT_PROVIDER, AGENT_RUNTIMES, agentTarget, isAgentModel, type RuntimeStatus } from './agents/agent-runtime';
@@ -34,7 +34,8 @@ export type ModelData = { models: ModelInfo[]; default: string | null; capabilit
 // Model list is fetched once per session and shared by every picker
 let cache: ModelData | null = null;
 let inflight: Promise<ModelData | null> | null = null;
-const listeners = new Set<(d: ModelData) => void>();
+const listeners = new Set<() => void>();
+const notifyListeners = () => { for (const fn of listeners) fn(); };
 
 /** Imperative access to the same per-session model cache (e.g. picking an extraction model). */
 export function getModelsOnce(): Promise<ModelData | null> {
@@ -49,19 +50,26 @@ export function getModelsOnce(): Promise<ModelData | null> {
     }
     if (!base) {
       base = await fetch(`${API_BASE}/api/models`)
-        .then((r) => r.json())
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
         .then((d) => ({ models: d.models ?? [], default: d.default ?? null, capabilities: d.capabilities }) as ModelData)
         .catch(() => null);
     }
-    if (!base) return null;
+    if (!base) return cache ?? null;
+    if (cache) return cache;
     // The API models show at once. The agent runtimes are NOT asked at
     // launch: asking means starting their CLIs (a catalog process, an app
     // server — seconds and a hundred megabytes each), which a launch that
     // never touches an agent should not pay. Last launch's agent list stands
     // in; the runtimes are asked the first time a picker opens (ensureAgentsFresh).
     cache = withRemembered(base);
+    notifyListeners();
     return cache;
-  })();
+  })().finally(() => {
+    if (!cache) inflight = null;
+  });
   return inflight;
 }
 
@@ -95,7 +103,7 @@ const AGENT_CACHE_KEY = 'thoughtdag.agentModels';
 const AGENT_NAMES_KEY = 'thoughtdag.agentModelNames';
 const hasAgentsBridge = () => typeof window !== 'undefined' && !!window.desktopAgents;
 /** The agent entries the runtimes bridge owns and may replace: the ones it
- *  reported itself (pi/ codex/ claude/ ids). A server can hand out agent
+ *  reported itself (pi/ codex/ claude/ agy/ ids). A server can hand out agent
  *  entries of its own under the same group (the harness runs the agent loop
  *  on its models); those belong with the API list and are never replaced. */
 const isRuntimeAgent = (m: ModelInfo) => m.provider === AGENT_PROVIDER && isAgentModel(m.id);
@@ -174,7 +182,8 @@ export function recheckAgents(): Promise<void> {
 export function ensureAgentsFresh(): void {
   if (agentsAsked || !hasAgentsBridge()) return;
   agentsAsked = true;
-  void getModelsOnce().then(() => refreshAgents());
+  if (cache) void refreshAgents();
+  else void getModelsOnce().then(() => refreshAgents());
 }
 
 /** A turn reported which model an agent alias resolved to: remember it
@@ -195,32 +204,54 @@ if (typeof window !== 'undefined') {
     const d = (ev as CustomEvent<{ id?: string; resolved?: string }>).detail;
     if (d?.id && d?.resolved) noteAgentModelName(d.id, d.resolved);
   });
+  window.addEventListener('td:agents-ready', () => {
+    if (!hasAgentsBridge()) return;
+    if (cache && cache.agentsPending === undefined && !cache.runtimes) {
+      const next = withRemembered(cache);
+      cache = next;
+      inflight = Promise.resolve(next);
+      notifyListeners();
+    }
+    if (agentsAsked && cache && !agentsRefreshing) void refreshAgents();
+  });
 }
 
 /** Replace the shared cache (after a runtime-key change) and notify every subscribed picker. */
 export function setModelsCache(d: ModelData): void {
   cache = d;
   inflight = Promise.resolve(d);
-  for (const fn of listeners) fn(d);
+  notifyListeners();
   // a list rebuilt from a runtime-key change carries no agent group yet:
   // last launch's entries come back, and a fresh answer only if this
   // launch already asked (the runtimes are then alive anyway)
   if (d.agentsPending === undefined && hasAgentsBridge() && !d.models.some(isRuntimeAgent)) {
     cache = withRemembered(d);
-    for (const fn of listeners) fn(cache);
+    notifyListeners();
     if (agentsAsked) void refreshAgents();
   }
 }
 
+const subscribeAgentsReady = (onStoreChange: () => void) => {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('td:agents-ready', onStoreChange);
+  return () => window.removeEventListener('td:agents-ready', onStoreChange);
+};
+
+/** Reactive readiness flag for `window.desktopAgents` across async HTTP bridge installation. */
+export function useAgentsReady(): boolean {
+  return useSyncExternalStore(subscribeAgentsReady, hasAgentsBridge, () => false);
+}
+
+const subscribeModels = (onStoreChange: () => void) => {
+  listeners.add(onStoreChange);
+  return () => { listeners.delete(onStoreChange); };
+};
+const getModelsSnapshot = () => cache;
+
 export function useModels(): ModelData | null {
-  const [data, setData] = useState<ModelData | null>(cache);
+  const data = useSyncExternalStore(subscribeModels, getModelsSnapshot, () => null);
   useEffect(() => {
-    const fn = (d: ModelData) => setData(d);
-    listeners.add(fn);
-    if (!cache) {
-      void getModelsOnce().then((d) => { if (listeners.has(fn) && d) setData(d); });
-    }
-    return () => { listeners.delete(fn); };
+    if (!cache) void getModelsOnce();
   }, []);
   return data;
 }

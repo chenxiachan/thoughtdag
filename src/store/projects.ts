@@ -4,6 +4,7 @@ import { useStore } from './index';
 import { activeAbortControllers } from './streaming';
 import { flushPendingWrites } from '../lib/persistence';
 import { resetMemoryWriteCaps } from '../lib/memory';
+import { clearAllScrollOffsets } from '../lib/scroll-memory';
 import { buildRuleOutRuleIn } from '../lib/paradigms/rule-out-rule-in';
 import { toast } from '../lib/ui-store';
 import { t } from '../i18n';
@@ -245,6 +246,7 @@ export async function switchProject(id: string): Promise<void> {
     await drainGenerations();
     await flushPendingWrites();
     resetMemoryWriteCaps(); // a canvas visit is one memory session (#47)
+    clearAllScrollOffsets(); // drop session scroll offsets so matching IDs never leak across projects
     suppressTouch = true;
     useStore.persist.setOptions({ name: projectStorageKey(id) });
     await useStore.persist.rehydrate();
