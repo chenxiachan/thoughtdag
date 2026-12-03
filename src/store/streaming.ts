@@ -9,7 +9,7 @@ import { agentOutbound, adoptAgentTurn, claimAgentTurn, isAgentModel } from '../
 import { countTokens, activeSummary } from '../utils';
 import { toast, useUiStore } from '../lib/ui-store';
 import { getModelsOnce, reconcileModelId, describeModel } from '../lib/use-models';
-import { thinkingSpec, resolveThinking, thinkingWire } from '../lib/thinking';
+import { thinkingSpec, resolveThinking, thinkingWire, defaultThinkingChoice } from '../lib/thinking';
 import { contextLengthFor } from '../lib/runtime-providers';
 import { memoryContextBlock, judgeMemory } from '../lib/memory';
 import { fetchRecallItems, recallContextBlock } from '../lib/recall';
@@ -330,7 +330,9 @@ export async function runNodeGeneration(
   const thinkInfo = requestedModel ? modelData?.models.find((m) => m.id === requestedModel) : undefined;
   const thinkTransport = thinkInfo?.transport ?? 'compat';
   const thinkSpec = thinkingSpec(requestedModel, useUiStore.getState().thinkingOverrides);
-  const thinkChoice = get().nodes.find((n) => n.id === nodeId)?.data.thinking ?? useUiStore.getState().thinking;
+  const thinkChoice = get().nodes.find((n) => n.id === nodeId)?.data.thinking
+    ?? (requestedModel ? useUiStore.getState().thinkingChoices[requestedModel] : undefined)
+    ?? defaultThinkingChoice(thinkSpec);
   const thinking = harnessRoute || agentRoute || isAgentModel(requestedModel)
     ? undefined
     : thinkingWire(resolveThinking(thinkChoice, thinkSpec, thinkTransport), thinkSpec, thinkTransport);

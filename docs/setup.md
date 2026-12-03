@@ -48,11 +48,11 @@ Continue with [Models, tools, and memory](/guides/models-tools) or [Privacy and 
 
 ## Thinking mode
 
-The chip beside the search icons on every ask surface sets how much the answering model thinks before it writes: the provider's default, off where the model supports it, or one of its levels. The choice is snapshotted on the node (like the search switches), so a re-ask keeps it; a node without one follows the shared default.
+The brain control beside the search icons on every ask surface sets how much the answering model thinks before it writes: default, off where the model supports it, or one of its levels. "Default" adds no thinking field at all. The choice is remembered for that model and snapshotted on the node (like the search switches), so a re-ask keeps it; a model nobody has chosen for yet follows the mode declared in its settings.
 
-Built-in readings, matched by model id:
+Built-in readings, matched by model id. All start at **default** — nothing is added, so the endpoint does whatever it does; the strength shown is the provider's own default, pre-filled when you switch the model to **on**:
 
-| Family | Levels | Default | Off switch |
+| Family | Levels | Provider default | Off fields |
 |---|---|---|---|
 | DeepSeek V4 / flash | low, high, max | high | `thinking.type = disabled` |
 | GLM | low, high, max | max | always on |
@@ -60,9 +60,9 @@ Built-in readings, matched by model id:
 | GPT-5 / o-series | low, medium, high | medium | `reasoning_effort = none` |
 | Gemini 2.5 / 3 | low, medium, high | high | thinking budget 0 |
 
-An unknown model starts with only "default" — nothing is invented for it. To declare one, open the model picker → the **Thinking** row → **Configure…**: support, levels, default level, and how its thinking can be switched off. Declarations live beside the picker keyed by model id, survive provider refreshes, and win over the built-in reading.
+An unknown model starts at default with no levels — nothing is invented for it. To declare one, open the model list (the key dialog) and click the brain button on the model's row. The page holds: whether it thinks, the strength names, the default mode (on / off / default), the strength used when on, and two JSON objects — the fields appended to the request body when on and when off. `{level}` inside a value is replaced by the chosen strength, so one template covers every level. Leave the off fields empty when the model cannot be switched off; empty means the off choice is not offered.
 
-In-app providers are all OpenAI-compatible and fully supported; `.env` entries for OpenAI, DeepSeek and Gemini use their native options, while Anthropic's thinking budget is not adjustable here — the picker says so rather than offering a dead control.
+The JSON is merged into the request body as written. Every in-app provider is OpenAI-compatible and gets exactly those fields; `.env` entries for OpenAI, DeepSeek and Gemini pick their documented option out of the same body, while Anthropic's thinking budget is not adjustable here — the offer is hidden rather than sending a field it ignores.
 
 ## Connection mechanism for developers
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Camera, ExternalLink, KeyRound, Loader2, Plus, Trash2, X, Pencil, Scale } from 'lucide-react';
+import { Brain, Camera, ExternalLink, KeyRound, Loader2, Plus, Trash2, X, Pencil, Scale } from 'lucide-react';
 import { startOpenRouterOAuth } from '../../lib/openrouter-oauth';
 import { useUiStore, toast } from '../../lib/ui-store';
 import { useModels, setModelsCache } from '../../lib/use-models';
@@ -13,6 +13,7 @@ import { API_BASE } from '../../lib/constants';
 import JudgeSettings from './JudgeSettings';
 import { judgeConfigured } from '../../lib/judge';
 import { apiVisionModels } from '../../lib/background-model';
+import { thinkingSpec, defaultThinkingChoice } from '../../lib/thinking';
 
 // The model-interface manager: one door for every way in. Presets carry a
 // baseURL and a key page; the model list is always fetched live from the
@@ -80,6 +81,12 @@ export default function ApiKeyModal() {
   const [picked, setPicked] = useState<Map<string, boolean>>(new Map()); // id → vision
   const [filter, setFilter] = useState('');
   const [sortMode, setSortMode] = useState<'time' | 'name'>('time');
+  const thinkingOverrides = useUiStore((s) => s.thinkingOverrides);
+  const openThinkingSettings = useUiStore((s) => s.setThinkingSettingsFor);
+  const thinkingLabel = (id: string): string => {
+    const choice = defaultThinkingChoice(thinkingSpec(id, thinkingOverrides));
+    return choice.mode === 'level' ? choice.level : choice.mode === 'off' ? t('thinking.off') : t('thinking.default');
+  };
   const [initialPicked, setInitialPicked] = useState<Set<string>>(new Set());
 
   const serverModels = useMemo(
@@ -414,6 +421,14 @@ export default function ApiKeyModal() {
                           <Camera size={11} strokeWidth={1.75} />
                         </button>
                       )}
+                      <button
+                        onClick={(e) => { e.preventDefault(); e.stopPropagation(); openThinkingSettings(m.id); }}
+                        title={`${t('thinking.pickerRow')} · ${thinkingLabel(m.id)}`}
+                        className={`flex items-center gap-0.5 text-2xs px-1.5 py-0.5 rounded-full transition-colors ${thinkingOverrides[m.id] ? 'bg-accent/10 text-accent' : 'bg-wash text-ink-faint hover:text-accent'}`}
+                        data-model-thinking={m.id}
+                      >
+                        <Brain size={11} strokeWidth={1.75} />
+                      </button>
                     </label>
                   ))}
                 </div>

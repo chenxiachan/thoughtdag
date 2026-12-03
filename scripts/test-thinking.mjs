@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Thinking mode: the built-in reading of a model id, the fallbacks that keep a
-// stale choice from becoming an invalid request, and the exact fields the
-// proxy puts on the wire for each family's dialect.
+// stale choice from becoming an invalid request, the JSON body a choice turns
+// into, and the exact fields the proxy puts on the wire.
 //
 // Run: node scripts/test-thinking.mjs
 import assert from 'node:assert/strict';
@@ -24,7 +24,7 @@ await build({
 });
 const {
   builtinThinkingSpec, thinkingSpec, resolveThinking, thinkingWire,
-  canDisableThinking, thinkingBodyFields,
+  canDisableThinking, thinkingBodyFields, defaultThinkingChoice,
 } = await import(pathToFileURL(bundle).href);
 
 const eq = (actual, expected, label) => assert.deepEqual(actual, expected, label);
@@ -33,21 +33,28 @@ const eq = (actual, expected, label) => assert.deepEqual(actual, expected, label
 const deepseek = builtinThinkingSpec('deepseek-v4.1-flash-1017');
 eq(deepseek.levels, ['low', 'high', 'max'], 'deepseek levels');
 eq(deepseek.defaultLevel, 'high', 'deepseek default');
-eq(deepseek.off, 'thinking', 'deepseek off switch');
+eq(deepseek.defaultMode, 'default', 'deepseek starts at the provider default');
+eq(deepseek.offBody, { thinking: { type: 'disabled' } }, 'deepseek off body');
 
 const glm = builtinThinkingSpec('glm-5.3');
 eq(glm.defaultLevel, 'max', 'glm default');
-eq(glm.off, 'never', 'glm always thinks');
+eq(glm.offBody, null, 'glm always thinks');
 eq(canDisableThinking(glm, 'compat'), false, 'glm cannot be switched off');
 
 const qwen = builtinThinkingSpec('qwen3.8-27b');
 eq(qwen.levels, ['low', 'medium', 'xhigh'], 'qwen levels');
 eq(qwen.defaultLevel, 'xhigh', 'qwen default');
-eq(qwen.off, 'chat_template', 'qwen off switch');
+eq(qwen.offBody, { chat_template_kwargs: { enable_thinking: false } }, 'qwen off body');
+
+const gpt = builtinThinkingSpec('gpt-5.1');
+eq(gpt.offBody, { reasoning_effort: 'none' }, 'gpt off body');
+const gemini = builtinThinkingSpec('gemini-2.5-pro');
+eq(gemini.levelBody, { thinkingConfig: { thinkingLevel: '{level}' } }, 'gemini level body');
 
 const unknown = builtinThinkingSpec('some-new-model');
 eq(unknown.levels, [], 'unknown model offers no invented levels');
-eq(unknown.off, 'never', 'unknown model has no off switch');
+eq(unknown.offBody, null, 'unknown model has no off switch');
+eq(defaultThinkingChoice(unknown), { mode: 'default' }, 'unknown model starts at default');
 
 // ── resolution: a stale choice never becomes an invalid request ─────────
 eq(resolveThinking({ mode: 'off' }, glm, 'compat'), { mode: 'default' }, 'off on an always-on model falls back');
@@ -57,23 +64,31 @@ eq(resolveThinking({ mode: 'off' }, deepseek, 'deepseek'), { mode: 'off' }, 'nat
 eq(resolveThinking({ mode: 'off' }, { ...deepseek, supported: false }, 'compat'), { mode: 'default' }, 'declared unsupported sends nothing');
 
 // ── person overrides win, and inherit what they leave out ───────────────
-const overridden = thinkingSpec('glm-5.3', { 'glm-5.3': { levels: ['low', 'max'], defaultLevel: 'low' } });
+const overridden = thinkingSpec('glm-5.3', { 'glm-5.3': { levels: ['low', 'max'], defaultLevel: 'low', defaultMode: 'level', levelBody: { reasoning: { effort: '{level}' } } } });
 eq(overridden.levels, ['low', 'max'], 'override levels');
 eq(overridden.defaultLevel, 'low', 'override default');
-eq(overridden.off, 'never', 'omitted field inherits the built-in');
+eq(overridden.levelBody, { reasoning: { effort: '{level}' } }, 'override body');
+eq(overridden.offBody, null, 'omitted field inherits the built-in');
 
-// ── wire shapes ─────────────────────────────────────────────────────────
+// ── the body a choice becomes ───────────────────────────────────────────
 eq(thinkingWire({ mode: 'default' }, deepseek, 'compat'), undefined, 'default sends nothing');
-eq(thinkingWire({ mode: 'level', level: 'max' }, deepseek, 'compat'), { mode: 'level', level: 'max' }, 'level wire');
-eq(thinkingWire({ mode: 'off' }, deepseek, 'compat'), { mode: 'off', off: 'thinking' }, 'off wire');
-eq(thinkingWire({ mode: 'off' }, qwen, 'compat'), { mode: 'off', off: 'chat_template' }, 'qwen off wire');
+eq(thinkingWire({ mode: 'level', level: 'max' }, deepseek, 'compat'), { mode: 'level', level: 'max', body: { reasoning_effort: 'max' } }, 'level body');
+eq(thinkingWire({ mode: 'off' }, deepseek, 'compat'), { mode: 'off', body: { thinking: { type: 'disabled' } } }, 'off body');
+eq(thinkingWire({ mode: 'off' }, qwen, 'compat'), { mode: 'off', body: { chat_template_kwargs: { enable_thinking: false } } }, 'qwen off body');
 eq(thinkingWire({ mode: 'off' }, glm, 'compat'), undefined, 'always-on never carries an off wire');
+eq(defaultThinkingChoice(deepseek), { mode: 'default' }, 'built-in starts by sending nothing');
 
-eq(thinkingBodyFields({ mode: 'off', off: 'thinking' }), { thinking: { type: 'disabled' } }, 'direct: thinking switch');
-eq(thinkingBodyFields({ mode: 'off', off: 'chat_template' }), { chat_template_kwargs: { enable_thinking: false } }, 'direct: chat template');
-eq(thinkingBodyFields({ mode: 'level', level: 'high' }), { reasoning_effort: 'high' }, 'direct: reasoning_effort');
-eq(thinkingBodyFields({ mode: 'level', level: 'high' }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter maps to reasoning.effort');
-eq(thinkingBodyFields({ mode: 'off', off: 'thinking' }, true), { reasoning: { enabled: false } }, 'direct OpenRouter off');
+// nested placeholder substitution and a body with no placeholder
+const nested = thinkingSpec('custom', { custom: { supported: true, levels: ['low', 'high'], defaultMode: 'level', defaultLevel: 'low', offBody: null, levelBody: { thinking: { type: 'enabled', budget_tokens: 1024, label: 't-{level}' } } } });
+eq(thinkingWire({ mode: 'level', level: 'high' }, nested, 'compat').body,
+  { thinking: { type: 'enabled', budget_tokens: 1024, label: 't-high' } }, 'nested {level}');
+
+// ── direct lane ─────────────────────────────────────────────────────────
+eq(thinkingBodyFields({ mode: 'off', body: { thinking: { type: 'disabled' } } }), { thinking: { type: 'disabled' } }, 'direct: body as written');
+eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning_effort: 'high' } }), { reasoning_effort: 'high' }, 'direct: effort');
+eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning_effort: 'high' } }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter maps to reasoning.effort');
+eq(thinkingBodyFields({ mode: 'off', body: { reasoning_effort: 'none' } }, true), { reasoning: { enabled: false } }, 'direct OpenRouter off');
+eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning: { effort: 'high' } } }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter passthrough');
 
 // ── the proxy puts those fields on the upstream body ────────────────────
 const seen = [];
@@ -138,17 +153,18 @@ try {
   assert.equal(plain.thinking, undefined, 'no thinking: no thinking field');
   assert.equal(plain.chat_template_kwargs, undefined, 'no thinking: no chat template field');
 
-  const level = await ask({ mode: 'level', level: 'high' });
-  assert.equal(level.reasoning_effort, 'high', 'level reaches the upstream body');
+  const level = await ask({ mode: 'level', level: 'high', body: { reasoning_effort: 'high' } });
+  assert.equal(level.reasoning_effort, 'high', 'level body reaches the upstream body');
 
-  const offThinking = await ask({ mode: 'off', off: 'thinking' });
-  assert.deepEqual(offThinking.thinking, { type: 'disabled' }, 'off reaches the upstream body as thinking.type');
+  const offThinking = await ask({ mode: 'off', body: { thinking: { type: 'disabled' } } });
+  assert.deepEqual(offThinking.thinking, { type: 'disabled' }, 'off body reaches the upstream body as written');
 
-  const offTemplate = await ask({ mode: 'off', off: 'chat_template' });
-  assert.deepEqual(offTemplate.chat_template_kwargs, { enable_thinking: false }, 'off reaches the upstream body as chat_template_kwargs');
+  const offTemplate = await ask({ mode: 'off', body: { chat_template_kwargs: { enable_thinking: false } } });
+  assert.deepEqual(offTemplate.chat_template_kwargs, { enable_thinking: false }, 'off body reaches the upstream body as chat_template_kwargs');
 
-  const offEffort = await ask({ mode: 'off', off: 'effort_none' });
-  assert.equal(offEffort.reasoning_effort, 'none', 'off as reasoning_effort none');
+  // any JSON the person declared rides along untouched
+  const custom = await ask({ mode: 'level', level: 'high', body: { thinking: { type: 'enabled', budget_tokens: 7000 } } });
+  assert.deepEqual(custom.thinking, { type: 'enabled', budget_tokens: 7000 }, 'declared fields reach the upstream body');
 
   // the capability report must let the picker know the transport
   const models = await (await fetch(`http://127.0.0.1:${port}/api/runtime-providers`, {

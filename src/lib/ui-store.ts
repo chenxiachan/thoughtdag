@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { loadThinkingChoice, saveThinkingChoice, loadThinkingOverrides, saveThinkingOverrides, type ThinkingChoice, type ThinkingOverride } from './thinking';
+import { loadThinkingChoices, saveThinkingChoices, loadThinkingOverrides, saveThinkingOverrides, thinkingSpec, defaultThinkingChoice, type ThinkingChoice, type ThinkingOverride } from './thinking';
 
 // Transient UI state (toasts, confirm dialog) — deliberately separate from
 // the main store: no persistence, no undo history, and the imperative API
@@ -93,10 +93,11 @@ interface UiState {
   /** Selected LLM id; null = server default. */
   selectedModel: string | null;
   agentEffort: AgentEffort;
-  /** The answerer's thinking choice for the next ask (persisted); each node
-      snapshots it at ask time, so a rerun keeps the way it was asked. */
-  thinking: ThinkingChoice;
-  setThinking: (choice: ThinkingChoice) => void;
+  /** Each model's thinking choice (persisted). A model without an entry
+      follows its own declared default; each node snapshots the resolved
+      choice at ask time, so a rerun keeps the way it was asked. */
+  thinkingChoices: Record<string, ThinkingChoice>;
+  setThinking: (modelId: string, choice: ThinkingChoice) => void;
   /** Per-model declarations the person wrote, keyed by model id (persisted). */
   thinkingOverrides: Record<string, ThinkingOverride>;
   setThinkingOverride: (modelId: string, override: ThinkingOverride | null) => void;
@@ -266,7 +267,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   panelWidth: (() => { const raw = localStorage.getItem('thoughtdag.panelWidth'); const n = raw ? parseInt(raw, 10) : NaN; return Number.isFinite(n) ? n : 520; })(),
   selectedModel: localStorage.getItem(MODEL_KEY) || null,
   agentEffort: localStorage.getItem(EFFORT_KEY) || '',
-  thinking: loadThinkingChoice(),
+  thinkingChoices: loadThinkingChoices(),
   thinkingOverrides: loadThinkingOverrides(),
   thinkingSettingsFor: null,
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
@@ -441,10 +442,11 @@ export const useUiStore = create<UiState>((set, get) => ({
     else localStorage.removeItem(EFFORT_KEY);
     set({ agentEffort: level });
   },
-  setThinking: (choice) => {
-    saveThinkingChoice(choice);
-    set({ thinking: choice });
-  },
+  setThinking: (modelId, choice) => set((s) => {
+    const next = { ...s.thinkingChoices, [modelId]: choice };
+    saveThinkingChoices(next);
+    return { thinkingChoices: next };
+  }),
   setThinkingOverride: (modelId, override) => set((s) => {
     const next = { ...s.thinkingOverrides };
     if (override) next[modelId] = override;
@@ -503,7 +505,13 @@ export function recallSnapshot(): { recall: boolean; recallReach: 'light' | 'dee
   return { recall: o?.enabled ?? s.recallEnabled, recallReach: o?.reach ?? s.recallReach, recallScale: o?.scale ?? s.recallScale };
 }
 
-/** The thinking choice a new node snapshots: what the composer shows now. */
-export function thinkingSnapshot(): ThinkingChoice {
-  return useUiStore.getState().thinking;
+/** The thinking choice a new node snapshots: what the composer shows for the
+    model that will answer it (the node's own pick, otherwise the declared
+    default). */
+export function thinkingSnapshot(modelId?: string | null): ThinkingChoice {
+  const s = useUiStore.getState();
+  const id = modelId ?? s.selectedModel ?? undefined;
+  const spec = thinkingSpec(id ?? undefined, s.thinkingOverrides);
+  const chosen = id ? s.thinkingChoices[id] : undefined;
+  return chosen ?? defaultThinkingChoice(spec);
 }

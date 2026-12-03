@@ -2,19 +2,34 @@ import { useState } from 'react';
 import { X } from 'lucide-react';
 import { useUiStore } from '../../lib/ui-store';
 import { useModels } from '../../lib/use-models';
-import { builtinThinkingSpec, thinkingSpec, type ThinkingOff } from '../../lib/thinking';
+import { builtinThinkingSpec, thinkingSpec, type ThinkingMode, type ThinkingOverride } from '../../lib/thinking';
 import { useT } from '../../i18n';
 
-// One model's thinking declaration. The built-in reading is the starting
-// point; whatever the person saves here wins for that model id and survives
-// provider re-probes (it lives beside the picker, keyed by id, not in the
-// provider entry). Only reachable from the model picker's capability panel.
+// One model's thinking declaration: whether it thinks, what it does by
+// default, and the exact body fields that turn it on at a strength or off.
+// The built-in reading is the starting point; whatever the person saves here
+// wins for that model id and survives provider re-probes (it lives beside the
+// provider entry, keyed by id). Reachable from the model list's brain button.
 export default function ThinkingModelModal() {
   const t = useT();
   const modelId = useUiStore((s) => s.thinkingSettingsFor);
   const setOpen = useUiStore((s) => s.setThinkingSettingsFor);
   if (!modelId) return null;
   return <ThinkingSettingsCard key={modelId} modelId={modelId} onClose={() => setOpen(null)} t={t} />;
+}
+
+const asText = (body: Record<string, unknown> | null | undefined): string =>
+  body && Object.keys(body).length > 0 ? JSON.stringify(body) : '';
+
+function parseBody(text: string): { body: Record<string, unknown> | null; error: boolean } {
+  if (!text.trim()) return { body: null, error: false };
+  try {
+    const v = JSON.parse(text);
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return { body: null, error: true };
+    return { body: v as Record<string, unknown>, error: false };
+  } catch {
+    return { body: null, error: true };
+  }
 }
 
 function ThinkingSettingsCard({ modelId, onClose, t }: { modelId: string; onClose: () => void; t: (key: Parameters<ReturnType<typeof useT>>[0]) => string }) {
@@ -25,27 +40,53 @@ function ThinkingSettingsCard({ modelId, onClose, t }: { modelId: string; onClos
   const current = thinkingSpec(modelId, overrides);
   const info = data?.models.find((m) => m.id === modelId);
 
-  const [supported, setSupported] = useState<'inherit' | 'yes' | 'no'>(overrides[modelId]?.supported === undefined ? 'inherit' : overrides[modelId]!.supported ? 'yes' : 'no');
+  const [supported, setSupported] = useState(current.supported);
   const [levels, setLevels] = useState(current.levels.join(', '));
+  const [defaultMode, setDefaultMode] = useState<ThinkingMode>(current.defaultMode);
   const [defaultLevel, setDefaultLevel] = useState(current.defaultLevel ?? '');
-  const [off, setOff] = useState<'inherit' | ThinkingOff>(overrides[modelId]?.off ?? 'inherit');
+  const [levelBody, setLevelBody] = useState(asText(current.levelBody));
+  const [offBody, setOffBody] = useState(asText(current.offBody));
+  const [error, setError] = useState('');
+
+  const levelList = levels.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+  const parsedLevel = parseBody(levelBody);
+  const parsedOff = parseBody(offBody);
 
   const save = () => {
-    const cleaned = levels.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-    const next = {
-      ...(supported === 'inherit' ? {} : { supported: supported === 'yes' }),
-      ...(cleaned.length > 0 && cleaned.join(',') !== builtin.levels.join(',') ? { levels: cleaned } : {}),
-      ...(defaultLevel.trim() && defaultLevel.trim() !== (builtin.defaultLevel ?? '') ? { defaultLevel: defaultLevel.trim() } : {}),
-      ...(off === 'inherit' || off === builtin.off ? {} : { off }),
+    if (parsedLevel.error) { setError(t('thinking.invalidJson')); return; }
+    if (parsedOff.error) { setError(t('thinking.invalidJson')); return; }
+    if (defaultMode === 'level') {
+      if (levelList.length === 0 || !parsedLevel.body) { setError(t('thinking.needLevelBody')); return; }
+      if (!defaultLevel.trim() || !levelList.includes(defaultLevel.trim())) { setError(t('thinking.needDefaultLevel')); return; }
+    }
+    if (defaultMode === 'off' && !parsedOff.body) { setError(t('thinking.needOffBody')); return; }
+    const next: ThinkingOverride = {
+      supported,
+      levels: levelList,
+      ...(defaultLevel.trim() ? { defaultLevel: defaultLevel.trim() } : {}),
+      defaultMode: supported ? defaultMode : 'default',
+      offBody: parsedOff.body,
+      levelBody: parsedLevel.body,
     };
-    setOverride(modelId, Object.keys(next).length > 0 ? next : null);
+    setOverride(modelId, next);
     onClose();
   };
   const reset = () => { setOverride(modelId, null); onClose(); };
 
+  const modeButton = (mode: ThinkingMode, label: string) => (
+    <button
+      key={mode}
+      onClick={() => setDefaultMode(mode)}
+      className={`flex-1 text-2xs px-2 py-1.5 rounded-md transition-colors ${defaultMode === mode ? 'bg-accent text-white' : 'text-ink-muted hover:bg-wash'}`}
+      data-thinking-mode-option={mode}
+    >
+      {label}
+    </button>
+  );
+
   return (
     <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/30 p-4" onClick={onClose} data-thinking-settings>
-      <div className="w-full max-w-md rounded-2xl border border-line bg-card shadow-2xl" onClick={(e) => e.stopPropagation()}>
+      <div className="w-full max-w-md rounded-2xl border border-line bg-card shadow-2xl max-h-[88vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-3 px-4 pt-4 pb-2 border-b border-line">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-ink truncate">{t('thinking.settingsTitle')}</h2>
@@ -57,17 +98,16 @@ function ThinkingSettingsCard({ modelId, onClose, t }: { modelId: string; onClos
         </div>
 
         <div className="px-4 py-3 space-y-3 text-xs">
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-ink-muted font-medium">{t('thinking.supported')}</span>
-              <select value={supported} onChange={(e) => setSupported(e.target.value as typeof supported)} className="text-2xs text-ink bg-wash border border-line rounded-md px-2 py-1 focus:outline-none focus:ring-1 focus:ring-accent/40" data-thinking-supported>
-                <option value="inherit">{t('thinking.inherit')}</option>
-                <option value="yes">{t('thinking.supportedYes')}</option>
-                <option value="no">{t('thinking.supportedNo')}</option>
-              </select>
-            </div>
-            <p className="text-2xs text-ink-faint mt-1">{t('thinking.supportedHint')}</p>
-          </div>
+          <label className="flex items-center justify-between gap-2 cursor-pointer">
+            <span className="text-ink-muted font-medium">{t('thinking.supported')}</span>
+            <input
+              type="checkbox"
+              checked={supported}
+              onChange={(e) => setSupported(e.target.checked)}
+              className="rounded border-line text-accent focus:ring-accent w-4 h-4"
+              data-thinking-supported
+            />
+          </label>
 
           <div>
             <label className="text-ink-muted font-medium block mb-1" htmlFor="thinking-levels">{t('thinking.levels')}</label>
@@ -81,29 +121,59 @@ function ThinkingSettingsCard({ modelId, onClose, t }: { modelId: string; onClos
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-ink-muted font-medium">{t('thinking.defaultLevel')}</span>
-            <input
-              value={defaultLevel}
-              onChange={(e) => setDefaultLevel(e.target.value)}
-              placeholder={builtin.defaultLevel ?? '—'}
-              className="w-32 text-2xs text-ink bg-wash border border-line rounded-md px-2 py-1 font-mono focus:outline-none focus:ring-1 focus:ring-accent/40"
-              data-thinking-default-level
+          <div>
+            <span className="text-ink-muted font-medium block mb-1">{t('thinking.defaultMode')}</span>
+            <div className="flex gap-0.5 rounded-lg border border-line bg-wash/60 p-0.5">
+              {modeButton('default', t('thinking.modeDefault'))}
+              {modeButton('level', t('thinking.modeOn'))}
+              {modeButton('off', t('thinking.modeOff'))}
+            </div>
+            <p className="text-2xs text-ink-faint mt-1">{t('thinking.defaultModeHint')}</p>
+          </div>
+
+          {defaultMode === 'level' && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-ink-muted font-medium">{t('thinking.defaultLevel')}</span>
+              <input
+                value={defaultLevel}
+                onChange={(e) => setDefaultLevel(e.target.value)}
+                placeholder={levelList[0] ?? 'high'}
+                className="w-36 text-2xs text-ink bg-wash border border-line rounded-md px-2 py-1 font-mono focus:outline-none focus:ring-1 focus:ring-accent/40"
+                data-thinking-default-level
+              />
+            </div>
+          )}
+
+          <div>
+            <label className="text-ink-muted font-medium block mb-1" htmlFor="thinking-level-body">{t('thinking.levelBody')}</label>
+            <textarea
+              id="thinking-level-body"
+              value={levelBody}
+              onChange={(e) => setLevelBody(e.target.value)}
+              rows={2}
+              spellCheck={false}
+              placeholder='{"reasoning_effort": "{level}"}'
+              className={`w-full text-2xs text-ink bg-wash border rounded-lg px-2 py-1.5 font-mono resize-y focus:outline-none focus:ring-1 focus:ring-accent/40 ${parsedLevel.error ? 'border-red-500' : 'border-line'}`}
+              data-thinking-level-body
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-ink-muted font-medium">{t('thinking.offMethod')}</span>
-            <select value={off} onChange={(e) => setOff(e.target.value as typeof off)} className="text-2xs text-ink bg-wash border border-line rounded-md px-2 py-1 focus:outline-none focus:ring-1 focus:ring-accent/40" data-thinking-off>
-              <option value="inherit">{t('thinking.inherit')}</option>
-              <option value="thinking">thinking.type = disabled</option>
-              <option value="chat_template">chat_template_kwargs</option>
-              <option value="effort_none">reasoning_effort = none</option>
-              <option value="google_budget">thinkingBudget = 0</option>
-              <option value="never">{t('thinking.offNever')}</option>
-            </select>
+          <div>
+            <label className="text-ink-muted font-medium block mb-1" htmlFor="thinking-off-body">{t('thinking.offBody')}</label>
+            <textarea
+              id="thinking-off-body"
+              value={offBody}
+              onChange={(e) => setOffBody(e.target.value)}
+              rows={2}
+              spellCheck={false}
+              placeholder='{"thinking": {"type": "disabled"}}'
+              className={`w-full text-2xs text-ink bg-wash border rounded-lg px-2 py-1.5 font-mono resize-y focus:outline-none focus:ring-1 focus:ring-accent/40 ${parsedOff.error ? 'border-red-500' : 'border-line'}`}
+              data-thinking-off-body
+            />
+            <p className="text-2xs text-ink-faint leading-relaxed mt-1">{t('thinking.bodyHint')}</p>
           </div>
-          <p className="text-2xs text-ink-faint leading-relaxed">{t('thinking.offHint')}</p>
+
+          {error && <p className="text-2xs text-red-600 leading-relaxed" data-thinking-error>{error}</p>}
 
           {builtin.source === 'builtin' && (
             <p className="text-2xs text-ink-faint leading-relaxed border-t border-line/70 pt-2">

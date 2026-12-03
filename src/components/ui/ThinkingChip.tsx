@@ -6,20 +6,22 @@ import { useStore } from '../../store';
 import { useModels } from '../../lib/use-models';
 import { isAgentModel } from '../../lib/agents/agent-runtime';
 import {
-  thinkingSpec, resolveThinking, canDisableThinking, type ThinkingChoice, type ThinkingTransport,
+  thinkingSpec, resolveThinking, canDisableThinking, defaultThinkingChoice,
+  type ThinkingChoice, type ThinkingTransport,
 } from '../../lib/thinking';
 import { useT, fmt } from '../../i18n';
 
-// Thinking, as a quiet chip beside the search icons: the mode the next ask
+// Thinking, as a quiet control beside the search icons: the mode the next ask
 // runs at (default / off / one of the model's own levels). The chip is a
-// snapshot control like the search toggles: without a nodeId it writes the
-// shared default; with a nodeId it edits that node, whose re-asks keep it.
+// snapshot control like the search toggles: without a nodeId it writes that
+// model's own choice; with a nodeId it edits the node, whose re-asks keep it.
+// A model nobody has chosen for yet follows the mode declared in its settings.
 // Models with nothing to choose (an unknown id, or an agent's own effort)
-// show no chip — the model picker is where capabilities are declared.
-export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; modelHint?: string } = {}) {
+// show no chip — the model list is where capabilities are declared.
+export default function ThinkingChip({ nodeId, modelHint, iconOnly }: { nodeId?: string; modelHint?: string; iconOnly?: boolean } = {}) {
   const t = useT();
   const selectedModel = useUiStore((s) => s.selectedModel);
-  const globalChoice = useUiStore((s) => s.thinking);
+  const choices = useUiStore((s) => s.thinkingChoices);
   const setThinking = useUiStore((s) => s.setThinking);
   const overrides = useUiStore((s) => s.thinkingOverrides);
   const data = useModels();
@@ -29,10 +31,11 @@ export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; m
   // model's capabilities instead of disappearing
   const effectiveModel = selectedModel ?? data?.default ?? undefined;
   const modelId = nodeId ? (node?.model ?? effectiveModel) : (modelHint ?? effectiveModel);
-  const choice: ThinkingChoice = nodeId ? (node?.thinking ?? globalChoice) : globalChoice;
   const info = modelId ? data?.models.find((m) => m.id === modelId) : undefined;
   const transport: ThinkingTransport = info?.transport ?? 'compat';
   const spec = thinkingSpec(modelId ?? undefined, overrides);
+  const modelChoice: ThinkingChoice = (modelId && choices[modelId]) || defaultThinkingChoice(spec);
+  const choice: ThinkingChoice = nodeId ? (node?.thinking ?? modelChoice) : modelChoice;
   const resolved = resolveThinking(choice, spec, transport);
   const canOff = canDisableThinking(spec, transport);
 
@@ -58,7 +61,7 @@ export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; m
     if (nodeId) {
       useStore.setState((s) => ({ nodes: s.nodes.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, thinking: next } } : n)) }));
     } else {
-      setThinking(next);
+      setThinking(modelId!, next);
     }
     setOpen(null);
   };
@@ -69,6 +72,7 @@ export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; m
       ? resolved.level
       : t('thinking.default');
   const explicit = resolved.mode !== 'default';
+  const text = fmt(t('thinking.chip'), { v: label });
   const seg = (key: string, active: boolean, disabled: boolean, text: string, onClick: () => void, title?: string) => (
     <button
       key={key}
@@ -93,14 +97,17 @@ export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; m
           setOpen((v) => (v ? null : { left: Math.max(8, Math.min(r.right - 288, window.innerWidth - 296)), bottom: window.innerHeight - r.top + 8 }));
         }}
         aria-expanded={!!open}
-        title={t('thinking.chipTitle')}
-        className={`h-8 px-2.5 rounded-full flex items-center gap-1.5 text-2xs font-medium transition-colors ${explicit ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25' : 'text-ink-muted opacity-60 hover:opacity-100 hover:bg-line'}`}
+        aria-label={text}
+        title={text}
+        className={iconOnly
+          ? `w-8 h-8 rounded-full flex items-center justify-center transition-colors ${explicit ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25' : 'text-ink-muted opacity-50 hover:opacity-90 hover:bg-line'}`
+          : `h-8 px-2.5 rounded-full flex items-center gap-1.5 text-2xs font-medium transition-colors ${explicit ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25' : 'text-ink-muted opacity-60 hover:opacity-100 hover:bg-line'}`}
         data-thinking-toggle
         data-thinking-mode={resolved.mode}
         data-thinking-level={resolved.mode === 'level' ? resolved.level : undefined}
       >
         <Brain size={13} strokeWidth={1.75} />
-        <span>{fmt(t('thinking.chip'), { v: label })}</span>
+        {!iconOnly && <span>{text}</span>}
       </button>
       {open && createPortal(
         <div
@@ -115,7 +122,7 @@ export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; m
           <div className="flex items-center justify-between gap-2">
             <span className="text-ink-faint whitespace-nowrap">{t('thinking.menuOn')}</span>
             <div className="flex flex-wrap gap-0.5 justify-end" data-thinking-menu-options>
-              {seg('default', resolved.mode === 'default', false, spec.defaultLevel ? fmt(t('thinking.menuDefault'), { level: spec.defaultLevel }) : t('thinking.default'), () => apply({ mode: 'default' }))}
+              {seg('default', resolved.mode === 'default', false, t('thinking.default'), () => apply({ mode: 'default' }))}
               {seg('off', resolved.mode === 'off', !canOff, t('thinking.menuOff'), () => apply({ mode: 'off' }), canOff ? undefined : t('thinking.alwaysOn'))}
               {spec.levels.map((level) => seg(level, resolved.mode === 'level' && resolved.level === level, false, level, () => apply({ mode: 'level', level })))}
             </div>
@@ -124,7 +131,6 @@ export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; m
             <span className="text-2xs text-ink-faint">
               {nodeId ? t('thinking.nodeScope') : t('thinking.askScope')}
             </span>
-            {spec.defaultLevel && <span className="text-2xs text-ink-faint">{fmt(t('thinking.modelDefault'), { level: spec.defaultLevel })}</span>}
           </div>
         </div>,
         document.body,

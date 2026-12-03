@@ -262,23 +262,23 @@ function makeTools(sources, onSearch, prefs = {}) {
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
 
-// Mirror of server.mjs: a resolved thinking choice becomes provider options
-// for this model's transport. Shapes are whitelisted (level / off only).
+// Mirror of server.mjs: the client sends the body fields its thinking choice
+// resolved to; a compatible provider takes them through the SDK's
+// provider-options key, which is spread into the request body.
 function thinkingProviderOptions(entry, thinking) {
   const base = entry.providerOptions;
-  if (!thinking || !entry.optionsKey) return base;
+  if (!thinking || !entry.optionsKey || !thinking.body) return base;
   const key = entry.optionsKey;
+  const body = thinking.body;
   const cur = base?.[key] ?? {};
   const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
-  if (thinking.mode === 'level') {
-    if (key === 'openrouter') return add({ reasoning: { effort: thinking.level } });
-    return add({ reasoningEffort: thinking.level });
+  if (key === 'openrouter') {
+    if (body.reasoning) return add({ reasoning: body.reasoning });
+    if (body.reasoning_effort === 'none') return add({ reasoning: { enabled: false } });
+    if (typeof body.reasoning_effort === 'string') return add({ reasoning: { effort: body.reasoning_effort } });
+    return add(body);
   }
-  if (key === 'openrouter') return add({ reasoning: { enabled: false } });
-  if (thinking.off === 'thinking') return add({ thinking: { type: 'disabled' } });
-  if (thinking.off === 'chat_template') return add({ chat_template_kwargs: { enable_thinking: false } });
-  if (thinking.off === 'effort_none') return add({ reasoningEffort: 'none' });
-  return base;
+  return add(body);
 }
 
 async function handleStream(body) {

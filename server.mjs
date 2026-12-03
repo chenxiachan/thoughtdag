@@ -225,33 +225,42 @@ function resolveModel(modelId, hasImages, reqProviders) {
 }
 
 // ── Thinking mode ────────────────────────────────────────────────
-// The browser sends an already-resolved choice (default / off / a level the
-// model accepts). This turns it into the provider options the SDK reads for
-// that transport. Compatible endpoints take `reasoningEffort` (mapped to
-// `reasoning_effort`) and, for the off switch, the family's own raw field;
-// the native providers take their documented option. Shapes are whitelisted
-// here — a client can choose a level, never an arbitrary request body.
+// The client resolved the ask's thinking choice against this model's declared
+// capabilities and sends the body fields to add — whatever JSON the person
+// wrote for that model, {level} already filled in. Compatible endpoints get
+// it on their provider-options key, which the SDK spreads into the request
+// body (an unknown key is ignored upstream, never fatal). The native
+// providers take their documented option name instead, picked out of the same
+// body; Anthropic's budget is not adjustable here.
 function thinkingProviderOptions(entry, thinking) {
   const base = entry.providerOptions;
-  if (!thinking || !entry.optionsKey) return base;
+  if (!thinking || !entry.optionsKey || !thinking.body) return base;
   const key = entry.optionsKey;
+  const body = thinking.body;
   const cur = base?.[key] ?? {};
   const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
-  if (thinking.mode === 'level') {
-    if (key === 'openrouter') return add({ reasoning: { effort: thinking.level } });
-    if (entry.transport === 'google') return add({ thinkingConfig: { thinkingLevel: thinking.level } });
-    if (entry.transport === 'anthropic') return base; // budget semantics, not levels
-    return add({ reasoningEffort: thinking.level });
+  // OpenRouter normalizes `reasoning`; the canonical effort spelling is
+  // translated for it, a body that already names `reasoning` passes through.
+  if (key === 'openrouter') {
+    if (body.reasoning) return add({ reasoning: body.reasoning });
+    if (body.reasoning_effort === 'none') return add({ reasoning: { enabled: false } });
+    if (typeof body.reasoning_effort === 'string') return add({ reasoning: { effort: body.reasoning_effort } });
+    return add(body);
   }
-  if (key === 'openrouter') return add({ reasoning: { enabled: false } });
-  if (entry.transport === 'deepseek') return add({ thinking: { type: 'disabled' } });
-  if (entry.transport === 'openai') return add({ reasoningEffort: 'none' });
-  if (entry.transport === 'google') return add({ thinkingConfig: { thinkingBudget: 0 } });
-  if (entry.transport === 'anthropic') return base;
-  if (thinking.off === 'thinking') return add({ thinking: { type: 'disabled' } });
-  if (thinking.off === 'chat_template') return add({ chat_template_kwargs: { enable_thinking: false } });
-  if (thinking.off === 'effort_none') return add({ reasoningEffort: 'none' });
-  return base;
+  if (entry.transport === 'anthropic') return base; // budget semantics, not levels
+  if (entry.transport === 'openai') {
+    return 'reasoning_effort' in body ? add({ reasoningEffort: body.reasoning_effort }) : base;
+  }
+  if (entry.transport === 'deepseek') {
+    const patch = {};
+    if ('thinking' in body) patch.thinking = body.thinking;
+    if ('reasoning_effort' in body) patch.reasoningEffort = body.reasoning_effort;
+    return Object.keys(patch).length > 0 ? add(patch) : base;
+  }
+  if (entry.transport === 'google') {
+    return 'thinkingConfig' in body ? add({ thinkingConfig: body.thinkingConfig }) : base;
+  }
+  return add(body);
 }
 
 // Convert our wire format ({role, content}[] + images[]) to AI SDK inputs.
