@@ -46,6 +46,24 @@ Model requests sent to a local endpoint remain on that route. If web search, sch
 
 Continue with [Models, tools, and memory](/guides/models-tools) or [Privacy and storage](/reference/privacy-storage).
 
+## Thinking mode
+
+The chip beside the search icons on every ask surface sets how much the answering model thinks before it writes: the provider's default, off where the model supports it, or one of its levels. The choice is snapshotted on the node (like the search switches), so a re-ask keeps it; a node without one follows the shared default.
+
+Built-in readings, matched by model id:
+
+| Family | Levels | Default | Off switch |
+|---|---|---|---|
+| DeepSeek V4 / flash | low, high, max | high | `thinking.type = disabled` |
+| GLM | low, high, max | max | always on |
+| Qwen3 | low, medium, xhigh | xhigh | `chat_template_kwargs.enable_thinking = false` |
+| GPT-5 / o-series | low, medium, high | medium | `reasoning_effort = none` |
+| Gemini 2.5 / 3 | low, medium, high | high | thinking budget 0 |
+
+An unknown model starts with only "default" — nothing is invented for it. To declare one, open the model picker → the **Thinking** row → **Configure…**: support, levels, default level, and how its thinking can be switched off. Declarations live beside the picker keyed by model id, survive provider refreshes, and win over the built-in reading.
+
+In-app providers are all OpenAI-compatible and fully supported; `.env` entries for OpenAI, DeepSeek and Gemini use their native options, while Anthropic's thinking budget is not adjustable here — the picker says so rather than offering a dead control.
+
 ## Connection mechanism for developers
 
 An in-app connection is not a separate model protocol. It turns a compatible endpoint into a runtime model catalog for ThoughtDAG:

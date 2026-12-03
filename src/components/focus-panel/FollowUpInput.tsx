@@ -7,6 +7,7 @@ import { useUiStore } from '../../lib/ui-store';
 import { buildContext } from '../../store/context-builder';
 import { processFile, FILE_INPUT_ACCEPT } from '../../lib/attachments';
 import SearchToggles from '../ui/SearchToggles';
+import ThinkingChip from '../ui/ThinkingChip';
 import type { Attachment } from '../../types';
 import { countTokens } from '../../utils';
 import { useT, fmt } from '../../i18n';
@@ -217,6 +218,7 @@ export default function FollowUpInput({
         <input ref={fileRef} type="file" accept={FILE_INPUT_ACCEPT} multiple className="hidden"
           onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = ''; }} />
         <SearchToggles />
+        <ThinkingChip modelHint={nodes.find((n) => n.id === nodeId)?.data.model} />
         <button
           onClick={() => fileRef.current?.click()}
           title={t('followup.attach')}

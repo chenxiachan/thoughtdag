@@ -83,11 +83,11 @@ if (ZHIPU_KEY) {
   // requests), an always-thinking model whose reasoning streams through
   // the existing thinking channel.
   modelRegistry['glm-5.3-flash'] = {
-    name: 'GLM-5.3 Flash · free', provider: 'Zhipu', vision: true,
+    name: 'GLM-5.3 Flash · free', provider: 'Zhipu', vision: true, transport: 'compat', optionsKey: 'zhipu',
     model: () => zhipuCompat('glm-5.3-flash'),
   };
   modelRegistry['glm-4v-flash'] = {
-    name: 'GLM-4V Flash · free vision', provider: 'Zhipu', vision: true, model: () => zhipuCompat('glm-4v-flash'),
+    name: 'GLM-4V Flash · free vision', provider: 'Zhipu', vision: true, transport: 'compat', optionsKey: 'zhipu', model: () => zhipuCompat('glm-4v-flash'),
   };
 }
 
@@ -97,28 +97,28 @@ if (QWEN_KEY) {
     baseURL: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
   });
   modelRegistry['qwen-plus'] = {
-    name: 'Qwen Plus', provider: 'Qwen', vision: false, visionFallback: 'qwen-vl-plus', model: () => qwen('qwen-plus'),
+    name: 'Qwen Plus', provider: 'Qwen', vision: false, visionFallback: 'qwen-vl-plus', transport: 'compat', optionsKey: 'dashscope', model: () => qwen('qwen-plus'),
   };
   modelRegistry['qwen-vl-plus'] = {
-    name: 'Qwen VL Plus', provider: 'Qwen', vision: true, model: () => qwen('qwen-vl-plus'),
+    name: 'Qwen VL Plus', provider: 'Qwen', vision: true, transport: 'compat', optionsKey: 'dashscope', model: () => qwen('qwen-vl-plus'),
   };
 }
 
 if (process.env.OPENAI_API_KEY) {
   const openai = createOpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  register(envModels('OPENAI', ['gpt-5.1', 'gpt-5-mini']), 'OpenAI', (id) => openai(id));
+  register(envModels('OPENAI', ['gpt-5.1', 'gpt-5-mini']), 'OpenAI', (id) => openai(id), { transport: 'openai', optionsKey: 'openai' });
 }
 
 if (process.env.ANTHROPIC_API_KEY) {
   const anthropic = createAnthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-  register(envModels('ANTHROPIC', ['claude-sonnet-5', 'claude-haiku-4-5']), 'Anthropic', (id) => anthropic(id));
+  register(envModels('ANTHROPIC', ['claude-sonnet-5', 'claude-haiku-4-5']), 'Anthropic', (id) => anthropic(id), { transport: 'anthropic', optionsKey: 'anthropic' });
 }
 
 if (process.env.GOOGLE_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
   const google = createGoogleGenerativeAI({
     apiKey: process.env.GOOGLE_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY,
   });
-  register(envModels('GOOGLE', ['gemini-2.5-pro', 'gemini-2.5-flash']), 'Google', (id) => google(id));
+  register(envModels('GOOGLE', ['gemini-2.5-pro', 'gemini-2.5-flash']), 'Google', (id) => google(id), { transport: 'google', optionsKey: 'google' });
 }
 
 if (process.env.DEEPSEEK_API_KEY) {
@@ -127,7 +127,7 @@ if (process.env.DEEPSEEK_API_KEY) {
   // ids; deepseek-v4-flash in turn on 2026-09-10, served since by
   // deepseek-flash (V4.1 Flash). That model reads images, but this provider
   // library drops image parts, so images reroute to a vision model here.
-  register(envModels('DEEPSEEK', ['deepseek-flash', 'deepseek-v4-pro']), 'DeepSeek', (id) => deepseek(id), { vision: false });
+  register(envModels('DEEPSEEK', ['deepseek-flash', 'deepseek-v4-pro']), 'DeepSeek', (id) => deepseek(id), { vision: false, transport: 'deepseek', optionsKey: 'deepseek' });
 }
 
 if (process.env.MOONSHOT_API_KEY) {
@@ -137,7 +137,7 @@ if (process.env.MOONSHOT_API_KEY) {
     name: 'moonshot', apiKey: process.env.MOONSHOT_API_KEY,
     baseURL: process.env.MOONSHOT_BASE_URL || 'https://api.moonshot.cn/v1',
   });
-  register(envModels('MOONSHOT', ['kimi-k2-turbo-preview', 'kimi-latest']), 'Kimi', (id) => moonshot(id), { vision: false });
+  register(envModels('MOONSHOT', ['kimi-k2-turbo-preview', 'kimi-latest']), 'Kimi', (id) => moonshot(id), { vision: false, transport: 'compat', optionsKey: 'moonshot' });
 }
 
 // Vision capability per slug from OpenRouter's public model list — the
@@ -167,6 +167,8 @@ if (process.env.OPENROUTER_API_KEY) {
   // reason ignore the flag (it's a gateway-level parameter, normalized away)
   register(envModels('OPENROUTER', ['openrouter/auto']), 'OpenRouter', (id) => openrouter(id), {
     vision: false,
+    transport: 'compat',
+    optionsKey: 'openrouter',
     providerOptions: { openrouter: { reasoning: { enabled: true } } },
   });
   void applyOpenRouterVision();
@@ -178,7 +180,7 @@ if (process.env.OLLAMA_MODELS) {
     name: 'ollama', apiKey: 'ollama',
     baseURL: (process.env.OLLAMA_BASE_URL || 'http://localhost:11434') + '/v1',
   });
-  register(envModels('OLLAMA', []), 'Ollama', (id) => ollama(id), { vision: false });
+  register(envModels('OLLAMA', []), 'Ollama', (id) => ollama(id), { vision: false, transport: 'compat', optionsKey: 'ollama' });
 }
 
 if (Object.keys(modelRegistry).length === 0) {
@@ -220,6 +222,36 @@ function resolveModel(modelId, hasImages, reqProviders) {
     if (found) return { entry: found[1], id: found[0], reroutedFrom: pickedId };
   }
   return { entry, id: pickedId };
+}
+
+// ── Thinking mode ────────────────────────────────────────────────
+// The browser sends an already-resolved choice (default / off / a level the
+// model accepts). This turns it into the provider options the SDK reads for
+// that transport. Compatible endpoints take `reasoningEffort` (mapped to
+// `reasoning_effort`) and, for the off switch, the family's own raw field;
+// the native providers take their documented option. Shapes are whitelisted
+// here — a client can choose a level, never an arbitrary request body.
+function thinkingProviderOptions(entry, thinking) {
+  const base = entry.providerOptions;
+  if (!thinking || !entry.optionsKey) return base;
+  const key = entry.optionsKey;
+  const cur = base?.[key] ?? {};
+  const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
+  if (thinking.mode === 'level') {
+    if (key === 'openrouter') return add({ reasoning: { effort: thinking.level } });
+    if (entry.transport === 'google') return add({ thinkingConfig: { thinkingLevel: thinking.level } });
+    if (entry.transport === 'anthropic') return base; // budget semantics, not levels
+    return add({ reasoningEffort: thinking.level });
+  }
+  if (key === 'openrouter') return add({ reasoning: { enabled: false } });
+  if (entry.transport === 'deepseek') return add({ thinking: { type: 'disabled' } });
+  if (entry.transport === 'openai') return add({ reasoningEffort: 'none' });
+  if (entry.transport === 'google') return add({ thinkingConfig: { thinkingBudget: 0 } });
+  if (entry.transport === 'anthropic') return base;
+  if (thinking.off === 'thinking') return add({ thinking: { type: 'disabled' } });
+  if (thinking.off === 'chat_template') return add({ chat_template_kwargs: { enable_thinking: false } });
+  if (thinking.off === 'effort_none') return add({ reasoningEffort: 'none' });
+  return base;
 }
 
 // Convert our wire format ({role, content}[] + images[]) to AI SDK inputs.
@@ -814,6 +846,7 @@ function modelsPayload() {
     name: m.name,
     provider: m.provider,
     vision: m.vision,
+    ...(m.transport ? { transport: m.transport } : {}),
   }));
   return {
     models,
@@ -914,6 +947,10 @@ function providerEntries(providers) {
         // undefined = nobody knows — send optimistically and let the
         // client's lazy capability learning record the verdict
         vision: m.vision ?? (openRouterCaps?.has(m.id) ? openRouterCaps.get(m.id).includes('image') : undefined),
+        // every browser-configured endpoint speaks the OpenAI-compatible
+        // protocol; the slug is also the providerOptions key the SDK reads
+        transport: 'compat',
+        optionsKey: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
         model: () => make(m.id), ...extra,
         ...(isOpenRouter(baseURL) ? { online: () => make(`${m.id}:online`) } : {}),
       };
@@ -941,7 +978,7 @@ async function modelsPayloadFor(providers) {
   const base = modelsPayload();
   const extra = Object.entries(overlay)
     .filter(([id]) => !modelRegistry[id]) // .env wins on collision
-    .map(([id, m]) => ({ id, name: m.name, provider: m.provider, vision: m.vision }));
+    .map(([id, m]) => ({ id, name: m.name, provider: m.provider, vision: m.vision, ...(m.transport ? { transport: m.transport } : {}) }));
   const models = [...base.models, ...extra];
   return {
     ...base,
@@ -1050,10 +1087,15 @@ app.post('/api/claude', async (req, res) => {
 // SSE streaming endpoint. The model decides on its own which tools to use
 // and when; `webSearch: false` / `scholarSearch: false` hide tool groups.
 app.post('/api/stream', async (req, res) => {
-  const { messages, model: modelId, images, webSearch, scholarSearch, mcpTools, searchEngine, providers, anysearchKey } = req.body;
+  const { messages, model: modelId, images, webSearch, scholarSearch, mcpTools, searchEngine, providers, anysearchKey, thinking } = req.body;
   const resolved = resolveModel(modelId || DEFAULT_MODEL, images && images.length > 0, providers);
   if (!resolved) { res.status(503).json({ error: 'No model configured. Add an API key first.' }); return; }
   const { entry, id: actualModelId, reroutedFrom } = resolved;
+  // the ask's thinking choice, translated once for this model's transport.
+  // A vision stand-in answers differently from the model that was asked, so
+  // its provider options stay untouched (the dialect belongs to the asked
+  // model, not to whoever reads the images).
+  const providerOptions = reroutedFrom ? entry.providerOptions : thinkingProviderOptions(entry, thinking);
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -1117,7 +1159,7 @@ app.post('/api/stream', async (req, res) => {
       model: gatewayOnline ? entry.online() : entry.model(),
       system: prompt.system,
       messages: prompt.messages,
-      providerOptions: entry.providerOptions,
+      providerOptions,
       tools,
       experimental_transform: smoothStream({ chunking: /[\u3040-\u30ff\u4e00-\u9fff]|\S+\s+/ }),
       stopWhen: stepCountIs(5),
@@ -1195,7 +1237,7 @@ app.post('/api/stream', async (req, res) => {
     if (gatewayOnline && emittedChars === 0) {
       const retry = streamText({
         model: entry.model(), system: prompt.system, messages: prompt.messages,
-        providerOptions: entry.providerOptions,
+        providerOptions,
       });
       for await (const part of retry.fullStream) {
         if (part.type === 'text-delta') { emittedChars += part.text.length; res.write(`data: ${JSON.stringify({ text: part.text })}\n\n`); }
@@ -1227,7 +1269,7 @@ app.post('/api/stream', async (req, res) => {
               'Analyze rather than list; cite sources inline as [n] using the numbers above; if the results are not relevant, say so and answer from your own knowledge.',
           },
         ],
-        providerOptions: entry.providerOptions,
+        providerOptions,
       });
       for await (const part of synth.fullStream) {
         if (part.type === 'text-delta') res.write(`data: ${JSON.stringify({ text: part.text })}\n\n`);
@@ -1266,7 +1308,7 @@ app.post('/api/stream', async (req, res) => {
             model: original.entry.model(),
             system: plainPrompt.system,
             messages: plainPrompt.messages,
-            providerOptions: original.entry.providerOptions,
+            providerOptions: thinkingProviderOptions(original.entry, thinking),
           });
           for await (const part of rescue.fullStream) {
             if (part.type === 'text-delta') res.write(`data: ${JSON.stringify({ text: part.text })}\n\n`);

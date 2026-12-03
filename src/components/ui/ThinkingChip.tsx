@@ -1,0 +1,134 @@
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Brain } from 'lucide-react';
+import { useUiStore } from '../../lib/ui-store';
+import { useStore } from '../../store';
+import { useModels } from '../../lib/use-models';
+import { isAgentModel } from '../../lib/agents/agent-runtime';
+import {
+  thinkingSpec, resolveThinking, canDisableThinking, type ThinkingChoice, type ThinkingTransport,
+} from '../../lib/thinking';
+import { useT, fmt } from '../../i18n';
+
+// Thinking, as a quiet chip beside the search icons: the mode the next ask
+// runs at (default / off / one of the model's own levels). The chip is a
+// snapshot control like the search toggles: without a nodeId it writes the
+// shared default; with a nodeId it edits that node, whose re-asks keep it.
+// Models with nothing to choose (an unknown id, or an agent's own effort)
+// show no chip — the model picker is where capabilities are declared.
+export default function ThinkingChip({ nodeId, modelHint }: { nodeId?: string; modelHint?: string } = {}) {
+  const t = useT();
+  const selectedModel = useUiStore((s) => s.selectedModel);
+  const globalChoice = useUiStore((s) => s.thinking);
+  const setThinking = useUiStore((s) => s.setThinking);
+  const overrides = useUiStore((s) => s.thinkingOverrides);
+  const data = useModels();
+  const node = useStore((s) => (nodeId ? s.nodes.find((n) => n.id === nodeId)?.data : undefined));
+
+  // null selection means the server's default model, so the chip reads that
+  // model's capabilities instead of disappearing
+  const effectiveModel = selectedModel ?? data?.default ?? undefined;
+  const modelId = nodeId ? (node?.model ?? effectiveModel) : (modelHint ?? effectiveModel);
+  const choice: ThinkingChoice = nodeId ? (node?.thinking ?? globalChoice) : globalChoice;
+  const info = modelId ? data?.models.find((m) => m.id === modelId) : undefined;
+  const transport: ThinkingTransport = info?.transport ?? 'compat';
+  const spec = thinkingSpec(modelId ?? undefined, overrides);
+  const resolved = resolveThinking(choice, spec, transport);
+  const canOff = canDisableThinking(spec, transport);
+
+  // Nothing to choose: an agent runtime has its own effort step, and a model
+  // nobody has declared (yet) must not get a menu of invented levels.
+  const nothingToChoose = !modelId || isAgentModel(modelId) || transport === 'anthropic' || (spec.levels.length === 0 && !canOff);
+
+  const [open, setOpen] = useState<{ left: number; bottom: number } | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => { const el = e.target as Node; if (!root.current?.contains(el) && !menu.current?.contains(el)) setOpen(null); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(null); };
+    document.addEventListener('mousedown', away);
+    document.addEventListener('keydown', key);
+    return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', key); };
+  }, [open]);
+
+  if (nothingToChoose) return null;
+
+  const apply = (next: ThinkingChoice) => {
+    if (nodeId) {
+      useStore.setState((s) => ({ nodes: s.nodes.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, thinking: next } } : n)) }));
+    } else {
+      setThinking(next);
+    }
+    setOpen(null);
+  };
+
+  const label = resolved.mode === 'off'
+    ? t('thinking.off')
+    : resolved.mode === 'level'
+      ? resolved.level
+      : t('thinking.default');
+  const explicit = resolved.mode !== 'default';
+  const seg = (key: string, active: boolean, disabled: boolean, text: string, onClick: () => void, title?: string) => (
+    <button
+      key={key}
+      type="button"
+      aria-disabled={disabled || undefined}
+      onClick={disabled ? undefined : onClick}
+      title={title}
+      className={`px-2 py-1 rounded-md text-2xs whitespace-nowrap transition-colors ${active ? 'bg-accent text-white' : disabled ? 'text-ink-faint opacity-50 cursor-default' : 'text-ink-muted hover:bg-wash'}`}
+      data-thinking-option={key}
+    >
+      {text}
+    </button>
+  );
+
+  return (
+    <div ref={root} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          const r = e.currentTarget.getBoundingClientRect();
+          setOpen((v) => (v ? null : { left: Math.max(8, Math.min(r.right - 288, window.innerWidth - 296)), bottom: window.innerHeight - r.top + 8 }));
+        }}
+        aria-expanded={!!open}
+        title={t('thinking.chipTitle')}
+        className={`h-8 px-2.5 rounded-full flex items-center gap-1.5 text-2xs font-medium transition-colors ${explicit ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25' : 'text-ink-muted opacity-60 hover:opacity-100 hover:bg-line'}`}
+        data-thinking-toggle
+        data-thinking-mode={resolved.mode}
+        data-thinking-level={resolved.mode === 'level' ? resolved.level : undefined}
+      >
+        <Brain size={13} strokeWidth={1.75} />
+        <span>{fmt(t('thinking.chip'), { v: label })}</span>
+      </button>
+      {open && createPortal(
+        <div
+          ref={menu}
+          style={{ position: 'fixed', left: open.left, bottom: open.bottom }}
+          className="w-[288px] rounded-xl border border-line bg-card shadow-lg p-3 z-[90] text-xs space-y-2.5"
+          data-thinking-menu
+          data-thinking-menu-scope={nodeId ? 'node' : 'ask'}
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-ink-faint whitespace-nowrap">{t('thinking.menuOn')}</span>
+            <div className="flex flex-wrap gap-0.5 justify-end" data-thinking-menu-options>
+              {seg('default', resolved.mode === 'default', false, spec.defaultLevel ? fmt(t('thinking.menuDefault'), { level: spec.defaultLevel }) : t('thinking.default'), () => apply({ mode: 'default' }))}
+              {seg('off', resolved.mode === 'off', !canOff, t('thinking.menuOff'), () => apply({ mode: 'off' }), canOff ? undefined : t('thinking.alwaysOn'))}
+              {spec.levels.map((level) => seg(level, resolved.mode === 'level' && resolved.level === level, false, level, () => apply({ mode: 'level', level })))}
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-line/70">
+            <span className="text-2xs text-ink-faint">
+              {nodeId ? t('thinking.nodeScope') : t('thinking.askScope')}
+            </span>
+            {spec.defaultLevel && <span className="text-2xs text-ink-faint">{fmt(t('thinking.modelDefault'), { level: spec.defaultLevel })}</span>}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}

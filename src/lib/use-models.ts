@@ -4,6 +4,7 @@ import { storedProviders, pushProviders } from './runtime-providers';
 import { agentCatalog, AGENT_PROVIDER, AGENT_RUNTIMES, agentTarget, isAgentModel, type RuntimeStatus } from './agents/agent-runtime';
 import type { AgentRuntime } from '../types';
 import { t, fmt } from '../i18n';
+import type { ThinkingTransport } from './thinking';
 
 export interface ModelInfo {
   id: string;
@@ -12,6 +13,8 @@ export interface ModelInfo {
   /** agent models: the provider the runtime serves this model through, set when the runtime lists more than one */
   vendor?: string;
   vision: boolean;
+  /** how the proxy reaches this model — decides the shape of a thinking request */
+  transport?: ThinkingTransport;
   /** agent models: the effort levels this runtime accepts for the model, in its own words (read from the CLI) */
   efforts?: string[];
   /** the runtime's own default among them, when it says */

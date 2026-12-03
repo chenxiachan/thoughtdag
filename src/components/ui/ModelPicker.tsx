@@ -13,6 +13,7 @@ const OPEN_RUNTIMES_KEY = 'thoughtdag.pickerOpenRuntimes';
 const runtimeLabelOf = (id: string): string => { const rt = runtimeOf(id); if (rt) return AGENT_RUNTIMES[rt].label; if (id.startsWith('harness/')) return 'Harness'; return id.split('/')[0] || 'agent'; };
 const loadOpenRuntimes = (): Set<string> => { try { const v = JSON.parse(localStorage.getItem(OPEN_RUNTIMES_KEY) ?? '[]'); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); } };
 import { refreshStoredProviders, pushProviders, storedProviders } from '../../lib/runtime-providers';
+import { thinkingSpec, canDisableThinking, type ThinkingTransport } from '../../lib/thinking';
 import { IN_HARNESS } from '../../lib/embedded';
 import { apiVisionModels } from '../../lib/background-model';
 import { fmt } from '../../i18n';
@@ -463,6 +464,7 @@ function GlobalCapabilities() {
           </button>
         </div>
       </div>
+      <ThinkingCapRow />
       <div className="px-3 py-1 flex items-start gap-2">
         {dot(hasVision)}
         <div className="flex-1 min-w-0">
@@ -486,6 +488,52 @@ function GlobalCapabilities() {
         </div>
       </div>
       </>}
+    </div>
+  );
+}
+
+// ── Thinking: what this model can do, and the one place to declare it ──
+// The chat chip picks a mode; this row is where an unknown model becomes a
+// known one (levels, default, and how its thinking can be switched off).
+// Agent runtimes are absent on purpose: their effort lives in the picker's
+// own step, in the runtime's words.
+function ThinkingCapRow() {
+  const t = useT();
+  const data = useModels();
+  const selected = useUiStore((s) => s.selectedModel);
+  const overrides = useUiStore((s) => s.thinkingOverrides);
+  const setSettingsFor = useUiStore((s) => s.setThinkingSettingsFor);
+  const modelId = selected && data?.models.some((m) => m.id === selected) ? selected : data?.default;
+  if (!modelId || isAgentModel(modelId)) return null;
+  const info = data?.models.find((m) => m.id === modelId);
+  const transport: ThinkingTransport = info?.transport ?? 'compat';
+  const spec = thinkingSpec(modelId, overrides);
+  const off = canDisableThinking(spec, transport);
+  const summary = transport === 'anthropic'
+    ? t('thinking.summaryTransport')
+    : !spec.supported
+      ? t('thinking.summaryUnsupported')
+      : spec.levels.length === 0 && !off
+        ? t('thinking.summaryNone')
+        : [
+            spec.levels.join(' / '),
+            spec.defaultLevel ? fmt(t('thinking.defaultShort'), { level: spec.defaultLevel }) : '',
+            off ? t('thinking.summaryOff') : t('thinking.alwaysOn'),
+          ].filter(Boolean).join(' · ');
+  return (
+    <div className="px-3 py-1 flex items-start gap-2" data-picker-thinking>
+      <span className={`w-1.5 h-1.5 rounded-full shrink-0 mt-1.5 ${spec.supported ? 'bg-emerald-500' : 'bg-line-strong'}`} />
+      <div className="flex-1 min-w-0">
+        <p className="text-2xs text-ink-muted font-medium">{t('thinking.pickerRow')}</p>
+        <p className="text-2xs text-ink-faint leading-relaxed mt-0.5 break-words" data-thinking-summary>{summary}</p>
+      </div>
+      <button
+        onClick={(e) => { e.stopPropagation(); setSettingsFor(modelId); }}
+        className="text-2xs text-ink-faint hover:text-accent underline decoration-dotted transition-colors shrink-0 mt-0.5"
+        data-thinking-configure
+      >
+        {t('thinking.configure')}
+      </button>
     </div>
   );
 }

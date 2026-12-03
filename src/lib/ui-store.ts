@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { loadThinkingChoice, saveThinkingChoice, loadThinkingOverrides, saveThinkingOverrides, type ThinkingChoice, type ThinkingOverride } from './thinking';
 
 // Transient UI state (toasts, confirm dialog) — deliberately separate from
 // the main store: no persistence, no undo history, and the imperative API
@@ -92,6 +93,16 @@ interface UiState {
   /** Selected LLM id; null = server default. */
   selectedModel: string | null;
   agentEffort: AgentEffort;
+  /** The answerer's thinking choice for the next ask (persisted); each node
+      snapshots it at ask time, so a rerun keeps the way it was asked. */
+  thinking: ThinkingChoice;
+  setThinking: (choice: ThinkingChoice) => void;
+  /** Per-model declarations the person wrote, keyed by model id (persisted). */
+  thinkingOverrides: Record<string, ThinkingOverride>;
+  setThinkingOverride: (modelId: string, override: ThinkingOverride | null) => void;
+  /** The model whose thinking settings dialog is open (null = closed). */
+  thinkingSettingsFor: string | null;
+  setThinkingSettingsFor: (id: string | null) => void;
   dismissToast: (id: string) => void;
   resolveConfirm: (ok: boolean) => void;
   setTutorialOpen: (open: boolean) => void;
@@ -255,6 +266,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   panelWidth: (() => { const raw = localStorage.getItem('thoughtdag.panelWidth'); const n = raw ? parseInt(raw, 10) : NaN; return Number.isFinite(n) ? n : 520; })(),
   selectedModel: localStorage.getItem(MODEL_KEY) || null,
   agentEffort: localStorage.getItem(EFFORT_KEY) || '',
+  thinking: loadThinkingChoice(),
+  thinkingOverrides: loadThinkingOverrides(),
+  thinkingSettingsFor: null,
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
   resolveConfirm: (ok) => {
     get().confirmRequest?.resolve(ok);
@@ -427,6 +441,18 @@ export const useUiStore = create<UiState>((set, get) => ({
     else localStorage.removeItem(EFFORT_KEY);
     set({ agentEffort: level });
   },
+  setThinking: (choice) => {
+    saveThinkingChoice(choice);
+    set({ thinking: choice });
+  },
+  setThinkingOverride: (modelId, override) => set((s) => {
+    const next = { ...s.thinkingOverrides };
+    if (override) next[modelId] = override;
+    else delete next[modelId];
+    saveThinkingOverrides(next);
+    return { thinkingOverrides: next };
+  }),
+  setThinkingSettingsFor: (id) => set({ thinkingSettingsFor: id }),
 }));
 
 // Debug: expose the UI store for screenshot/e2e scripts (DEV only)
@@ -475,4 +501,9 @@ export function recallSnapshot(): { recall: boolean; recallReach: 'light' | 'dee
   const o = s.recallOverride;
   if (o) useUiStore.setState({ recallOverride: null });
   return { recall: o?.enabled ?? s.recallEnabled, recallReach: o?.reach ?? s.recallReach, recallScale: o?.scale ?? s.recallScale };
+}
+
+/** The thinking choice a new node snapshots: what the composer shows now. */
+export function thinkingSnapshot(): ThinkingChoice {
+  return useUiStore.getState().thinking;
 }

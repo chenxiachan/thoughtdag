@@ -240,7 +240,7 @@ export interface StreamCallbacks {
   onRerouted?: (from: string, to: string) => void;
   /** The request is leaving — exactly this payload, after every image
       substitution or drop, on this lane. Fires again on a retry. */
-  onDispatch?: (payload: { messages: ContextMessage[]; images: ImageAttachment[]; model: string; toolPrefs: ToolPrefs; lane: 'direct' | 'proxy' }) => void;
+  onDispatch?: (payload: { messages: ContextMessage[]; images: ImageAttachment[]; model: string; toolPrefs: ToolPrefs; thinking?: import('./thinking').ThinkingWire; lane: 'direct' | 'proxy' }) => void;
   /** The vision stand-in failed; the original model answers from the
       images' companion text. */
   onImageFallback?: (model: string) => void;
@@ -276,6 +276,8 @@ export async function llmCallStream(
       session it continues, or which DSH session+turn anchor it forks from.
       The harness fields are ignored by every non-Harness backend. */
   harness?: { cwd?: string; session?: string; forkSession?: string; forkAnchor?: string; sessionPath?: string; forkEntryId?: string; nodeId?: string; continue?: boolean; permission?: 'auto' | 'allow' },
+  /** The thinking choice this ask resolved to (undefined = send nothing). */
+  thinking?: import('./thinking').ThinkingWire,
 ): Promise<string> {
   // On the Workers deployment, OpenRouter models stream straight from the
   // browser — the proxy's CPU allowance can't survive big contexts + heavy
@@ -303,10 +305,10 @@ export async function llmCallStream(
     const direct = directProvider(modelId);
     if (direct && modelId) {
       await guardDirectVision(modelId, imgs);
-      callbacks?.onDispatch?.({ messages: contextMessages, images: imgs ?? [], model: modelId, toolPrefs: toolPrefs ?? {}, lane: 'direct' });
-      return directLlmStream(direct, modelId, contextMessages, chunkCb, signal, imgs, cbs, toolPrefs?.web);
+      callbacks?.onDispatch?.({ messages: contextMessages, images: imgs ?? [], model: modelId, toolPrefs: toolPrefs ?? {}, ...(thinking ? { thinking } : {}), lane: 'direct' });
+      return directLlmStream(direct, modelId, contextMessages, chunkCb, signal, imgs, cbs, toolPrefs?.web, thinking);
     }
-    callbacks?.onDispatch?.({ messages: contextMessages, images: imgs ?? [], model: modelId ?? '', toolPrefs: toolPrefs ?? {}, lane: 'proxy' });
+    callbacks?.onDispatch?.({ messages: contextMessages, images: imgs ?? [], model: modelId ?? '', toolPrefs: toolPrefs ?? {}, ...(thinking ? { thinking } : {}), lane: 'proxy' });
     return proxyStream(imgs, chunkCb);
   };
 
@@ -364,6 +366,7 @@ export async function llmCallStream(
         ...(useUiStore.getState().anysearchKey ? { anysearchKey: useUiStore.getState().anysearchKey } : {}),
         model: modelOverride || useUiStore.getState().selectedModel || undefined,
         providers: statelessProviders(),
+        ...(thinking ? { thinking } : {}),
         ...(harness ? { harness } : {}),
       }),
       signal,
