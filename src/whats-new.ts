@@ -40,6 +40,17 @@ const DOCS = 'https://chenxiachan.github.io/thoughtdag/docs';
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
     // a quiet release: the 0.5.27 entry stays the announcement, this one is history only
+    version: '0.5.30',
+    date: '2026-12-03',
+    announce: false,
+    lead: {
+      zh: '卡片上的追问框点一下不再消失，侧栏没打开时也能直接在卡片上输入追问（@realysy 的 PR #99）。在 Harness 里，超过 4 MB 的画布（比如贴过截图的）也能备份了，备份失败时会说明原因；Harness 重启后，之前选好的备份文件夹会自动恢复（@Zhang-Ranxu 的 PR #107）。判断模型用自建接口时可以填写模型 ID，留空仍用 jev-latest（@realysy 的 PR #102）。从源码运行时，npm run dev:vite-server 一条命令同时启动代理和页面（@realysy 的 PR #108）。',
+      en: 'The follow-up box on a card no longer disappears when clicked, so with the side panel closed you can type a follow-up right on the card (PR #99 by @realysy). In Harness, canvases over 4 MB, such as ones with pasted screenshots, can be backed up, and a failed backup says why; after Harness restarts, the backup folder you chose comes back on its own (PR #107 by @Zhang-Ranxu). A self-hosted decision endpoint can be given a model ID; left empty it stays jev-latest (PR #102 by @realysy). Running from source, npm run dev:vite-server starts the proxy and the page with one command (PR #108 by @realysy).',
+    },
+    items: [],
+  },
+  {
+    // a quiet release: the 0.5.27 entry stays the announcement, this one is history only
     version: '0.5.29',
     date: '2026-11-23',
     announce: false,
