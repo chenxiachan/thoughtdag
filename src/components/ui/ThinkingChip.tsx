@@ -9,6 +9,7 @@ import {
   thinkingSpec, resolveThinking, canDisableThinking, defaultThinkingChoice,
   type ThinkingChoice, type ThinkingTransport,
 } from '../../lib/thinking';
+import { thinkingTone } from '../../lib/thinking-tone';
 import { useT, fmt } from '../../i18n';
 
 // Thinking, as a quiet control beside the search icons: the mode the next ask
@@ -74,11 +75,7 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
   // Three distinguishable states: a strength is the loud one (accent), off is
   // grey and carries no mark, and default is a quiet neutral outline — the
   // person let the model decide, which is neither "off" nor a strength.
-  const tone = resolved.mode === 'level'
-    ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25'
-    : resolved.mode === 'off'
-      ? 'text-ink-faint opacity-50 hover:opacity-80 hover:bg-line'
-      : 'text-ink ring-1 ring-line-strong hover:bg-wash';
+  const tone = thinkingTone(resolved.mode);
   const text = fmt(t('thinking.chip'), { v: label });
   const seg = (key: string, active: boolean, disabled: boolean, text: string, onClick: () => void, title?: string) => (
     <button

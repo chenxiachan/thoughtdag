@@ -13,7 +13,8 @@ import { API_BASE } from '../../lib/constants';
 import JudgeSettings from './JudgeSettings';
 import { judgeConfigured } from '../../lib/judge';
 import { apiVisionModels } from '../../lib/background-model';
-import { thinkingSpec, defaultThinkingChoice } from '../../lib/thinking';
+import { thinkingSpec, defaultThinkingChoice, type ThinkingMode } from '../../lib/thinking';
+import { thinkingTone } from '../../lib/thinking-tone';
 
 // The model-interface manager: one door for every way in. Presets carry a
 // baseURL and a key page; the model list is always fetched live from the
@@ -86,6 +87,14 @@ export default function ApiKeyModal() {
   const thinkingLabel = (id: string): string => {
     const choice = defaultThinkingChoice(thinkingSpec(id, thinkingOverrides));
     return choice.mode === 'level' ? choice.level : choice.mode === 'off' ? t('thinking.off') : t('thinking.default');
+  };
+  // The row's brain wears the same three looks as the ask-box chip: the
+  // declared default decides (a strength is accent, off is grey, keep-default
+  // is the quiet outline), and an undeclared model reads as off.
+  const thinkingMode = (id: string): ThinkingMode | 'unsupported' => {
+    const spec = thinkingSpec(id, thinkingOverrides);
+    if (!spec.supported) return 'unsupported';
+    return defaultThinkingChoice(spec).mode;
   };
   const [initialPicked, setInitialPicked] = useState<Set<string>>(new Set());
 
@@ -424,7 +433,7 @@ export default function ApiKeyModal() {
                       <button
                         onClick={(e) => { e.preventDefault(); e.stopPropagation(); openThinkingSettings(m.id); }}
                         title={`${t('thinking.pickerRow')} · ${thinkingLabel(m.id)}`}
-                        className={`flex items-center gap-0.5 text-2xs px-1.5 py-0.5 rounded-full transition-colors ${thinkingOverrides[m.id] ? 'bg-accent/10 text-accent' : 'bg-wash text-ink-faint hover:text-accent'}`}
+                        className={`flex items-center gap-0.5 text-2xs px-1.5 py-0.5 rounded-full transition-colors ${thinkingTone(thinkingMode(m.id))}`}
                         data-model-thinking={m.id}
                       >
                         <Brain size={11} strokeWidth={1.75} />
