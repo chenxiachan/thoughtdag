@@ -106,6 +106,36 @@ eq(parseThinkingBody('{"model": "other"}').error, 'reserved', 'keys that define 
 eq(parseThinkingBody(`{"a": "${'x'.repeat(5000)}"}`).error, 'large', 'oversized bodies are refused');
 eq(parseThinkingBody('   ').body, null, 'blank means none');
 
+// ── the ask-side snapshot follows the catalog's default model ───────────
+// The picker stores null when the picked model IS the catalog default, so an
+// unpinned ask runs on that model. The chip writes the choice under the
+// model's real id; the node snapshot must resolve the same id, or a chosen
+// strength silently stays home (web ui, 2026-12-04).
+const mem = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+  setItem: (k, v) => mem.set(k, String(v)),
+  removeItem: (k) => mem.delete(k),
+};
+globalThis.window = globalThis;
+mem.set('thoughtdag.thinkingModels', JSON.stringify({
+  'Atria-Dawn': { supported: true, levels: ['low', 'high'], defaultLevel: 'high', defaultMode: 'level', offBody: null, levelBody: { reasoning_effort: '{level}' } },
+}));
+mem.set('thoughtdag.thinkingChoices', JSON.stringify({ 'Atria-Dawn': { mode: 'level', level: 'high' } }));
+const uiStoreBundle = join(tmp, 'ui-store.mjs');
+await build({
+  entryPoints: [join(ROOT, 'src/lib/ui-store.ts')],
+  bundle: true, format: 'esm', platform: 'node', outfile: uiStoreBundle, logLevel: 'silent',
+  define: { 'import.meta.env': '{}' },
+});
+const { useUiStore, thinkingSnapshot } = await import(pathToFileURL(uiStoreBundle).href);
+useUiStore.getState().setSelectedModel(null); // the picker's "catalog default"
+eq(thinkingSnapshot(), { mode: 'default' }, 'no catalog default yet: the snapshot cannot guess a model');
+useUiStore.getState().setDefaultModelId('Atria-Dawn');
+eq(thinkingSnapshot(), { mode: 'level', level: 'high' }, 'the default model keeps the strength its chip stored');
+delete globalThis.localStorage;
+delete globalThis.window;
+
 // ── the proxy puts those fields on the upstream body ────────────────────
 const seen = [];
 const fake = createServer((req, res) => {

@@ -23,6 +23,7 @@ import { useT, fmt } from '../../i18n';
 export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }: { nodeId?: string; modelHint?: string; iconOnly?: boolean; size?: number } = {}) {
   const t = useT();
   const selectedModel = useUiStore((s) => s.selectedModel);
+  const defaultModelId = useUiStore((s) => s.defaultModelId);
   const choices = useUiStore((s) => s.thinkingChoices);
   const setThinking = useUiStore((s) => s.setThinking);
   const overrides = useUiStore((s) => s.thinkingOverrides);
@@ -32,7 +33,7 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
 
   // null selection means the server's default model, so the chip reads that
   // model's capabilities instead of disappearing
-  const effectiveModel = selectedModel ?? data?.default ?? undefined;
+  const effectiveModel = selectedModel ?? data?.default ?? defaultModelId ?? undefined;
   const modelId = nodeId ? (node?.model ?? effectiveModel) : (modelHint ?? effectiveModel);
   const info = modelId ? data?.models.find((m) => m.id === modelId) : undefined;
   const transport: ThinkingTransport = info?.transport ?? 'compat';

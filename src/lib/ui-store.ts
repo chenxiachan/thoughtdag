@@ -92,6 +92,12 @@ interface UiState {
   readerWidth: number;
   /** Selected LLM id; null = server default. */
   selectedModel: string | null;
+  /** The catalog's default model (what an unpinned ask runs on; null until
+      the list loads). A chip can pick a strength for it while the picker
+      shows "default", where selectedModel is null — the snapshot must read
+      that same model, or the choice silently stays home. */
+  defaultModelId: string | null;
+  setDefaultModelId: (id: string | null) => void;
   agentEffort: AgentEffort;
   /** Each model's thinking choice (persisted). A model without an entry
       follows its own declared default; each node snapshots the resolved
@@ -266,6 +272,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   panelOpen: false,
   panelWidth: (() => { const raw = localStorage.getItem('thoughtdag.panelWidth'); const n = raw ? parseInt(raw, 10) : NaN; return Number.isFinite(n) ? n : 520; })(),
   selectedModel: localStorage.getItem(MODEL_KEY) || null,
+  defaultModelId: null,
+  setDefaultModelId: (id) => set({ defaultModelId: id }),
   agentEffort: localStorage.getItem(EFFORT_KEY) || '',
   thinkingChoices: loadThinkingChoices(),
   thinkingOverrides: loadThinkingOverrides(),
@@ -510,7 +518,7 @@ export function recallSnapshot(): { recall: boolean; recallReach: 'light' | 'dee
     default). */
 export function thinkingSnapshot(modelId?: string | null): ThinkingChoice {
   const s = useUiStore.getState();
-  const id = modelId ?? s.selectedModel ?? undefined;
+  const id = modelId ?? s.selectedModel ?? s.defaultModelId ?? undefined;
   const spec = thinkingSpec(id ?? undefined, s.thinkingOverrides);
   const chosen = id ? s.thinkingChoices[id] : undefined;
   return chosen ?? defaultThinkingChoice(spec);
