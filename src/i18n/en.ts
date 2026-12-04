@@ -249,6 +249,7 @@ export const en = {
   'thinking.nodeScope': 'This node keeps it on re-asks',
   'thinking.settingsTitle': 'Thinking settings',
   'thinking.pickerRow': 'Thinking',
+  'thinking.declare': 'Settings for this model…',
   'thinking.supported': 'Supports thinking',
   'thinking.levels': 'Levels (comma separated)',
   'thinking.defaultMode': 'Default mode',

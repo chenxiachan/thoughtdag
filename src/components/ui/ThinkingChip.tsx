@@ -17,15 +17,16 @@ import { useT, fmt } from '../../i18n';
 // snapshot control like the search toggles: without a nodeId it writes that
 // model's own choice; with a nodeId it edits the node, whose re-asks keep it.
 // A model nobody has chosen for yet follows the mode declared in its settings.
-// Models with nothing to choose (an agent's own effort, or an id nobody has
-// declared) show no chip — the model list is where capabilities are declared;
-// an unknown id the person DID declare keeps its chip, at the default they set.
+// Only an agent's own effort hides the chip: every plain model shows it, and
+// an id the app cannot read opens the model list's thinking settings instead
+// of a menu of invented levels.
 export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }: { nodeId?: string; modelHint?: string; iconOnly?: boolean; size?: number } = {}) {
   const t = useT();
   const selectedModel = useUiStore((s) => s.selectedModel);
   const choices = useUiStore((s) => s.thinkingChoices);
   const setThinking = useUiStore((s) => s.setThinking);
   const overrides = useUiStore((s) => s.thinkingOverrides);
+  const openThinkingSettings = useUiStore((s) => s.setThinkingSettingsFor);
   const data = useModels();
   const node = useStore((s) => (nodeId ? s.nodes.find((n) => n.id === nodeId)?.data : undefined));
 
@@ -41,12 +42,10 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
   const resolved = resolveThinking(choice, spec, transport);
   const canOff = canDisableThinking(spec, transport);
 
-  // Nothing to choose: an agent runtime has its own effort step, and a model
-  // nobody has declared (yet) must not get a menu of invented levels. A model
-  // the person did declare still shows its chip — "keep default" is a real
-  // choice they made, and the settings live in the model list.
-  const nothingToChoose = !modelId || isAgentModel(modelId) || transport === 'anthropic'
-    || (spec.levels.length === 0 && !canOff && spec.source !== 'user');
+  // An agent runtime has its own effort step; every plain model shows the
+  // chip. An unknown id (no levels, no off switch, nothing declared) opens
+  // the declaration dialog instead of a menu of invented levels.
+  const nothingToChoose = !modelId || isAgentModel(modelId) || transport === 'anthropic';
 
   const [open, setOpen] = useState<{ left: number; bottom: number } | null>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -69,6 +68,11 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
       setThinking(modelId!, next);
     }
     setOpen(null);
+  };
+
+  const declare = () => {
+    setOpen(null);
+    if (modelId) openThinkingSettings(modelId);
   };
 
   const label = resolved.mode === 'off'
@@ -137,6 +141,14 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
             <span className="text-2xs text-ink-faint">
               {nodeId ? t('thinking.nodeScope') : t('thinking.askScope')}
             </span>
+            <button
+              type="button"
+              onClick={declare}
+              className="text-2xs text-ink-faint hover:text-accent underline decoration-dotted transition-colors"
+              data-thinking-declare
+            >
+              {t('thinking.declare')}
+            </button>
           </div>
         </div>,
         document.body,

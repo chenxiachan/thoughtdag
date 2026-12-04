@@ -249,6 +249,7 @@ export const zh: Record<keyof typeof en, string> = {
   'thinking.nodeScope': '此节点重跑沿用',
   'thinking.settingsTitle': '思考设置',
   'thinking.pickerRow': '思考',
+  'thinking.declare': '设置此模型…',
   'thinking.supported': '支持思考',
   'thinking.levels': '可选强度（逗号分隔）',
   'thinking.defaultMode': '默认思考模式',
