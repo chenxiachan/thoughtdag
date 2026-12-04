@@ -171,7 +171,8 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
 
   // Re-measure handles when zoom folding or lockedHeight changes
   const updateNodeInternals = useUpdateNodeInternals();
-  useEffect(() => { updateNodeInternals(id); }, [zoomedOut, glyphTier, lockedHeight, id, updateNodeInternals]);
+  const sealHalf = (data.isEvaluator || data.digestOf || (data.summaryTypes?.[data.responseIndex] || activeSummary(data))) ? 56 : 32;
+  useEffect(() => { updateNodeInternals(id); }, [zoomedOut, glyphTier, lockedHeight, sealHalf, id, updateNodeInternals]);
   // Upstream changed since this answer was written (see recomputeStaleness)
   const isStale = useStore((s) => s.staleIds.includes(id) && !staleHiddenByJudge(s, id));
   const staleVerdict = useStore((s) => currentStaleVerdict(s, id));
@@ -480,7 +481,6 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   const responseActive = !zoomedOut && !data.isCollapsed && !(isHuman || isAwaitingAsk) && !isWaitingUpstream && !data.isLoading && !data.isEditingResponse && !showSummaryCard;
   useScrollMemory(questionRef, scrollKey.cardQuestion(id), { active: questionActive, restoreTrigger: data.question });
   useScrollMemory(responseRef, data.responseIndex >= 0 ? scrollKey.cardResponse(id, data.responseIndex) : null, { active: responseActive, restoreTrigger: data.responses?.length ?? 0 });
-  const sealHalf = (data.isEvaluator || data.digestOf || glyphSeal) ? 56 : 28;
 
   return (
     <div
@@ -520,7 +520,15 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
           {t('focus.downstream')}
         </span>
       )}
-      <Handle type="target" position={Position.Top} id="top" className={`!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`} />
+      <Handle
+        type="target"
+        position={Position.Top}
+        id="top"
+        style={glyphTier ? { top: `calc(50% - ${sealHalf + 8}px)` } : undefined}
+        className={glyphTier
+          ? '!bg-transparent !border-0 !w-6 !h-6 tdag-handle tdag-handle-lg tdag-handle-glyph'
+          : `!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`}
+      />
       {/* Side anchors: NOT interaction targets — the system routes dashed
           reference edges through them so cross-chain lines never cut across
           the vertical chain grammar. Two handles for people (top in, bottom
@@ -547,9 +555,9 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
       )}
       {glyphTier ? (
         // Glyph tier: the node IS one seal — the skeleton of the thinking.
-        // Outer wrapper stays at lockedHeight so bounding box & top/bottom
-        // edge anchors never shift; a subtle vertical spine connects through
-        // to the centered seal.
+        // Outer wrapper stays at lockedHeight so bounding box never shifts
+        // across zoom tiers, while top/bottom/side handles hug the centered
+        // seal directly so edges run cleanly dot-to-dot.
         <div
           className="drag-handle cursor-grab active:cursor-grabbing relative w-full h-full flex items-center justify-center"
           title={[
@@ -565,7 +573,6 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
           ].filter(Boolean).join('\n')}
           data-glyph-node
         >
-          <div aria-hidden className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-[3px] bg-line/70 pointer-events-none" />
           {data.isEvaluator ? (
             <span className={`relative z-10 w-28 h-28 rounded-[2rem] bg-watch text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
               <Eye size={60} strokeWidth={2} />
@@ -579,7 +586,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
               <span className={glyphSeal.nudge}>{glyphSeal.glyph}</span>
             </span>
           ) : (
-            <span className={`relative z-10 w-14 h-14 rounded-full bg-ink/25 border-4 border-card shadow-md${staleRing}`} />
+            <span className={`relative z-10 w-16 h-16 rounded-full bg-ink-faint border-4 border-card shadow-md${staleRing}`} />
           )}
         </div>
       ) : zoomedOut ? (
@@ -1215,7 +1222,15 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
       </>
       )}
 
-      <Handle type="source" position={Position.Bottom} id="continue" className={`!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`} />
+      <Handle
+        type="source"
+        position={Position.Bottom}
+        id="continue"
+        style={glyphTier ? { top: `calc(50% + ${sealHalf}px)`, bottom: 'auto' } : undefined}
+        className={glyphTier
+          ? '!bg-transparent !border-0 !w-6 !h-6 tdag-handle tdag-handle-lg tdag-handle-glyph'
+          : `!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`}
+      />
       <Handle
         type="source"
         position={Position.Right}

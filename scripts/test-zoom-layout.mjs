@@ -244,30 +244,53 @@ for (const targetZoom of [0.65, 0.42, 0.25]) {
   assert(Math.abs(colN.domH - 240) <= 3, `qa-collapsed domH=${colN.domH.toFixed(1)} at zoom=${targetZoom}, expected 240`);
   assert(colN.measuredH === null || colN.measuredH >= 238, `qa-collapsed measuredH shrunk to ${colN.measuredH}`);
 
-  // Check bounding-box gap (±2px) and handle gap (±6px: 1px work vs 3px map vs 0px glyph border-width)
+  // Check bounding-box gap (±2px) at all tiers.
+  // In map tier, handles stay on the outer box edges (±6px from work).
+  // In glyph tier, handles hug the centered seal/dot so edges run cleanly
+  // dot-to-dot without floating above/below the seal.
   for (const [p, c, key] of [
     ['qa-long', 'qa-summary', 'qa-long->qa-summary'],
     ['qa-summary', 'qa-child', 'qa-summary->qa-child'],
   ]) {
     const gap = handleGapWorld(snap, p, c);
-    assert(Math.abs(gap - baseGaps[key]) <= 6,
-      `handle gap ${key} shifted at zoom=${targetZoom} (${snap.tier}): work=${baseGaps[key].toFixed(1)} vs ${gap.toFixed(1)}`);
     const boxGap = snap.nodes[c].y - (snap.nodes[p].y + snap.nodes[p].domH);
     const baseBoxGap = workLeft.nodes[c].y - (workLeft.nodes[p].y + baseHeights[p]);
     assert(Math.abs(boxGap - baseBoxGap) <= 2,
       `bounding-box gap ${key} shifted at zoom=${targetZoom} (${snap.tier}): work=${baseBoxGap.toFixed(1)} vs ${boxGap.toFixed(1)}`);
+    if (snap.tier === 'glyph') {
+      assert(gap > boxGap,
+        `glyph handle gap ${key} should span seal-to-seal (> boxGap ${boxGap.toFixed(1)}), got ${gap.toFixed(1)}`);
+    } else {
+      assert(Math.abs(gap - baseGaps[key]) <= 6,
+        `handle gap ${key} shifted at zoom=${targetZoom} (${snap.tier}): work=${baseGaps[key].toFixed(1)} vs ${gap.toFixed(1)}`);
+    }
   }
 
-  // Collapsed parent -> child gap at map/glyph matches COLLAPSED_LAYOUT_HEIGHT gap (96px)
+  // Collapsed parent -> child bounding-box gap matches COLLAPSED_LAYOUT_HEIGHT gap (96px);
+  // in glyph tier, handles hug the centered seals so handleGap > boxGap.
   const colGap = handleGapWorld(snap, 'qa-collapsed', 'qa-after-collapsed');
-  assert(colGap >= 80 && colGap <= 115, `collapsed child gap=${colGap.toFixed(1)} unexpected at zoom=${targetZoom}`);
+  const colBoxGap = snap.nodes['qa-after-collapsed'].y - (snap.nodes['qa-collapsed'].y + snap.nodes['qa-collapsed'].domH);
+  assert(colBoxGap >= 80 && colBoxGap <= 115, `collapsed child boxGap=${colBoxGap.toFixed(1)} unexpected at zoom=${targetZoom}`);
+  if (snap.tier === 'glyph') {
+    assert(colGap > colBoxGap, `glyph collapsed child handleGap=${colGap.toFixed(1)} should exceed boxGap=${colBoxGap.toFixed(1)}`);
+  } else {
+    assert(colGap >= 80 && colGap <= 115, `collapsed child gap=${colGap.toFixed(1)} unexpected at zoom=${targetZoom}`);
+  }
 
-  // Awaiting input blocks stay in work form (not map/glyph) and keep their child gap
+  // Awaiting input blocks stay in work form (not map/glyph) and keep their child bounding-box gap
   assert(!snap.nodes['ask-node'].hasGlyph && !snap.nodes['ask-node'].hasMap, `ask-node folded at zoom=${targetZoom}`);
   assert(!snap.nodes['human-node'].hasGlyph && !snap.nodes['human-node'].hasMap, `human-node folded at zoom=${targetZoom}`);
   const askGap = handleGapWorld(snap, 'ask-node', 'ask-child');
-  assert(Math.abs(askGap - baseGaps['ask->ask-child']) <= 3,
-    `ask->ask-child gap drifted at zoom=${targetZoom}: ${baseGaps['ask->ask-child'].toFixed(1)} vs ${askGap.toFixed(1)}`);
+  const askBoxGap = snap.nodes['ask-child'].y - (snap.nodes['ask-node'].y + snap.nodes['ask-node'].domH);
+  const baseAskBoxGap = workRight.nodes['ask-child'].y - (workRight.nodes['ask-node'].y + workRight.nodes['ask-node'].domH);
+  assert(Math.abs(askBoxGap - baseAskBoxGap) <= 3,
+    `ask->ask-child boxGap drifted at zoom=${targetZoom}: ${baseAskBoxGap.toFixed(1)} vs ${askBoxGap.toFixed(1)}`);
+  if (snap.tier === 'glyph') {
+    assert(askGap > askBoxGap, `glyph ask->ask-child handleGap=${askGap.toFixed(1)} should exceed boxGap=${askBoxGap.toFixed(1)}`);
+  } else {
+    assert(Math.abs(askGap - baseGaps['ask->ask-child']) <= 3,
+      `ask->ask-child gap drifted at zoom=${targetZoom}: ${baseGaps['ask->ask-child'].toFixed(1)} vs ${askGap.toFixed(1)}`);
+  }
 }
 
 // Verify selecting/deselecting a node while zoomed out does NOT jump lockedHeight
