@@ -46,6 +46,24 @@ Model requests sent to a local endpoint remain on that route. If web search, sch
 
 Continue with [Models, tools, and memory](/guides/models-tools) or [Privacy and storage](/reference/privacy-storage).
 
+## Thinking mode
+
+The brain control beside the search icons on every ask surface sets how much the answering model thinks before it writes: default, off where the model supports it, or one of its levels. "Default" adds no thinking field at all. The choice is remembered for that model and snapshotted on the node (like the search switches), so a re-ask keeps it; a model nobody has chosen for yet follows the mode declared in its settings.
+
+Built-in readings, matched by model id. All start at **default** — nothing is added, so the endpoint does whatever it does; the strength shown is the provider's own default, pre-filled when you switch the model to **on**:
+
+| Family | Levels | Provider default | Off fields |
+|---|---|---|---|
+| DeepSeek V4 / flash | low, high, max | high | `thinking.type = disabled` |
+| GLM | low, high, max | max | always on |
+| Qwen3 | low, medium, xhigh | xhigh | `chat_template_kwargs.enable_thinking = false` |
+| GPT-5 / o-series | low, medium, high | medium | `reasoning_effort = none` |
+| Gemini 2.5 / 3 | low, medium, high | high | thinking budget 0 |
+
+An unknown model starts at default with no levels — nothing is invented for it. To declare one, open the model list (the key dialog) and click the brain button on the model's row. The page holds: whether it thinks, then — only when it does — the default mode (on / off / keep default), the strength names and the strength used when on, and the JSON object for the shown mode: the fields appended to the request body when on, or when off. `{level}` inside a value is replaced by the chosen strength, so one template covers every level. Leave the off fields empty when the model cannot be switched off; empty means the off choice is not offered. Multi-line JSON is fine; the object is checked for validity, refused if it carries the call's own keys (`model`, `messages`, `stream`, …) or prototype keys, and capped at 4 KB. The proxy filters the same keys again before the body leaves the process.
+
+The JSON is merged into the request body as written. Every in-app provider is OpenAI-compatible and gets exactly those fields; `.env` entries for OpenAI, DeepSeek and Gemini pick their documented option out of the same body, while Anthropic's thinking budget is not adjustable here — the offer is hidden rather than sending a field it ignores.
+
 ## Connection mechanism for developers
 
 An in-app connection is not a separate model protocol. It turns a compatible endpoint into a runtime model catalog for ThoughtDAG:

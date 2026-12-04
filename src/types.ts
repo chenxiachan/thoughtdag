@@ -1,4 +1,5 @@
 import type { Node, Edge } from '@xyflow/react';
+import type { ThinkingChoice } from './lib/thinking';
 
 export interface Attachment {
   id: string;
@@ -236,6 +237,9 @@ export interface ThoughtData extends Record<string, unknown> {
   scholarSearch?: boolean; // same for arXiv / Semantic Scholar tools
   /** may this node's generation recall past conversations and memories (the why layer)? snapshotted at ask time like the search switches */
   recall?: boolean;
+  /** how much this node's generation thinks (default / off / a level the model
+      accepts), snapshotted at ask time like the search switches */
+  thinking?: ThinkingChoice;
   /** the reach and the amount this ask's recall ran with (snapshotted like the switch; undefined = the defaults at the time) */
   recallReach?: 'light' | 'deep' | 'full';
   recallScale?: 'lean' | 'standard' | 'generous';

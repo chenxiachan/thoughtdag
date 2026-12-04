@@ -2,6 +2,7 @@ import type { ContextMessage, ImageAttachment, StreamCallbacks } from './api';
 import type { Reference } from '../types';
 import { API_BASE } from './constants';
 import { storedProviders, type RuntimeProvider } from './runtime-providers';
+import { thinkingBodyFields, type ThinkingWire } from './thinking';
 
 // Direct browser→gateway streaming. On the Workers deployment the proxy has
 // a small per-request CPU allowance; big contexts + thinking models exhaust
@@ -117,7 +118,15 @@ async function streamOnePass(
   onReasoning: (chunk: string) => void,
   citations: Map<string, Reference>,
   signal?: AbortSignal,
+  thinking?: ThinkingWire,
 ): Promise<StreamPassResult> {
+  const openrouter = isOpenRouterURL(provider.baseURL);
+  // Default keeps the gateway's reasoning stream on; an explicit choice owns
+  // the field instead (`reasoning` on OpenRouter, the family's own spelling
+  // elsewhere — stricter endpoints never see a key they were not promised).
+  const thinkFields = thinking
+    ? thinkingBodyFields(thinking, openrouter)
+    : (openrouter ? { reasoning: { enabled: true } } : {});
   const res = await fetch(`${provider.baseURL.replace(/\/$/, '')}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -130,10 +139,11 @@ async function streamOnePass(
       stream: true,
       messages: body,
       stream_options: { include_usage: true },
+      ...thinkFields,
       // OpenRouter-only extensions; stricter endpoints reject unknown keys.
       // usage: detailed accounting (incl. cached_tokens) — chained follow-ups
       // share their upstream prefix, so provider prompt caches cut real cost.
-      ...(isOpenRouterURL(provider.baseURL) ? { reasoning: { enabled: true }, usage: { include: true } } : {}),
+      ...(openrouter ? { usage: { include: true } } : {}),
     }),
     signal,
   });
@@ -198,6 +208,8 @@ export async function directLlmStream(
   images?: ImageAttachment[],
   callbacks?: StreamCallbacks,
   webSearch?: boolean,
+  /** the ask's thinking choice, already resolved for this model */
+  thinking?: ThinkingWire,
 ): Promise<string> {
   const body = toOpenAiMessages(contextMessages, images);
   // `:online` is an OpenRouter model-id suffix; other gateways 404 on it.
@@ -213,12 +225,12 @@ export async function directLlmStream(
 
   try {
     let pass = await streamOnePass(
-      provider, useOnline ? `${modelId}:online` : modelId, body, onText, onReasoning, citations, signal);
+      provider, useOnline ? `${modelId}:online` : modelId, body, onText, onReasoning, citations, signal, thinking);
 
     // :online sometimes closes with zero text (thinking models most of all):
     // retry once with the plain model so the user always gets an answer.
     if (useOnline && full.length === 0) {
-      pass = await streamOnePass(provider, modelId, body, onText, onReasoning, citations, signal);
+      pass = await streamOnePass(provider, modelId, body, onText, onReasoning, citations, signal, thinking);
     }
 
     if (full.length === 0) {

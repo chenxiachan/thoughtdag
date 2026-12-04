@@ -77,6 +77,8 @@ import LangSwitch from './components/ui/LangSwitch';
 import ModelPicker from './components/ui/ModelPicker';
 import RoleTemplateChips from './components/ui/RoleTemplateChips';
 import SearchToggles from './components/ui/SearchToggles';
+import ThinkingChip from './components/ui/ThinkingChip';
+import ThinkingModelModal from './components/ui/ThinkingModelModal';
 import Tutorial from './components/Tutorial';
 import WhatsNewDialog from './components/ui/WhatsNewDialog';
 import LadderJobCard from './components/ui/LadderJobCard';
@@ -197,6 +199,7 @@ export default function App() {
       <RoleManagerModal />
       <MemoryManagerModal />
       <ApiKeyModal />
+      <ThinkingModelModal />
       <ResponseViewer />
       <ShareDialog />
       <ThoughtMapDialog />
@@ -1404,6 +1407,7 @@ function Canvas() {
               )}
               <div className="flex items-center justify-end mt-2 gap-2">
                 <SearchToggles />
+                <ThinkingChip />
                 <button
                   onClick={() => setShowRootRole(!showRootRole)}
                   title={t('landing.roleTrayTitle')}

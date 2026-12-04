@@ -9,6 +9,7 @@ import { agentOutbound, adoptAgentTurn, claimAgentTurn, isAgentModel } from '../
 import { countTokens, activeSummary } from '../utils';
 import { toast, useUiStore } from '../lib/ui-store';
 import { getModelsOnce, reconcileModelId, describeModel } from '../lib/use-models';
+import { thinkingSpec, resolveThinking, thinkingWire, defaultThinkingChoice } from '../lib/thinking';
 import { contextLengthFor } from '../lib/runtime-providers';
 import { memoryContextBlock, judgeMemory } from '../lib/memory';
 import { fetchRecallItems, recallContextBlock } from '../lib/recall';
@@ -323,6 +324,19 @@ export async function runNodeGeneration(
     };
   };
 
+  // Thinking follows the same snapshot rule as the switches: the node keeps
+  // the choice it was asked with; a legacy node follows the composer now.
+  // Agent lanes carry their own effort, never an API thinking field.
+  const thinkInfo = requestedModel ? modelData?.models.find((m) => m.id === requestedModel) : undefined;
+  const thinkTransport = thinkInfo?.transport ?? 'compat';
+  const thinkSpec = thinkingSpec(requestedModel, useUiStore.getState().thinkingOverrides);
+  const thinkChoice = get().nodes.find((n) => n.id === nodeId)?.data.thinking
+    ?? (requestedModel ? useUiStore.getState().thinkingChoices[requestedModel] : undefined)
+    ?? defaultThinkingChoice(thinkSpec);
+  const thinking = harnessRoute || agentRoute || isAgentModel(requestedModel)
+    ? undefined
+    : thinkingWire(resolveThinking(thinkChoice, thinkSpec, thinkTransport), thinkSpec, thinkTransport);
+
   // execution records tell a plain model it has no tools; an agent has them,
   // and a request that declares search tools has those
   if (isAgentModel(requestedModel) || isHarnessAgentModel(requestedModel)) messages = recordsForAgent(messages);
@@ -381,9 +395,9 @@ export async function runNodeGeneration(
     // and every tool switch. Fires again on a retry. Light metadata only,
     // like every canvas event — never the text itself.
     const members = [...new Set((opts.sources ?? []).map((s) => s.nodeId).filter((id): id is string => !!id))];
-    const commitDispatch = async (p: { messages: ContextMessage[]; images: ImageAttachment[]; model: string; toolPrefs: { web?: boolean; scholar?: boolean; mcp?: boolean }; lane: string }) => {
+    const commitDispatch = async (p: { messages: ContextMessage[]; images: ImageAttachment[]; model: string; toolPrefs: { web?: boolean; scholar?: boolean; mcp?: boolean }; thinking?: import('../lib/thinking').ThinkingWire; lane: string }) => {
       const imageDigests = await Promise.all(p.images.map(async (img) => ({ type: img.mimeType, sha: await sha256Hex(img.data) })));
-      const sha = await sha256Hex(canonicalStringify({ messages: p.messages, images: imageDigests, model: p.model, tools: { web: !!p.toolPrefs.web, scholar: !!p.toolPrefs.scholar, mcp: !!p.toolPrefs.mcp } }));
+      const sha = await sha256Hex(canonicalStringify({ messages: p.messages, images: imageDigests, model: p.model, tools: { web: !!p.toolPrefs.web, scholar: !!p.toolPrefs.scholar, mcp: !!p.toolPrefs.mcp }, thinking: p.thinking ?? null }));
       const shown = members.slice(0, 200);
       get().logEvent('commit', nodeId, {
         kind: 'request', sha: `sha256:${sha}`, n: p.messages.length, images: p.images.length, lane: p.lane, ...(p.model ? { model: p.model } : {}),
@@ -516,7 +530,7 @@ export async function runNodeGeneration(
       onReasoning: (_chunk, fullSoFar) => {
         pushStream({ reasoning: fullSoFar });
       },
-    }, toolPrefsNow(), pinnedModel, harnessRoute ?? (agentRoute ? { ...agentRoute, nodeId } : undefined));
+    }, toolPrefsNow(), pinnedModel, harnessRoute ?? (agentRoute ? { ...agentRoute, nodeId } : undefined), thinking);
     flushStream();
     if (!isCurrent()) return; // superseded while finishing: drop everything
     activeAbortControllers.delete(nodeId);
