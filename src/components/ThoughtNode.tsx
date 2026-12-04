@@ -743,6 +743,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
               {isAwaitingAsk && (
                 <div className="flex items-center justify-end gap-1 mt-1.5 nodrag nopan" onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()} data-ask-toggles>
                   <SearchToggles size={15} />
+                  <ThinkingChip iconOnly size={15} modelHint={data.model} />
                 </div>
               )}
               {/* Revision confirms explicitly: visible exits instead of an
