@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
@@ -403,7 +405,8 @@ export function getTier4Tests() {
         if (!liveAgy) {
           return { skipped: true, reason: '--live-agy flag not passed' };
         }
-        const realAgy = '/Users/zhouyongxing/.local/bin/agy';
+        const localBin = path.join(os.homedir(), '.local', 'bin');
+        const realAgy = path.join(localBin, 'agy');
         if (!fs.existsSync(realAgy)) {
           return { skipped: true, reason: `${realAgy} not installed` };
         }
@@ -417,7 +420,7 @@ export function getTier4Tests() {
         const srv = await startAppServer({
           mode,
           isolateHome: false,
-          extraPath: '/Users/zhouyongxing/.local/bin',
+          extraPath: localBin,
         });
         try {
           const modelsRes = await fetch(`${srv.apiUrl}/api/agents/models?runtime=agy`);

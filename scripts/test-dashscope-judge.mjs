@@ -95,11 +95,11 @@ try {
   });
 
   await test('resolveDashScopeEndpoint accepts Workspace ID, API Host, OpenAI URL, DashScope URL, and full System One URL', () => {
-    const expected = 'https://llm-i59m5jz9p0pkp1ri.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone';
-    assert.equal(resolveDashScopeEndpoint('llm-i59m5jz9p0pkp1ri', 'cn-beijing'), expected);
-    assert.equal(resolveDashScopeEndpoint('llm-i59m5jz9p0pkp1ri.cn-beijing.maas.aliyuncs.com', 'ap-southeast-1'), expected);
-    assert.equal(resolveDashScopeEndpoint('https://llm-i59m5jz9p0pkp1ri.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'us-east-1'), expected);
-    assert.equal(resolveDashScopeEndpoint('https://llm-i59m5jz9p0pkp1ri.cn-beijing.maas.aliyuncs.com/api/v1', 'cn-beijing'), expected);
+    const expected = 'https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone';
+    assert.equal(resolveDashScopeEndpoint('llm-demo0workspace1234', 'cn-beijing'), expected);
+    assert.equal(resolveDashScopeEndpoint('llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com', 'ap-southeast-1'), expected);
+    assert.equal(resolveDashScopeEndpoint('https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'us-east-1'), expected);
+    assert.equal(resolveDashScopeEndpoint('https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/api/v1', 'cn-beijing'), expected);
     assert.equal(resolveDashScopeEndpoint(expected, 'cn-beijing'), expected);
     assert.equal(
       resolveDashScopeEndpoint('llm-abc123', 'ap-southeast-1'),
@@ -131,13 +131,13 @@ try {
     const call = judgeCall({
       ...DEFAULT_JUDGE,
       provider: 'dashscope',
-      dashscopeWorkspace: 'llm-i59m5jz9p0pkp1ri',
+      dashscopeWorkspace: 'llm-demo0workspace1234',
       dashscopeRegion: 'cn-beijing',
       dashscopeKey: 'sk-test-key',
       dashscopeModel: 'decision-model',
     });
     assert.ok(call);
-    assert.equal(call.url, 'https://llm-i59m5jz9p0pkp1ri.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone');
+    assert.equal(call.url, 'https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone');
     assert.equal(call.headers.Authorization, 'Bearer sk-test-key');
     assert.equal(call.model, 'decision-model');
   });
@@ -228,7 +228,7 @@ try {
         settings: {
           ...DEFAULT_JUDGE,
           provider: 'dashscope',
-          dashscopeWorkspace: 'https://llm-i59m5jz9p0pkp1ri.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+          dashscopeWorkspace: 'https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
           dashscopeKey: 'sk-explicit-key',
           dashscopeModel: 'decision-model',
         },
@@ -257,7 +257,7 @@ try {
     const res = await judgeSelfTest({
       ...DEFAULT_JUDGE,
       provider: 'dashscope',
-      dashscopeWorkspace: 'llm-i59m5jz9p0pkp1ri',
+      dashscopeWorkspace: 'llm-demo0workspace1234',
       dashscopeRegion: 'cn-beijing',
       dashscopeKey: '',
       dashscopeModel: '',
@@ -288,7 +288,7 @@ try {
           settings: {
             ...DEFAULT_JUDGE,
             provider: 'dashscope',
-            dashscopeWorkspace: 'llm-i59m5jz9p0pkp1ri',
+            dashscopeWorkspace: 'llm-demo0workspace1234',
             dashscopeKey: 'sk-key',
           },
         },
