@@ -124,9 +124,10 @@ if (args.includes('--input-format')) {
     process.stderr.write('Error: auth failure before reading stdin\\n');
     process.exit(1);
   }
-  let stdinBuf = '';
-  process.stdin.on('data', (c) => { stdinBuf += c.toString(); });
+  const stdinChunks = [];
+  process.stdin.on('data', (c) => { stdinChunks.push(c); });
   process.stdin.on('end', () => {
+    const stdinBuf = Buffer.concat(stdinChunks).toString('utf8');
     record({ stdin: stdinBuf });
     out({ event: 'init', conversation_id: ${JSON.stringify(CONV_1)}, init: { conversation_id: ${JSON.stringify(CONV_1)}, model: 'gemini-4-neon-low' } });
     out({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: 'large-ok' } });
@@ -395,6 +396,58 @@ process.exit(0);
     JSON.stringify(tEpipe.events),
   );
 
+  // Oversized canvas prompt (>120KiB) with inlined PDFs: offload PDFs to disk while preserving full Q&A + question
+  const pdfChunk = Array.from({ length: 1200 }, (_, i) => `Line ${i + 1}: polymer hydration molecular dynamics simulation text.`).join('\n');
+  const pdfCanvasPrompt = [
+    '[ThoughtDAG canvas context] The question that follows was asked from a ThoughtDAG canvas. Treat the material below as the conversation so far; answer the question at the end.',
+    'The conversation the canvas wired into this question, oldest first:',
+    `[user]\n[PDF: Paper-1.pdf]\n${pdfChunk}`,
+    `[user]\n[PDF: Paper-2.pdf]\n${pdfChunk}`,
+    `[user]\n[PDF: Paper-3.pdf]\n${pdfChunk}`,
+    '[user]\nPrior conversation question about hydration shell.',
+    '[assistant]\nPrior conversation answer explaining protein orientation effects.',
+    "The canvas's materials are also on disk, readable with your tools, under /tmp/materials:\n- Paper-1.pdf\n- Paper-2.pdf\n- Paper-3.pdf",
+    '---',
+    'FINAL_USER_QUESTION_MARKER: Which innovation angle should we refine?',
+  ].join('\n\n');
+  const tPdfOffload = await runTurn({ prompt: pdfCanvasPrompt });
+  const sentPdfPrompt = tPdfOffload.capture.args.includes('--print')
+    ? tPdfOffload.capture.args[tPdfOffload.capture.args.indexOf('--print') + 1]
+    : JSON.parse(tPdfOffload.capture.stdin.trim()).message?.content;
+  const ctxPathMatch = sentPdfPrompt.match(/saved in ([^\s]+agy-context-[0-9a-f]+\.md) \(lines (\d+)-(\d+)\)/);
+  const ctxFileExists = !!(ctxPathMatch && existsSync(ctxPathMatch[1]));
+  const ctxFileText = ctxFileExists ? readFileSync(ctxPathMatch[1], 'utf8') : '';
+  const ctxLineAtStart = ctxPathMatch ? ctxFileText.split('\n')[Number(ctxPathMatch[2]) - 1] : '';
+  const noSpuriousFsChange = !tPdfOffload.events.some((e) => e.type === 'fs_changes' && (e.added || []).some((f) => f.includes('agy-context-')));
+  ok(
+    'oversized PDF-heavy prompt (>120KiB) offloads PDF blocks to disk, keeps Q&A + question intact, and stays <120KiB',
+    Buffer.byteLength(pdfCanvasPrompt, 'utf8') > 200 * 1024
+      && Buffer.byteLength(sentPdfPrompt, 'utf8') <= 120 * 1024
+      && sentPdfPrompt.includes('Prior conversation question about hydration shell.')
+      && sentPdfPrompt.includes('Prior conversation answer explaining protein orientation effects.')
+      && sentPdfPrompt.includes('FINAL_USER_QUESTION_MARKER: Which innovation angle should we refine?')
+      && ctxFileExists
+      && ctxFileText === pdfCanvasPrompt
+      && ctxLineAtStart === '[user]'
+      && noSpuriousFsChange,
+    `sentBytes=${Buffer.byteLength(sentPdfPrompt, 'utf8')} ctxExists=${ctxFileExists} lineAtStart=${JSON.stringify(ctxLineAtStart)}`,
+  );
+
+  // Oversized pure-text CJK prompt (>120KiB without PDFs): Pass 2 head+tail fallback preserves UTF-8 & final question
+  const cjkBlock = '中文长对话上下文测试内容，验证多字节字符截断不会产生乱码。'.repeat(3000);
+  const cjkPrompt = `HEAD_INSTRUCTION_MARKER\n\n${cjkBlock}\n\n---\n\nTAIL_CJK_QUESTION_MARKER：请基于完整上下文回答`;
+  const tCjkOffload = await runTurn({ prompt: cjkPrompt });
+  const sentCjkPrompt = JSON.parse(tCjkOffload.capture.stdin.trim()).message?.content;
+  ok(
+    'oversized pure-text CJK prompt falls back to UTF-8-safe head+tail under 125KiB preserving question',
+    Buffer.byteLength(cjkPrompt, 'utf8') > 200 * 1024
+      && Buffer.byteLength(sentCjkPrompt, 'utf8') <= 125 * 1024
+      && !sentCjkPrompt.includes('\uFFFD')
+      && sentCjkPrompt.includes('HEAD_INSTRUCTION_MARKER')
+      && sentCjkPrompt.includes('TAIL_CJK_QUESTION_MARKER：请基于完整上下文回答'),
+    `sentBytes=${Buffer.byteLength(sentCjkPrompt, 'utf8')}`,
+  );
+
   // ── 5. Dual exit-code + result.status verification ──
   const tResErr = await runTurn({}, { MOCK_AGY_MODE: 'result-error-exit0' });
   ok('exit 0 + result.status ERROR -> run_error + run_end(error)',
@@ -532,7 +585,7 @@ process.exit(0);
       },
     }],
   });
-  const { AGENT_RUNTIMES, LIVE_RUNTIMES, runtimeOf, isAgentModel, agentTarget, agentOutbound, agentCallStream } = await import(pathToFileURL(bundle).href);
+  const { AGENT_RUNTIMES, LIVE_RUNTIMES, runtimeOf, isAgentModel, agentTarget, agentOutbound, compileForAgent, agentPointerInfo, agentCallStream } = await import(pathToFileURL(bundle).href);
 
   ok('AGENT_RUNTIMES & LIVE_RUNTIMES include agy',
     AGENT_RUNTIMES.agy?.prefix === 'agy/' && AGENT_RUNTIMES.agy?.label === 'Antigravity' && LIVE_RUNTIMES.includes('agy'));
@@ -699,6 +752,186 @@ process.exit(0);
       && capturedBridgeReq?.prompt.includes('CRITICAL_EXPLORE_TARGET_PHRASE')
       && capturedBridgeReq?.prompt.includes('Why does this matter?'),
     JSON.stringify(capturedBridgeReq));
+
+  // PDF file pointers for ALL agent runtimes: materialized PDFs send compact pointers instead of full extracted text
+  const giantPdfBody = 'EXTRACTED_PDF_SENTENCE_SHOULD_NOT_BE_INLINED '.repeat(2500);
+  const compiledWithPtr = compileForAgent(
+    [
+      { role: 'user', content: `[PDF: Paper-2024.pdf]\n${giantPdfBody}` },
+      { role: 'user', content: '[PDF: Scanned.pdf — no extracted text yet (scanned or still extracting). The reader\'s Recognize can turn its pages into readable text.]' },
+      { role: 'user', content: '[PDF: Unwritten.pdf]\nKEEP_UNWRITTEN_PDF_TEXT' },
+      { role: 'user', content: '[Note]\nKEEP_NOTE_TEXT' },
+      { role: 'user', content: 'Compare the two papers.' },
+    ],
+    new Map([
+      ['Paper-2024.pdf', '/ws/.thoughtdag/materials/Paper-2024.pdf'],
+      ['Scanned.pdf', '/ws/.thoughtdag/materials/Scanned.pdf'],
+    ]),
+  );
+  ok('compileForAgent replaces materialized PDFs with compact file pointers while preserving unwritten PDFs & notes',
+    !compiledWithPtr.context.includes('EXTRACTED_PDF_SENTENCE_SHOULD_NOT_BE_INLINED')
+      && compiledWithPtr.context.includes('/ws/.thoughtdag/materials/Paper-2024.pdf')
+      && compiledWithPtr.context.includes('/ws/.thoughtdag/materials/Scanned.pdf')
+      && compiledWithPtr.context.includes('KEEP_UNWRITTEN_PDF_TEXT')
+      && compiledWithPtr.context.includes('KEEP_NOTE_TEXT')
+      && compiledWithPtr.question === 'Compare the two papers.',
+    `contextLen=${compiledWithPtr.context.length}`);
+
+  // End-to-end agentCallStream PDF pointer flow across all agent runtimes (e.g. claude-code & agy)
+  globalThis.__canvas = {
+    nodes: [
+      {
+        id: 'PDF_NODE',
+        data: {
+          stepKind: 'file',
+          question: '',
+          response: '',
+          attachments: [
+            {
+              id: 'att-pdf-1',
+              name: 'Song:2024.pdf',
+              type: 'application/pdf',
+              content: Buffer.from('%PDF-1.4 mock').toString('base64'),
+              extractedText: giantPdfBody,
+            },
+          ],
+        },
+      },
+      { id: 'Q_PDF', data: { question: 'Analyze Song 2024', response: '' } },
+    ],
+    edges: [{ id: 'e-pdf', source: 'PDF_NODE', target: 'Q_PDF', data: {} }],
+  };
+  globalThis.window.desktopAgents.writeMaterials = async (dir, files) => ({
+    dir: `${dir}/.thoughtdag/materials`,
+    written: files.map((f) => `${dir}/.thoughtdag/materials/${f.name.replace(/[/\\:*?"<>|]/g, '_')}`),
+  });
+  let allRuntimesUsePointers = true;
+  for (const modelId of [AGY_MODEL, 'claude/anthropic/claude-sonnet-4-5', 'codex/openai/gpt-5', 'pi/openai/gpt-5']) {
+    capturedBridgeReq = null;
+    await agentCallStream(
+      [
+        { role: 'user', content: `[PDF: Song:2024.pdf]\n${giantPdfBody}` },
+        { role: 'user', content: 'Analyze Song 2024' },
+      ],
+      () => {},
+      undefined,
+      [],
+      undefined,
+      modelId,
+      { cwd: workDir },
+      'Q_PDF',
+    );
+    const p = capturedBridgeReq?.prompt ?? '';
+    if (p.includes('EXTRACTED_PDF_SENTENCE_SHOULD_NOT_BE_INLINED')
+      || !p.includes(`${workDir}/.thoughtdag/materials/Song_2024.pdf`)
+      || !p.includes('Analyze Song 2024')) {
+      allRuntimesUsePointers = false;
+    }
+  }
+  ok('agentCallStream sends compact PDF file pointers (no full text) for agy, claude-code, codex, and pi', allRuntimesUsePointers);
+
+  // Fallback: when writeMaterials fails, extracted PDF text is preserved inline so no data is lost
+  globalThis.window.desktopAgents.writeMaterials = async () => ({ dir: null, written: [] });
+  capturedBridgeReq = null;
+  await agentCallStream(
+    [
+      { role: 'user', content: '[PDF: Song:2024.pdf]\nFALLBACK_INLINE_PDF_BODY' },
+      { role: 'user', content: 'Analyze fallback' },
+    ],
+    () => {},
+    undefined,
+    [],
+    undefined,
+    AGY_MODEL,
+    { cwd: workDir },
+    'Q_PDF',
+  );
+  ok('agentCallStream preserves inline PDF text when writeMaterials fails',
+    (capturedBridgeReq?.prompt ?? '').includes('FALLBACK_INLINE_PDF_BODY'));
+
+  // Large non-PDF files (> 8 KiB) use file pointers while small non-PDF files (<= 8 KiB) stay inline
+  const giantCsvBody = 'colA,colB,colC\n' + '1,2,LONG_CSV_ROW_SHOULD_NOT_BE_INLINED\n'.repeat(400);
+  const smallTxtBody = 'SHORT_CONFIG_LINE=42';
+  ok('agentPointerInfo classifies PDF, large File (>8KiB), and skips small File (<=8KiB)',
+    agentPointerInfo(`[PDF: Paper.pdf]\nhello`)?.name === 'Paper.pdf'
+    && agentPointerInfo(`[File: big.csv]\n${giantCsvBody}`)?.name === 'big.csv'
+    && agentPointerInfo(`[File: small.txt]\n${smallTxtBody}`) === null);
+
+  const compiledMixedFiles = compileForAgent(
+    [
+      { role: 'user', content: `[File: big.csv]\n${giantCsvBody}` },
+      { role: 'user', content: `[File: small.txt]\n${smallTxtBody}` },
+      { role: 'user', content: 'Summarize both files.' },
+    ],
+    new Map([
+      ['big.csv', '/ws/.thoughtdag/materials/big.csv'],
+      ['small.txt', '/ws/.thoughtdag/materials/small.txt'],
+    ]),
+  );
+  ok('compileForAgent offloads large non-PDF files (>8KiB) to pointers while keeping small files inline',
+    !compiledMixedFiles.context.includes('LONG_CSV_ROW_SHOULD_NOT_BE_INLINED')
+    && compiledMixedFiles.context.includes('/ws/.thoughtdag/materials/big.csv')
+    && compiledMixedFiles.context.includes('SHORT_CONFIG_LINE=42'),
+    `contextLen=${compiledMixedFiles.context.length}`);
+
+  // Continuing turn with newly dropped attachment on the current node only materializes own attachments & appends pointer
+  const writtenBatches = [];
+  globalThis.window.desktopAgents.writeMaterials = async (dir, files) => {
+    writtenBatches.push(files.map((f) => f.name));
+    return {
+      dir: `${dir}/.thoughtdag/materials`,
+      written: files.map((f) => `${dir}/.thoughtdag/materials/${f.name.replace(/[/\\:*?"<>|]/g, '_')}`),
+    };
+  };
+  globalThis.__canvas = {
+    nodes: [
+      {
+        id: 'ANC_PDF',
+        data: {
+          question: 'turn 1',
+          response: 'ans 1',
+          agentSession: { runtime: 'agy', sessionId: S_AGY, sessionFile: null, cwd: workDir },
+          attachments: [
+            { id: 'att-anc', name: 'Ancestor.pdf', type: 'application/pdf', content: Buffer.from('%PDF-anc').toString('base64') },
+          ],
+        },
+      },
+      {
+        id: 'CONT_NEW_ATT',
+        data: {
+          question: 'Now check this newly dropped appendix.',
+          response: '',
+          attachments: [
+            { id: 'att-new', name: 'Appendix.pdf', type: 'application/pdf', content: Buffer.from('%PDF-new').toString('base64') },
+          ],
+        },
+      },
+    ],
+    edges: [{ id: 'e-cont-att', source: 'ANC_PDF', target: 'CONT_NEW_ATT', data: {} }],
+  };
+  capturedBridgeReq = null;
+  await agentCallStream(
+    [
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: 'ans 1' },
+      { role: 'user', content: 'Now check this newly dropped appendix.' },
+    ],
+    () => {},
+    undefined,
+    [],
+    undefined,
+    AGY_MODEL,
+    { cwd: workDir, sessionId: S_AGY, continue: true },
+    'CONT_NEW_ATT',
+  );
+  ok('continuing turn materializes ONLY current node attachments and appends file pointer to question',
+    writtenBatches.length === 1
+    && writtenBatches[0].length === 1
+    && writtenBatches[0][0] === 'Appendix.pdf'
+    && (capturedBridgeReq?.prompt ?? '').includes('Now check this newly dropped appendix.')
+    && (capturedBridgeReq?.prompt ?? '').includes(`${workDir}/.thoughtdag/materials/Appendix.pdf`)
+    && !(capturedBridgeReq?.prompt ?? '').includes('Ancestor.pdf'),
+    JSON.stringify({ writtenBatches, prompt: capturedBridgeReq?.prompt }));
 
   // ── 10. Optional Live Smoke Test (TD_TEST_LIVE_AGY=1) ──
   if (process.env.TD_TEST_LIVE_AGY === '1') {

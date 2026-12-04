@@ -905,8 +905,96 @@ function Canvas() {
       {
         const target = e.target as HTMLElement;
         const inField = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
-        if (!inField && selectedNodeId && !isParadigm && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const isArrow = e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+        // DAG navigation:
+        // - Outside text fields: plain arrows or Alt/Option + arrows
+        // - Inside text fields (e.g. Focus Panel follow-up input): Cmd/Ctrl + Alt + arrows
+        //   (keeps macOS Option+Arrow word/paragraph jump and Cmd+Arrow line jump intact)
+        const allowDagNav = selectedNodeId && !isParadigm && isArrow && (
+          (!inField && !e.metaKey && !e.ctrlKey)
+          || (e.altKey && (e.metaKey || e.ctrlKey))
+        );
+        if (allowDagNav) {
           const { nodes: ns, edges: es } = useStore.getState();
+          const byId = new Map(ns.map((n) => [n.id, n]));
+          const cur = byId.get(selectedNodeId);
+          const structural = es.filter((ed) => !ed.data?.isCrossLink);
+          const byVisualX = (aId: string, bId: string) => {
+            const a = byId.get(aId);
+            const b = byId.get(bId);
+            const dx = (a?.position.x ?? 0) - (b?.position.x ?? 0);
+            if (Math.abs(dx) > 1) return dx;
+            const dy = (a?.position.y ?? 0) - (b?.position.y ?? 0);
+            if (Math.abs(dy) > 1) return dy;
+            return aId.localeCompare(bId);
+          };
+          const pickPrimaryParent = (nodeId: string): string | undefined => {
+            const node = byId.get(nodeId);
+            const parents = Array.from(new Set(
+              structural.filter((ed) => ed.target === nodeId && byId.has(ed.source)).map((ed) => ed.source),
+            ));
+            if (parents.length === 0) return undefined;
+            const curX = node?.position.x ?? 0;
+            parents.sort((aId, bId) => {
+              const a = byId.get(aId)!;
+              const b = byId.get(bId)!;
+              // Prefer thought-chain parent over material/content cards when walking up
+              const aContent = a.data.contentKind ? 1 : 0;
+              const bContent = b.data.contentKind ? 1 : 0;
+              if (aContent !== bContent) return aContent - bContent;
+              const dA = Math.abs(a.position.x - curX);
+              const dB = Math.abs(b.position.x - curX);
+              if (Math.abs(dA - dB) > 1) return dA - dB;
+              return byVisualX(aId, bId);
+            });
+            return parents[0];
+          };
+
+          let nextId: string | undefined;
+          if (e.key === 'ArrowUp') {
+            nextId = pickPrimaryParent(selectedNodeId);
+          } else if (e.key === 'ArrowDown') {
+            const children = Array.from(new Set(
+              structural.filter((ed) => ed.source === selectedNodeId && byId.has(ed.target)).map((ed) => ed.target),
+            ));
+            if (children.length > 0) {
+              const curX = cur?.position.x ?? 0;
+              children.sort((aId, bId) => {
+                // Follow the vertically aligned main chain first, then left-to-right
+                const dA = Math.abs((byId.get(aId)?.position.x ?? 0) - curX);
+                const dB = Math.abs((byId.get(bId)?.position.x ?? 0) - curX);
+                if (Math.abs(dA - dB) > 1) return dA - dB;
+                return byVisualX(aId, bId);
+              });
+              nextId = children[0];
+            }
+          } else {
+            const parentId = pickPrimaryParent(selectedNodeId);
+            const isContent = !!cur?.data.contentKind;
+            const rawSiblings = parentId
+              ? Array.from(new Set(
+                  structural.filter((ed) => ed.source === parentId && byId.has(ed.target)).map((ed) => ed.target),
+                ))
+              : ns
+                  .filter((n) => n.data.stepKind !== 'frame'
+                    && !!n.data.contentKind === isContent
+                    && !structural.some((ed) => ed.target === n.id))
+                  .map((n) => n.id);
+            const siblings = rawSiblings.sort(byVisualX);
+            const idx = siblings.indexOf(selectedNodeId);
+            if (idx !== -1 && siblings.length > 1) {
+              nextId = siblings[(idx + (e.key === 'ArrowRight' ? 1 : siblings.length - 1)) % siblings.length];
+            }
+          }
+          if (nextId) {
+            e.preventDefault();
+            setSelectedNodeId(nextId);
+            const target2 = byId.get(nextId);
+            if (target2) centerNode(target2, { zoom: 1, duration: 300 });
+          }
+          return;
+        }
+        if (!inField && selectedNodeId && !isParadigm && !e.metaKey && !e.ctrlKey && !e.altKey) {
           // Space: collapse/expand the selected node
           if (e.key === ' ') {
             e.preventDefault();
@@ -917,32 +1005,6 @@ function Canvas() {
           if (e.key === 'r' || e.key === 'R') {
             e.preventDefault();
             void useStore.getState().rerunNode(selectedNodeId, {});
-            return;
-          }
-          // Arrow keys: walk the DAG (structural edges only)
-          if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-            const structural = es.filter((ed) => !ed.data?.isCrossLink);
-            let nextId: string | undefined;
-            if (e.key === 'ArrowUp') {
-              nextId = structural.find((ed) => ed.target === selectedNodeId)?.source;
-            } else if (e.key === 'ArrowDown') {
-              nextId = structural.find((ed) => ed.source === selectedNodeId)?.target;
-            } else {
-              const parentEdge = structural.find((ed) => ed.target === selectedNodeId);
-              const siblings = parentEdge
-                ? structural.filter((ed) => ed.source === parentEdge.source).map((ed) => ed.target)
-                : ns.filter((n) => !structural.some((ed) => ed.target === n.id)).map((n) => n.id);
-              const idx = siblings.indexOf(selectedNodeId);
-              if (idx !== -1 && siblings.length > 1) {
-                nextId = siblings[(idx + (e.key === 'ArrowRight' ? 1 : siblings.length - 1)) % siblings.length];
-              }
-            }
-            if (nextId) {
-              e.preventDefault();
-              setSelectedNodeId(nextId);
-              const target2 = ns.find((n) => n.id === nextId);
-              if (target2) centerNode(target2, { zoom: 1, duration: 300 });
-            }
             return;
           }
         }

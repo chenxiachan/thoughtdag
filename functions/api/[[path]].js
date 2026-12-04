@@ -542,11 +542,13 @@ const JUDGE_HOSTS = new Set([
   'dashscope.aliyuncs.com',
   'dashscope-intl.aliyuncs.com',
 ]);
+const BAILIAN_MAAS_HOST_RE = /^[a-z0-9-]+\.[a-z0-9-]+\.maas\.aliyuncs\.com$/i;
+const isAllowedJudgeHost = (hostname) => JUDGE_HOSTS.has(hostname) || BAILIAN_MAAS_HOST_RE.test(hostname);
 async function handleJudge(body) {
   const { url, headers, body: payload } = body || {};
   try {
     const parsed = new URL(String(url));
-    if (parsed.protocol !== 'https:' || !JUDGE_HOSTS.has(parsed.hostname)) throw new Error('This endpoint is not one the hosted proxy forwards to');
+    if (parsed.protocol !== 'https:' || !isAllowedJudgeHost(parsed.hostname)) throw new Error('This endpoint is not one the hosted proxy forwards to');
     const incomingHeaders = headers && typeof headers === 'object' ? { ...headers } : {};
     for (const k of Object.keys(incomingHeaders)) {
       if (k.toLowerCase() === 'authorization') {

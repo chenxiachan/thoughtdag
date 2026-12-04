@@ -42,11 +42,13 @@ export interface JudgeSettings {
   cloudflareAccount: string;
   cloudflareToken: string;
   dashscopeKey: string;
-  /** Model id for DashScope decisions; empty falls back to qwen-plus. */
+  /** Bailian Workspace ID (e.g. llm-xxx) or Base URL / API Host for decision-model. */
+  dashscopeWorkspace?: string;
+  /** Model id for Bailian Decision Model; empty falls back to decision-model. */
   dashscopeModel?: string;
-  /** DashScope region endpoint: China mainland ('cn') or international ('intl'). */
-  dashscopeRegion?: 'cn' | 'intl';
-  /** True once the user explicitly chooses a DashScope region in settings. */
+  /** Bailian region for workspace-scoped decision gateway (e.g. cn-beijing). */
+  dashscopeRegion?: DashScopeRegion | 'cn' | 'intl';
+  /** True once the user explicitly chooses a Bailian region in settings. */
   dashscopeRegionExplicit?: boolean;
   customUrl: string;
   customKey: string;
@@ -72,8 +74,9 @@ export const DEFAULT_JUDGE: JudgeSettings = {
   cloudflareAccount: '',
   cloudflareToken: '',
   dashscopeKey: '',
-  dashscopeModel: 'qwen-plus',
-  dashscopeRegion: 'cn',
+  dashscopeWorkspace: '',
+  dashscopeModel: 'decision-model',
+  dashscopeRegion: 'cn-beijing',
   customUrl: '',
   customKey: '',
   customModel: '',
@@ -84,7 +87,7 @@ export const JUDGE_LABELS: Record<JudgeProviderId, string> = {
   openrouter: 'OpenRouter · Jev',
   typesafe: 'TypeSafe · Jev',
   cloudflare: 'Cloudflare · Jev',
-  dashscope: 'DashScope · Qwen',
+  dashscope: 'DashScope · decision-model',
   custom: 'System One endpoint',
   llm: 'chat model',
   off: '—',
@@ -180,16 +183,72 @@ export async function decideStaleness(cases: StaleCase[]): Promise<Record<string
 }
 
 
-export const DASHSCOPE_MODELS = ['qwen-plus', 'qwen-turbo', 'qwen-flash', 'qwen-max'] as const;
+export const DASHSCOPE_REGIONS = [
+  'cn-beijing',
+  'ap-southeast-1',
+  'us-east-1',
+  'eu-central-1',
+  'ap-northeast-1',
+  'cn-hongkong',
+] as const;
+export type DashScopeRegion = (typeof DASHSCOPE_REGIONS)[number];
 
-export function dashscopeBaseUrl(region: 'cn' | 'intl' = 'cn'): string {
-  return region === 'intl'
-    ? 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'
-    : 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+export const DASHSCOPE_MODELS = ['decision-model', 'decision-model-preview'] as const;
+
+export function normalizeDashScopeRegion(region?: string): DashScopeRegion {
+  if (!region || region === 'cn') return 'cn-beijing';
+  if (region === 'intl') return 'ap-southeast-1';
+  if ((DASHSCOPE_REGIONS as readonly string[]).includes(region)) return region as DashScopeRegion;
+  return 'cn-beijing';
+}
+
+export function extractBailianRegion(input?: string): DashScopeRegion | null {
+  const s = (input ?? '').trim();
+  if (!s) return null;
+  const m = s.match(/\.([a-z0-9-]+)\.maas\.aliyuncs\.com\b/i);
+  if (m && (DASHSCOPE_REGIONS as readonly string[]).includes(m[1].toLowerCase())) {
+    return m[1].toLowerCase() as DashScopeRegion;
+  }
+  return null;
+}
+
+/**
+ * Resolve a Bailian Decision Model workspace ID, API Host, OpenAI-compatible
+ * Base URL, DashScope Base URL, or full System One URL to its canonical
+ * `.../compatible-mode/v1/systemone` endpoint.
+ */
+export function resolveDashScopeEndpoint(workspaceOrUrl?: string, region?: string): string | null {
+  const raw = (workspaceOrUrl ?? '').trim();
+  if (!raw) return null;
+  const reg = normalizeDashScopeRegion(region);
+
+  if (/^[a-zA-Z0-9][a-zA-Z0-9_-]{1,127}$/.test(raw)) {
+    return `https://${raw}.${reg}.maas.aliyuncs.com/compatible-mode/v1/systemone`;
+  }
+
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  let u: URL;
+  try {
+    u = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/.test(u.protocol) || !u.hostname) return null;
+  const p = u.pathname.replace(/\/+$/, '');
+  if (!p || p === '/api/v1' || p === '/api' || p === '/v1' || p === '/compatible-mode' || p === '/compatible-mode/v1') {
+    u.pathname = '/compatible-mode/v1/systemone';
+  } else if (/\/systemone$/i.test(p)) {
+    u.pathname = p;
+  } else {
+    u.pathname = `${p}/systemone`;
+  }
+  return u.href;
 }
 
 export function dashscopeModelOf(s: JudgeSettings): string {
-  return s.dashscopeModel?.trim() || 'qwen-plus';
+  const m = s.dashscopeModel?.trim();
+  if (!m || m === 'qwen-plus') return 'decision-model';
+  return m;
 }
 
 /** The key the app already holds for OpenRouter (a runtime provider), if any. */
@@ -201,14 +260,18 @@ export function storedOpenRouterKey(): string {
   } catch { return ''; }
 }
 
-/** The key the app already holds for DashScope (a runtime provider), if any. */
-export function storedDashScopeKey(): { key: string; region?: 'cn' | 'intl' } | null {
+/** The key the app already holds for DashScope / Bailian (a runtime provider), if any. */
+export function storedDashScopeKey(): { key: string; workspace?: string; region?: DashScopeRegion } | null {
   try {
-    const p = storedProviders().find((x) => (x.preset === 'dashscope' || /dashscope(-intl)?\.aliyuncs\.com/i.test(x.baseURL ?? '')) && x.apiKey?.trim());
+    const p = storedProviders().find((x) => (x.preset === 'dashscope' || /(?:dashscope(-intl)?|maas)\.aliyuncs\.com/i.test(x.baseURL ?? '')) && x.apiKey?.trim());
     if (!p) return null;
+    const base = (p.baseURL ?? '').trim();
+    const region = extractBailianRegion(base) ?? (/dashscope-intl\.aliyuncs\.com/i.test(base) ? 'ap-southeast-1' : 'cn-beijing');
+    const workspace = /\.maas\.aliyuncs\.com/i.test(base) ? base : undefined;
     return {
       key: p.apiKey.trim(),
-      region: /dashscope-intl\.aliyuncs\.com/i.test(p.baseURL ?? '') ? 'intl' : 'cn',
+      ...(workspace ? { workspace } : {}),
+      region,
     };
   } catch { return null; }
 }
@@ -295,7 +358,7 @@ export function effectiveProvider(s: JudgeSettings = judgeSettings()): JudgeProv
   // field counts as much as one saved with the interfaces (it used to be ignored until the
   // provider was picked by hand, so a pasted key seemed to do nothing)
   if (s.openrouterKey || storedOpenRouterKey()) return 'openrouter';
-  if (s.dashscopeKey?.trim()) return 'dashscope';
+  if (s.dashscopeKey?.trim() && resolveDashScopeEndpoint(s.dashscopeWorkspace, s.dashscopeRegion)) return 'dashscope';
   return 'none';
 }
 
@@ -307,7 +370,10 @@ export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
     case 'typesafe': return !!s.typesafeKey;
     case 'cloudflare': return !!(s.cloudflareAccount && s.cloudflareToken);
     case 'dashscope': {
-      if (s.dashscopeKey?.trim() || storedDashScopeKey()?.key || envDashscopeAvailable) return true;
+      const stored = storedDashScopeKey();
+      const endpoint = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, s.dashscopeRegion);
+      if (!endpoint) return false;
+      if (s.dashscopeKey?.trim() || stored?.key || envDashscopeAvailable) return true;
       primeEnvDashScope();
       return false;
     }
@@ -319,10 +385,10 @@ export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
 
 /** The judge as the host reaches it (topic labelling runs there): url,
  *  headers and model, nothing kept. Null without a judge, or with the
- *  chat-model / DashScope stand-ins (non-System One endpoints). */
+ *  chat-model stand-in (non-System One endpoint). */
 export function judgeCall(s: JudgeSettings = judgeSettings()): WhyJudgeCall | null {
   const ep = effectiveProvider(s);
-  if (!judgeAvailable(s) || s.provider === 'none' || ep === 'llm' || ep === 'dashscope') return null;
+  if (!judgeAvailable(s) || s.provider === 'none' || ep === 'llm') return null;
   const w = wireFor(s, {}, {});
   const model = (w.body as { model?: string }).model;
   return { url: w.url, headers: w.headers, ...(model ? { model } : {}), ...(ep === 'cloudflare' ? { wrap: 'cloudflare' as const } : {}) };
@@ -345,6 +411,18 @@ function wireFor(s: JudgeSettings, state: unknown, questions: Record<string, Jud
         body: { model: 'typesafe/jev', input: { state, questions } }, direct: false,
         unwrap: (j) => (j && typeof j === 'object' && 'result' in j ? (j as { result: unknown }).result : j),
       };
+    case 'dashscope': {
+      const stored = storedDashScopeKey();
+      const url = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, s.dashscopeRegion);
+      if (!url) throw new Error('Bailian Workspace ID or Base URL is required');
+      const key = s.dashscopeKey?.trim() || stored?.key || '';
+      return {
+        url,
+        headers: key ? { Authorization: `Bearer ${key}` } : {},
+        body: { model: dashscopeModelOf(s), state, questions },
+        direct: false,
+      };
+    }
     case 'custom':
       return { url: s.customUrl, headers: s.customKey ? { Authorization: `Bearer ${s.customKey}` } : {}, body: { model: s.customModel?.trim() || 'jev-latest', state, questions }, direct: true };
     default:
@@ -361,8 +439,8 @@ async function viaProxy(w: Wire, signal?: AbortSignal): Promise<Response> {
 }
 
 function normalize(raw: unknown): { model: string; answers: Record<string, JudgeAnswer>; usage?: JudgeResult['usage'] } {
-  const j = (raw ?? {}) as { model?: string; answers?: Record<string, JudgeAnswer>; usage?: JudgeResult['usage']; error?: unknown };
-  if (!j.answers || typeof j.answers !== 'object') throw new Error(typeof j.error === 'string' ? j.error : (j.error as { message?: string })?.message ?? 'the judge returned no answers');
+  const j = (raw ?? {}) as { model?: string; answers?: Record<string, JudgeAnswer>; usage?: JudgeResult['usage']; error?: unknown; message?: string };
+  if (!j.answers || typeof j.answers !== 'object') throw new Error(typeof j.error === 'string' ? j.error : (j.error as { message?: string })?.message ?? j.message ?? 'the judge returned no answers');
   return { model: j.model ?? '', answers: j.answers, usage: j.usage };
 }
 
@@ -396,9 +474,6 @@ export async function judge(rawState: unknown, questions: Record<string, JudgeQu
   }
   const signal = opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? JUDGE_TIMEOUT_MS);
   try {
-    if (ep === 'dashscope') {
-      return await dashscopeJudge(s, state, questions, signal, t0);
-    }
     const w = wireFor(s, state, questions);
     let res: Response;
     if (w.direct) {
@@ -412,8 +487,10 @@ export async function judge(rawState: unknown, questions: Record<string, JudgeQu
     let parsed: unknown = {};
     try { parsed = text ? JSON.parse(text) : {}; } catch { throw new Error(`the judge answered ${res.status} with non-JSON`); }
     if (!res.ok) {
-      const err = (parsed as { error?: unknown; errors?: { message?: string }[] });
-      const msg = typeof err.error === 'string' ? err.error : (err.error as { message?: string })?.message ?? err.errors?.[0]?.message ?? `HTTP ${res.status}`;
+      const err = (parsed as { error?: unknown; errors?: { message?: string }[]; message?: string });
+      const msg = typeof err.error === 'string'
+        ? err.error
+        : (err.error as { message?: string })?.message ?? err.errors?.[0]?.message ?? err.message ?? `HTTP ${res.status}`;
       throw new Error(msg);
     }
     const n = normalize(w.unwrap ? w.unwrap(parsed) : parsed);
@@ -594,74 +671,6 @@ export function parseDecisionAnswers(text: string, questions: Record<string, Jud
     }
   }
   return out;
-}
-
-async function dashscopeJudge(
-  s: JudgeSettings,
-  state: unknown,
-  questions: Record<string, JudgeQuestion>,
-  signal: AbortSignal,
-  t0: number,
-): Promise<JudgeResult> {
-  const explicitKey = s.dashscopeKey?.trim() || '';
-  const stored = explicitKey ? null : storedDashScopeKey();
-  const region: 'cn' | 'intl' = explicitKey
-    ? (s.dashscopeRegion === 'intl' ? 'intl' : 'cn')
-    : (s.dashscopeRegionExplicit
-      ? (s.dashscopeRegion === 'intl' ? 'intl' : 'cn')
-      : (stored?.region ?? (s.dashscopeRegion === 'intl' ? 'intl' : 'cn')));
-  const url = `${dashscopeBaseUrl(region)}/chat/completions`;
-  const model = dashscopeModelOf(s);
-  const apiKey = explicitKey || stored?.key || '';
-  const headers: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
-  const prompt = buildDecisionPrompt(state, questions);
-  const baseBody = {
-    model,
-    messages: [{ role: 'user', content: prompt }],
-    temperature: 0,
-    max_tokens: 1024,
-  };
-  const send = (body: unknown) => viaProxy({ url, headers, body, direct: false }, signal);
-  let res = await send({ ...baseBody, enable_thinking: false, response_format: { type: 'json_object' } });
-  if (res.status === 400 && !signal.aborted) {
-    await res.body?.cancel().catch(() => {});
-    res = await send(baseBody);
-  }
-  const text = await res.text();
-  let parsed: Record<string, unknown> = {};
-  try {
-    parsed = text ? JSON.parse(text) as Record<string, unknown> : {};
-  } catch {
-    throw new Error(`the judge answered ${res.status} with non-JSON`);
-  }
-  if (!res.ok) {
-    const err = parsed as { error?: unknown; errors?: { message?: string }[]; message?: string };
-    const msg = typeof err.error === 'string'
-      ? err.error
-      : (err.error as { message?: string })?.message ?? err.errors?.[0]?.message ?? err.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
-  }
-  const choices = Array.isArray(parsed.choices) ? parsed.choices as { message?: { content?: unknown } }[] : [];
-  const content = choices[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) {
-    throw new Error('DashScope returned empty content');
-  }
-  const answers = parseDecisionAnswers(content, questions);
-  const rawUsage = parsed.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined;
-  const usage = rawUsage && (typeof rawUsage.prompt_tokens === 'number' || typeof rawUsage.completion_tokens === 'number')
-    ? {
-        ...(typeof rawUsage.prompt_tokens === 'number' ? { input_tokens: rawUsage.prompt_tokens } : {}),
-        ...(typeof rawUsage.completion_tokens === 'number' ? { output_tokens: rawUsage.completion_tokens } : {}),
-      }
-    : undefined;
-  return {
-    provider: 'dashscope',
-    model: typeof parsed.model === 'string' && parsed.model ? parsed.model : model,
-    answers,
-    ...(usage ? { usage } : {}),
-    ms: Date.now() - t0,
-    calibrated: false,
-  };
 }
 
 /** The answers and the model that gave them (the background order may pass over the picked one). */

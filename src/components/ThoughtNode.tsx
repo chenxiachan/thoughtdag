@@ -560,6 +560,17 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
         // seal directly so edges run cleanly dot-to-dot.
         <div
           className="drag-handle cursor-grab active:cursor-grabbing relative w-full h-full flex items-center justify-center"
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setSelectedNodeId(id);
+            if (e.metaKey || e.ctrlKey) {
+              useUiStore.getState().setPanelOpen(true);
+              return;
+            }
+            // Glyph dot is a map overview marker: double-click dives smoothly to working scale
+            const n = rf.getNode(id);
+            if (n) rf.setCenter(n.position.x + 260, n.position.y + 120, { zoom: 1, duration: 300 });
+          }}
           title={[
             data.isEvaluator
               ? t('evaluator.badge')

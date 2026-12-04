@@ -695,14 +695,25 @@ app.post('/api/judge', async (req, res) => {
     const parsed = new URL(String(url));
     if (!/^https?:$/.test(parsed.protocol)) throw new Error('Only http(s) URLs are supported');
     let targetUrl = parsed.href;
-    const isOfficialDashScope = parsed.protocol === 'https:' && (parsed.hostname === 'dashscope.aliyuncs.com' || parsed.hostname === 'dashscope-intl.aliyuncs.com');
+    const isBailianMaas = parsed.protocol === 'https:' && /^[a-z0-9-]+\.[a-z0-9-]+\.maas\.aliyuncs\.com$/i.test(parsed.hostname);
+    const isLegacyDashScope = parsed.protocol === 'https:' && (parsed.hostname === 'dashscope.aliyuncs.com' || parsed.hostname === 'dashscope-intl.aliyuncs.com');
+    const isOfficialDashScope = isBailianMaas || isLegacyDashScope;
+    const decisionMirrorBase = (process.env.DASHSCOPE_DECISION_URL || '').trim().replace(/\/+$/, '');
     let dashscopeMirror = null;
-    if (DASHSCOPE_BASE_URL) {
+    if (decisionMirrorBase) {
+      try {
+        const u = new URL(decisionMirrorBase);
+        dashscopeMirror = { origin: u.origin, prefix: u.pathname.replace(/\/+$/, '') };
+      } catch { /* ignore */ }
+      if (isBailianMaas) {
+        targetUrl = decisionMirrorBase;
+      }
+    } else if (DASHSCOPE_BASE_URL) {
       try {
         const u = new URL(DASHSCOPE_BASE_URL);
         dashscopeMirror = { origin: u.origin, prefix: u.pathname.replace(/\/+$/, '') };
       } catch { /* ignore */ }
-      if (isOfficialDashScope) {
+      if (isLegacyDashScope) {
         const suffix = parsed.pathname.replace(/^\/compatible-mode\/v1/, '') + parsed.search;
         targetUrl = `${DASHSCOPE_BASE_URL}${suffix.startsWith('/') ? '' : '/'}${suffix}`;
       }

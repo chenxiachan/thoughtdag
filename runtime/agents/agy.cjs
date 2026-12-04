@@ -18,6 +18,14 @@ const { locate, childEnv: envWith } = require('./where.cjs');
 
 const EXTRA_HOMES = [path.join(os.homedir(), '.local', 'bin')];
 const PROMPT_ARG_LIMIT = 16384; // UTF-8 byte ceiling before falling back to stdin stream-json
+// Antigravity CLI silently truncates single user prompts above ~192 KB from the tail,
+// which cuts off the current question when many PDFs are inlined. Offload oversized
+// prompts to .thoughtdag/materials/ below that ceiling so the full question and recent
+// conversation always arrive intact while the agent reads materials on demand.
+const INLINE_PROMPT_LIMIT = 120 * 1024;
+const INLINE_ATTACHMENT_MAX = 4096;
+const INLINE_FALLBACK_HEAD = 16 * 1024;
+const INLINE_FALLBACK_TAIL = 92 * 1024;
 const MODELS_TIMEOUT_MS = 15000;
 const DEFAULT_MODEL_TIMEOUT_MS = 5000;
 
@@ -157,6 +165,111 @@ async function materializeImages(cwd, runId, images) {
   return written;
 }
 
+function sliceUtf8Head(str, maxBytes) {
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return str;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function sliceUtf8Tail(str, maxBytes) {
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return str;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString('utf8');
+}
+
+function countLines(str) {
+  let n = 1;
+  for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+const OFFLOADABLE_HEADER_RE = /^\[user\]\n(\[(?:PDF:|File:|Link snapshot:|Image:|Execution record)[^\n]*)/;
+
+/**
+ * When a compiled prompt exceeds Antigravity CLI's safe inline ceiling (~120 KiB),
+ * write the complete untruncated prompt to `.thoughtdag/materials/agy-context-<id>.md`
+ * and compact the inline copy so the user's question and conversation turns never get
+ * silently truncated by the CLI's ~192 KB per-message cap.
+ */
+async function compactOversizedPrompt(cwd, runId, prompt) {
+  const totalBytes = Buffer.byteLength(prompt, 'utf8');
+  if (totalBytes <= INLINE_PROMPT_LIMIT) return prompt;
+
+  const materialsDir = path.join(cwd, '.thoughtdag', 'materials');
+  await fsp.mkdir(materialsDir, { recursive: true });
+  const contextPath = path.join(materialsDir, `agy-context-${runId.slice(0, 8)}.md`);
+  await fsp.writeFile(contextPath, prompt, 'utf8');
+
+  // Identify boundary positions where compiled turns / footer sections begin.
+  const boundaryRe = /\n\n(?=\[(?:user|assistant)\]\n|The canvas's materials are also on disk|\[Attached images saved on disk)/g;
+  const boundaries = [0];
+  let m;
+  while ((m = boundaryRe.exec(prompt)) !== null) {
+    boundaries.push(m.index + 2);
+  }
+  // Also mark the final `\n\n---\n\n` (which separates canvas context from the current question)
+  const attachedIdx = prompt.lastIndexOf('\n\n[Attached images saved on disk');
+  const searchEnd = attachedIdx >= 0 ? attachedIdx : prompt.length;
+  const finalSep = prompt.lastIndexOf('\n\n---\n\n', searchEnd);
+  if (finalSep > 0) boundaries.push(finalSep + 2);
+  boundaries.push(prompt.length);
+  const uniq = [...new Set(boundaries)].sort((a, b) => a - b);
+
+  // Pass 1: offload oversized inlined PDF/File/Record blocks (> 4 KiB) to contextPath pointers.
+  let offloadedCount = 0;
+  let lineCursor = 1;
+  let prevEnd = 0;
+  const rebuilt = [];
+  for (let i = 0; i < uniq.length - 1; i++) {
+    const start = uniq[i];
+    const end = uniq[i + 1];
+    if (start > prevEnd) {
+      const gap = prompt.slice(prevEnd, start);
+      rebuilt.push(gap);
+      lineCursor += countLines(gap) - 1;
+    }
+    const seg = prompt.slice(start, end);
+    const trailing = seg.match(/\n+$/)?.[0] ?? '';
+    const body = trailing ? seg.slice(0, seg.length - trailing.length) : seg;
+    const contentEndLine = lineCursor + countLines(body) - 1;
+    const hdr = OFFLOADABLE_HEADER_RE.exec(body);
+    const segBytes = Buffer.byteLength(body, 'utf8');
+    if (hdr && segBytes > INLINE_ATTACHMENT_MAX) {
+      offloadedCount++;
+      const headerLine = hdr[1].slice(0, 200);
+      const kb = (segBytes / 1024).toFixed(1);
+      rebuilt.push(
+        `[user]\n${headerLine}\n[Omitted ${kb} KB from inline message to stay under Antigravity CLI's ~192 KB single-message limit. Full extracted text is saved in ${contextPath} (lines ${lineCursor}-${contentEndLine}); original files are in ${materialsDir}. Use view_file or grep_search to read as needed.]${trailing}`,
+      );
+    } else {
+      rebuilt.push(seg);
+    }
+    lineCursor += countLines(seg) - 1;
+    prevEnd = end;
+  }
+
+  let compact = rebuilt.join('');
+  if (offloadedCount > 0) {
+    compact = `[Note: ${offloadedCount} large inlined material block(s) from this canvas were offloaded to stay under Antigravity CLI's per-message limit. Full untruncated context (${(totalBytes / 1024).toFixed(1)} KB): ${contextPath} | Original files: ${materialsDir}]\n\n${compact}`;
+  }
+
+  if (Buffer.byteLength(compact, 'utf8') <= INLINE_PROMPT_LIMIT) {
+    return compact;
+  }
+
+  // Pass 2: fallback when remaining conversation itself still exceeds INLINE_PROMPT_LIMIT.
+  // Preserve the opening instructions and the full tail (recent turns + current question).
+  const totalLines = countLines(prompt);
+  const head = sliceUtf8Head(compact, INLINE_FALLBACK_HEAD);
+  const tail = sliceUtf8Tail(compact, INLINE_FALLBACK_TAIL);
+  const notice = `\n\n[... Middle portion omitted to stay under Antigravity CLI's ~192 KB single-message limit. The COMPLETE untruncated prompt (${(totalBytes / 1024).toFixed(1)} KB, ${totalLines} lines) is saved at ${contextPath}; original attachments are in ${materialsDir}. Use view_file or grep_search to inspect any earlier turns or documents. ...]\n\n`;
+  return head + notice + tail;
+}
+
 function killTree(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform === 'win32') {
@@ -279,12 +392,13 @@ function createAgyRuntime({ log, locateBin } = {}) {
         let proc = null;
 
         try {
-          // Materialize attached images under .thoughtdag/materials/ before snapshotting cwd
+          // Materialize attached images and any oversized prompt under .thoughtdag/materials/ before snapshotting cwd
           const imagePaths = await materializeImages(cwd, runId, req.images);
           let prompt = String(req.prompt ?? '');
           if (imagePaths.length > 0) {
             prompt += '\n\n[Attached images saved on disk; inspect them with view_file if needed:]\n' + imagePaths.map((p) => `- ${p}`).join('\n');
           }
+          prompt = await compactOversizedPrompt(cwd, runId, prompt);
 
           const before = await snapshotDir(cwd).catch(() => null);
           const permArgs = await permissionFlagsFor(cwd);

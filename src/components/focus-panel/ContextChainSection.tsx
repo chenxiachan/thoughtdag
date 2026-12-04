@@ -7,6 +7,7 @@ import { profileLines } from '../../lib/profile';
 import { countTokens } from '../../utils';
 import { referenceBlockContent } from '../../store/context-builder';
 import { isToolStep } from '../../lib/turn-insight';
+import { AGENT_INLINE_FILE_LIMIT } from '../../lib/agents/agent-runtime';
 import type { ContextPartition } from '../../lib/graph';
 import { useT, fmt } from '../../i18n';
 import type { ThoughtNode } from '../../types';
@@ -53,13 +54,27 @@ function materialEntry(node: ThoughtNode): { icon: React.ReactNode; label: strin
   return { icon: <StickyNote size={14} strokeWidth={1.75} className="text-amber-600" />, label: node.data.question };
 }
 
+function materialHasAgentPointer(node: ThoughtNode): boolean {
+  if (node.data.stepKind !== 'file') return false;
+  return (node.data.attachments ?? []).some((att) => {
+    if (att.op || att.type.startsWith('image/')) return false;
+    if (/^application\/pdf/.test(att.type)) return true;
+    const text = att.type === 'text/html' ? (att.extractedText ?? '') : (att.content ?? '');
+    return new TextEncoder().encode(text).length > AGENT_INLINE_FILE_LIMIT;
+  });
+}
+
 export default function ContextChainSection({
   partition,
   totalContextTokens,
+  isAgentContext = false,
+  pointerCount = 0,
   onFocusNode,
 }: {
   partition: ContextPartition;
   totalContextTokens: number;
+  isAgentContext?: boolean;
+  pointerCount?: number;
   onFocusNode?: (id: string) => void;
 }) {
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
@@ -101,7 +116,9 @@ export default function ContextChainSection({
       >
         <span>{contextOpen ? <ChevronDown size={14} strokeWidth={1.75} /> : <ChevronRight size={14} strokeWidth={1.75} />}</span>
         <span>{t('chain.title')}</span>
-        <span className="text-ink-faint font-normal ml-auto">{totalContextTokens} tok</span>
+        <span className="text-ink-faint font-normal ml-auto">
+          {totalContextTokens} tok{isAgentContext && pointerCount > 0 ? fmt(t('followup.pointers'), { k: pointerCount }) : ''}
+        </span>
       </button>
 
       {contextOpen && (
@@ -113,12 +130,22 @@ export default function ContextChainSection({
               <p className={groupCls}>{t('chain.materials')}</p>
               {partition.materials.map((m) => {
                 const { icon, label } = materialEntry(m);
+                const asPointer = isAgentContext && materialHasAgentPointer(m);
                 return (
                   <button key={m.id} onClick={() => jump(m.id)} className={rowCls}>
                     <span className="text-ink-faint shrink-0">{icon}</span>
                     <span className="text-ink-muted group-hover:text-accent transition-colors truncate flex-1">
                       {label.slice(0, 70)}{label.length > 70 ? '…' : ''}
                     </span>
+                    {asPointer && (
+                      <span
+                        className="text-2xs px-1.5 py-px rounded-full bg-accent/10 text-accent shrink-0"
+                        title={t('chain.pointerTitle')}
+                        data-chain-pointer
+                      >
+                        {t('followup.pointerBadge')}
+                      </span>
+                    )}
                   </button>
                 );
               })}

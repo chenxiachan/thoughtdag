@@ -2,7 +2,24 @@ import { useEffect, useRef, useState } from 'react';
 import { Info, Loader2, Scale } from 'lucide-react';
 import { useUiStore } from '../../lib/ui-store';
 import { useModels } from '../../lib/use-models';
-import { DASHSCOPE_MODELS, judgeSelfTest, storedOpenRouterKey, storedDashScopeKey, judgeConfigured, judgeTripped, effectiveProvider, hasEnvDashScope, setEnvDashScope, type JudgeProviderId, type JudgeResult } from '../../lib/judge';
+import {
+  DASHSCOPE_MODELS,
+  DASHSCOPE_REGIONS,
+  extractBailianRegion,
+  normalizeDashScopeRegion,
+  resolveDashScopeEndpoint,
+  judgeSelfTest,
+  storedOpenRouterKey,
+  storedDashScopeKey,
+  judgeConfigured,
+  judgeTripped,
+  effectiveProvider,
+  hasEnvDashScope,
+  setEnvDashScope,
+  type DashScopeRegion,
+  type JudgeProviderId,
+  type JudgeResult,
+} from '../../lib/judge';
 import { useT, fmt } from '../../i18n';
 
 // The decision model (the judge), configured where the other keys are.
@@ -31,9 +48,11 @@ export default function JudgeSettings() {
   const testSeqRef = useRef(0);
   const storedKey = storedOpenRouterKey();
   const storedDash = storedDashScopeKey();
-  const dashscopeRegionValue = judgeCfg.dashscopeKey.trim() || judgeCfg.dashscopeRegionExplicit
-    ? (judgeCfg.dashscopeRegion ?? 'cn')
-    : (storedDash?.region ?? judgeCfg.dashscopeRegion ?? 'cn');
+  const dashscopeRegionValue = extractBailianRegion(judgeCfg.dashscopeWorkspace)
+    ?? (judgeCfg.dashscopeRegionExplicit
+      ? normalizeDashScopeRegion(judgeCfg.dashscopeRegion)
+      : (storedDash?.region ?? normalizeDashScopeRegion(judgeCfg.dashscopeRegion)));
+  const resolvedDashScopeUrl = resolveDashScopeEndpoint(judgeCfg.dashscopeWorkspace || storedDash?.workspace, dashscopeRegionValue);
   const on = judgeCfg.provider !== 'off';
   const configured = judgeConfigured(judgeCfg);
   const effective = effectiveProvider(judgeCfg);
@@ -116,16 +135,41 @@ export default function JudgeSettings() {
                 {field(t('judge.token'), judgeCfg.cloudflareToken, (v) => setJudge({ cloudflareToken: v }), { secret: true, hint: t('judge.cloudflareHint') })}
               </>)}
               {judgeCfg.provider === 'dashscope' && (<>
+                {field(t('judge.dashscopeWorkspace'), judgeCfg.dashscopeWorkspace ?? '', (v) => {
+                  const detected = extractBailianRegion(v);
+                  setJudge({
+                    dashscopeWorkspace: v,
+                    ...(detected ? { dashscopeRegion: detected, dashscopeRegionExplicit: true } : {}),
+                  });
+                }, {
+                  placeholder: 'llm-xxxxxxxx / https://llm-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+                  hint: resolvedDashScopeUrl ? `→ ${resolvedDashScopeUrl}` : t('judge.dashscopeWorkspaceHint'),
+                  dataAttr: 'data-judge-dashscope-workspace',
+                })}
                 <label className="block">
                   <span className="block text-2xs text-ink-faint mb-0.5">{t('judge.dashscopeRegion')}</span>
                   <select
                     value={dashscopeRegionValue}
-                    onChange={(e) => { setChoosing(true); setJudge({ dashscopeRegion: e.target.value as 'cn' | 'intl', dashscopeRegionExplicit: true }); invalidateTest(); }}
+                    onChange={(e) => {
+                      const nextReg = e.target.value as DashScopeRegion;
+                      const ws = judgeCfg.dashscopeWorkspace ?? '';
+                      const updatedWs = /\.[a-z0-9-]+\.maas\.aliyuncs\.com\b/i.test(ws)
+                        ? ws.replace(/\.[a-z0-9-]+\.maas\.aliyuncs\.com\b/i, `.${nextReg}.maas.aliyuncs.com`)
+                        : ws;
+                      setChoosing(true);
+                      setJudge({
+                        dashscopeRegion: nextReg,
+                        dashscopeRegionExplicit: true,
+                        ...(updatedWs !== ws ? { dashscopeWorkspace: updatedWs } : {}),
+                      });
+                      invalidateTest();
+                    }}
                     className="w-full bg-wash border border-line rounded-md px-2 py-1 text-xs"
                     data-judge-dashscope-region
                   >
-                    <option value="cn">{t('judge.dashscopeRegionCn')}</option>
-                    <option value="intl">{t('judge.dashscopeRegionIntl')}</option>
+                    {DASHSCOPE_REGIONS.map((reg) => (
+                      <option key={reg} value={reg}>{t(`judge.dashscopeRegion.${reg}` as 'judge.dashscopeRegion.cn-beijing')}</option>
+                    ))}
                   </select>
                 </label>
                 {field(t('judge.key'), judgeCfg.dashscopeKey, (v) => setJudge({
@@ -139,8 +183,8 @@ export default function JudgeSettings() {
                   hint: dashscopeEnv && !judgeCfg.dashscopeKey.trim() ? t('judge.dashscopeEnvHint') : t('judge.dashscopeKeyHint'),
                   dataAttr: 'data-judge-dashscope-key',
                 })}
-                {field(t('judge.model'), judgeCfg.dashscopeModel ?? '', (v) => setJudge({ dashscopeModel: v }), {
-                  placeholder: 'qwen-plus',
+                {field(t('judge.model'), judgeCfg.dashscopeModel === 'qwen-plus' ? '' : (judgeCfg.dashscopeModel ?? ''), (v) => setJudge({ dashscopeModel: v }), {
+                  placeholder: 'decision-model',
                   hint: t('judge.dashscopeModelHint'),
                   list: 'dashscope-judge-models',
                   dataAttr: 'data-judge-dashscope-model',

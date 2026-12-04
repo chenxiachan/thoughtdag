@@ -10,8 +10,38 @@ import { JUDGE_LABELS, effectiveProvider, judgeConfigured, judgeTripped, hasEnvD
 // the runtime holding the current pick opens by itself; the others show their
 // name, count and a chevron. Which are open is remembered.
 const OPEN_RUNTIMES_KEY = 'thoughtdag.pickerOpenRuntimes';
+const RECENT_MODELS_KEY = 'thoughtdag.recentModels';
+const MAX_RECENT_MODELS = 3;
 const runtimeLabelOf = (id: string): string => { const rt = runtimeOf(id); if (rt) return AGENT_RUNTIMES[rt].label; if (id.startsWith('harness/')) return 'Harness'; return id.split('/')[0] || 'agent'; };
 const loadOpenRuntimes = (): Set<string> => { try { const v = JSON.parse(localStorage.getItem(OPEN_RUNTIMES_KEY) ?? '[]'); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); } };
+const loadRecentModels = (): string[] => { try { const v = JSON.parse(localStorage.getItem(RECENT_MODELS_KEY) ?? '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, MAX_RECENT_MODELS) : []; } catch { return []; } };
+
+const TIER_ORDER: Record<string, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+
+/** Group Antigravity models sharing a family prefix like `Gemini 4 Neon (High)`
+ *  into compact rows with inline tier pills so 20 variants don't flood the menu. */
+function groupAgyFamilies(list: ModelInfo[], runtimeLabel: string): { family: string; variants: { model: ModelInfo; tier: string }[] }[] {
+  const byFamily = new Map<string, { model: ModelInfo; tier: string }[]>();
+  const order: string[] = [];
+  for (const m of list) {
+    const clean = m.name.replace(` (${m.vendor ?? m.provider})`, '').replace(`${runtimeLabel} · `, '');
+    const match = clean.match(/^(.+?)\s*\(([^()]+)\)$/);
+    const family = match ? match[1].trim() : clean;
+    const tier = match ? match[2].trim() : '';
+    if (!byFamily.has(family)) {
+      byFamily.set(family, []);
+      order.push(family);
+    }
+    byFamily.get(family)!.push({ model: m, tier });
+  }
+  return order.map((family) => {
+    const variants = byFamily.get(family)!;
+    if (variants.length > 1 && variants.every((v) => v.tier.toLowerCase() in TIER_ORDER)) {
+      variants.sort((a, b) => (TIER_ORDER[a.tier.toLowerCase()] ?? 99) - (TIER_ORDER[b.tier.toLowerCase()] ?? 99));
+    }
+    return { family, variants };
+  });
+}
 import { refreshStoredProviders, pushProviders, storedProviders } from '../../lib/runtime-providers';
 import { IN_HARNESS } from '../../lib/embedded';
 import { apiVisionModels } from '../../lib/background-model';
@@ -43,6 +73,14 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   const [effortStepFor, setEffortStepFor] = useState<string | null>(null);
   const agentEffort = useUiStore((s) => s.agentEffort);
   const [openRuntimes, setOpenRuntimes] = useState<Set<string>>(loadOpenRuntimes);
+  const [recentIds, setRecentIds] = useState<string[]>(loadRecentModels);
+  const recordRecent = (id: string) => {
+    setRecentIds((prev) => {
+      const next = [id, ...prev.filter((x) => x !== id)].slice(0, MAX_RECENT_MODELS);
+      try { localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
   const toggleRuntime = (label: string) => setOpenRuntimes((prev) => { const next = new Set(prev); if (next.has(label)) next.delete(label); else next.add(label); try { localStorage.setItem(OPEN_RUNTIMES_KEY, JSON.stringify([...next])); } catch { /* per-session then */ } return next; });
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -105,6 +143,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   const pick = (id: string | null) => {
     if (nodeMode) onChange!(id ?? undefined);
     else setSelectedModel(id === data?.default ? null : id);
+    if (id) recordRecent(id);
     const m = id ? models.find((x) => x.id === id) : null;
     if (m && isAgentModel(m.id) && (m.efforts?.length ?? 0) > 0) { setEffortStepFor(m.id); return; }
     setOpen(false);
@@ -163,6 +202,28 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
             </button>
           )}
           {!nodeMode && <p className="text-2xs text-ink-faint uppercase tracking-wider font-medium px-3 pt-2 pb-0.5" data-picker-answer-header>{t('model.answerGroup')}</p>}
+          {models.length >= 6 && (() => {
+            const recentModels = recentIds
+              .map((rid) => models.find((m) => m.id === rid))
+              .filter((m): m is ModelInfo => !!m);
+            if (recentModels.length === 0) return null;
+            return (
+              <div className="border-b border-line/60 pb-1 mb-0.5" data-picker-recent>
+                <p className="text-2xs text-ink-faint uppercase tracking-wider font-medium px-3 pt-1.5 pb-0.5">{t('model.recentGroup')}</p>
+                {recentModels.map((m) => (
+                  <button
+                    key={`recent-${m.id}`}
+                    onClick={() => pick(m.id)}
+                    title={m.name}
+                    className={`w-full text-left px-3 py-1 text-xs flex items-center gap-2 transition-colors hover:bg-wash ${m.id === activeId ? 'text-accent font-medium' : 'text-ink'}`}
+                  >
+                    <span className="truncate flex-1">{m.name.replace(` (${m.provider})`, '')}</span>
+                    {m.id === activeId && <Check size={13} strokeWidth={2} className="shrink-0" />}
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
           {providers.map((provider) => (
             <div key={provider}>
               <p className="text-2xs text-ink-faint uppercase tracking-wider font-medium px-3 pt-2 pb-1 flex items-center gap-1.5" title={provider === AGENT_PROVIDER ? t('model.agentGroupHint') : undefined}>
@@ -216,7 +277,55 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
                         <span className="text-2xs text-ink-faint">{list.length}</span>
                         {!isOpen && current && <span className="text-2xs text-accent truncate ml-auto max-w-[55%]">{current.name.replace(`${label} · `, '')}</span>}
                       </button>
-                      {isOpen && list.map((m, i) => (
+                      {isOpen && (label === AGENT_RUNTIMES.agy.label
+                        ? groupAgyFamilies(list, label).map(({ family, variants }) => {
+                            if (variants.length === 1) {
+                              const m = variants[0].model;
+                              return (
+                                <div key={m.id}>
+                                  <button
+                                    onClick={() => pick(m.id)}
+                                    title={m.name}
+                                    className={`w-full text-left pl-8 pr-3 py-1.5 text-xs flex items-center gap-2 transition-colors hover:bg-wash ${m.id === activeId ? 'text-accent font-medium' : 'text-ink'}`}
+                                  >
+                                    <span className="flex-1 break-words leading-snug">{m.name.replace(` (${m.vendor ?? m.provider})`, '').replace(`${label} · `, '')}</span>
+                                    {m.vision && <span className="text-2xs text-ink-faint shrink-0">{t('model.vision')}</span>}
+                                    {m.id === activeId && <Check size={13} strokeWidth={2} className="shrink-0" />}
+                                  </button>
+                                </div>
+                              );
+                            }
+                            const hasActive = variants.some((v) => v.model.id === activeId);
+                            return (
+                              <div key={`agy-fam-${family}`} className="pl-8 pr-3 py-1.5 hover:bg-wash/60 transition-colors" data-agy-family={family}>
+                                <div className="flex items-center gap-2 mb-1">
+                                  <span className={`text-xs flex-1 truncate ${hasActive ? 'text-accent font-medium' : 'text-ink'}`}>{family}</span>
+                                  {variants.some((v) => v.model.vision) && <span className="text-2xs text-ink-faint shrink-0">{t('model.vision')}</span>}
+                                </div>
+                                <div className="flex flex-wrap gap-1">
+                                  {variants.map(({ model: m, tier }) => {
+                                    const selected = m.id === activeId;
+                                    return (
+                                      <button
+                                        key={m.id}
+                                        onClick={() => pick(m.id)}
+                                        title={m.name}
+                                        aria-label={m.name}
+                                        className={`px-2 py-0.5 rounded-md text-2xs transition-colors border ${
+                                          selected
+                                            ? 'bg-accent text-white border-accent font-medium'
+                                            : 'bg-wash text-ink-muted border-line hover:border-accent/50 hover:text-ink'
+                                        }`}
+                                      >
+                                        {tier || m.id}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })
+                        : list.map((m, i) => (
                         <div key={m.id}>
                           {/* a runtime serving models through several providers lists them under each provider (#97);
                               the runtime's order is kept within a provider */}
@@ -234,7 +343,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
                           </button>
                           {effortStepFor === m.id && <EffortStep model={m} onDone={() => { setEffortStepFor(null); setOpen(false); }} />}
                         </div>
-                      ))}
+                      )))}
                     </div>
                   );
                 }), ...missingRows, ...erroredRows];
