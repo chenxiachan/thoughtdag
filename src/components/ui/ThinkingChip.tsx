@@ -17,8 +17,9 @@ import { useT, fmt } from '../../i18n';
 // snapshot control like the search toggles: without a nodeId it writes that
 // model's own choice; with a nodeId it edits the node, whose re-asks keep it.
 // A model nobody has chosen for yet follows the mode declared in its settings.
-// Models with nothing to choose (an unknown id, or an agent's own effort)
-// show no chip — the model list is where capabilities are declared.
+// Models with nothing to choose (an agent's own effort, or an id nobody has
+// declared) show no chip — the model list is where capabilities are declared;
+// an unknown id the person DID declare keeps its chip, at the default they set.
 export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }: { nodeId?: string; modelHint?: string; iconOnly?: boolean; size?: number } = {}) {
   const t = useT();
   const selectedModel = useUiStore((s) => s.selectedModel);
@@ -41,8 +42,11 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
   const canOff = canDisableThinking(spec, transport);
 
   // Nothing to choose: an agent runtime has its own effort step, and a model
-  // nobody has declared (yet) must not get a menu of invented levels.
-  const nothingToChoose = !modelId || isAgentModel(modelId) || transport === 'anthropic' || (spec.levels.length === 0 && !canOff);
+  // nobody has declared (yet) must not get a menu of invented levels. A model
+  // the person did declare still shows its chip — "keep default" is a real
+  // choice they made, and the settings live in the model list.
+  const nothingToChoose = !modelId || isAgentModel(modelId) || transport === 'anthropic'
+    || (spec.levels.length === 0 && !canOff && spec.source !== 'user');
 
   const [open, setOpen] = useState<{ left: number; bottom: number } | null>(null);
   const root = useRef<HTMLDivElement>(null);
