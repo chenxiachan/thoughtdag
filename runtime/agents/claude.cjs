@@ -10,7 +10,6 @@
 // aliases; the shell only asks. Same event kinds as the other runtimes.
 'use strict';
 
-const { spawn, execFile } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -18,7 +17,7 @@ const { randomUUID } = require('node:crypto');
 const { snapshotDir, diffSnapshots } = require('./fs-diff.cjs');
 
 const fsp = fs.promises;
-const { locate, childEnv: envWith } = require('./where.cjs');
+const { locate, childEnv: envWith, spawnAgent, execAgentFile } = require('./where.cjs');
 const EXTRA_HOMES = [path.join(os.homedir(), '.claude', 'local')];   // the CLI's own install location, on top of the usual ones
 
 /** The claude binary and the directories walked to find it (see where.cjs). */
@@ -37,7 +36,7 @@ const childEnv = () => envWith(EXTRA_HOMES);
 let effortsPromise = null;
 function effortsOf(bin) {
   if (!effortsPromise) effortsPromise = new Promise((resolve) => {
-    execFile(bin, ['--help'], { env: childEnv(), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
+    execAgentFile(bin, ['--help'], { env: childEnv(), timeout: 8000, maxBuffer: 1 << 20 }, (_err, stdout) => {
       const help = String(stdout || '');
       const at = help.indexOf('--effort');
       if (at < 0) return resolve([]);
@@ -161,7 +160,7 @@ function createClaudeRuntime({ log } = {}) {
           // only a level the CLI itself lists; anything else means its default
           if (req.effort && (await effortsOf(b)).includes(req.effort)) args.push('--effort', req.effort);
           if (resumeId) { args.push('--resume', resumeId); if (req.forkEntryId) args.push('--resume-session-at', String(req.forkEntryId), '--fork-session'); }
-          const proc = spawn(b, args, { cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+          const proc = spawnAgent(b, args, { cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
           state.proc = proc;
           let buf = '';
           const finished = new Promise((resolve) => {

@@ -8,7 +8,6 @@
 // files, login and model list; the shell only asks.
 'use strict';
 
-const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -17,7 +16,7 @@ const { snapshotDir, diffSnapshots } = require('./fs-diff.cjs');
 
 const fsp = fs.promises;
 const RESPONSE_MS = 30 * 1000;
-const { locate, childEnv: envWith } = require('./where.cjs');
+const { locate, childEnv: envWith, spawnAgent } = require('./where.cjs');
 const EXTRA_HOMES = [path.join(os.homedir(), '.codex', 'bin')];
 
 /** The codex binary and the directories walked to find it (see where.cjs). */
@@ -95,7 +94,7 @@ function createCodexRuntime({ log } = {}) {
     if (proc && ready) return ready;
     const b = await bin();
     if (!b) throw new Error('codex is not installed (no `codex` on PATH or in the usual places)');
-    proc = spawn(b, ['app-server'], { env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    proc = spawnAgent(b, ['app-server'], { env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     buf = '';
     proc.stdout.on('data', (d) => {
       buf += d.toString();
