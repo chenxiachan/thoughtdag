@@ -269,7 +269,7 @@ export const zh: Record<keyof typeof en, string> = {
   'thinking.bodyTooLarge': '这些字段请控制在 4 KB 以内。',
   'thinking.needLevelBody': '声明强度档位时必须填写开启字段。',
   'thinking.needDefaultLevel': '请选择一个已声明的强度作为开启时的默认值。',
-  'thinking.needOffBody': '关闭模式需要填写关闭字段；否则请把模式留在“默认”。',
+  'thinking.needOffBody': '关闭模式需要填写关闭字段；否则请选“保持默认”。',
   'thinking.builtinLine': '内置：',
   'thinking.reset': '恢复内置',
   'thinking.save': '保存',

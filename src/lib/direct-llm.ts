@@ -123,7 +123,7 @@ async function streamOnePass(
   const openrouter = isOpenRouterURL(provider.baseURL);
   // Default keeps the gateway's reasoning stream on; an explicit choice owns
   // the field instead (`reasoning` on OpenRouter, the family's own spelling
-  // elsewhere — stricter endpoints never see a key they were not promised).
+  // elsewhere, so stricter endpoints never see a key they were not promised).
   const thinkFields = thinking
     ? thinkingBodyFields(thinking, openrouter)
     : (openrouter ? { reasoning: { enabled: true } } : {});
@@ -135,11 +135,12 @@ async function streamOnePass(
       'X-Title': 'ThoughtDAG',
     },
     body: JSON.stringify({
+      // first, so a declared field can never stand in for the call's own keys
+      ...thinkFields,
       model,
       stream: true,
       messages: body,
       stream_options: { include_usage: true },
-      ...thinkFields,
       // OpenRouter-only extensions; stricter endpoints reject unknown keys.
       // usage: detailed accounting (incl. cached_tokens) — chained follow-ups
       // share their upstream prefix, so provider prompt caches cut real cost.

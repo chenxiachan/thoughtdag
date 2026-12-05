@@ -205,10 +205,10 @@ for (const [pattern, label] of [['both', 'recorded before and after'], ['before'
 {
   const c = start([q('a', 'A', 'answer A')]);
   c.ops.both(() => c.mutate((ns) => [...ns, note('n1', 'the step to undo')]));
-  c.patch('a', { model: 'some-model', webSearch: true });
+  c.patch('a', { model: 'some-model', webSearch: true, thinking: { mode: 'level', level: 'high' } });
   c.s().undo();
   const a = c.s().nodes.find((n) => n.id === 'a');
-  check('switching a node\'s model or search adds no step and survives the undo', !c.s().nodes.some((n) => n.id === 'n1') && a.data.model === 'some-model' && a.data.webSearch === true);
+  check('switching a node\'s model, search or thinking adds no step and survives the undo', !c.s().nodes.some((n) => n.id === 'n1') && a.data.model === 'some-model' && a.data.webSearch === true && a.data.thinking?.level === 'high');
 }
 
 // ── a page fetched into a link card belongs to the step that made it ────

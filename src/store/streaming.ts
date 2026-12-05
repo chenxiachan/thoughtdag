@@ -397,7 +397,7 @@ export async function runNodeGeneration(
     const members = [...new Set((opts.sources ?? []).map((s) => s.nodeId).filter((id): id is string => !!id))];
     const commitDispatch = async (p: { messages: ContextMessage[]; images: ImageAttachment[]; model: string; toolPrefs: { web?: boolean; scholar?: boolean; mcp?: boolean }; thinking?: import('../lib/thinking').ThinkingWire; lane: string }) => {
       const imageDigests = await Promise.all(p.images.map(async (img) => ({ type: img.mimeType, sha: await sha256Hex(img.data) })));
-      const sha = await sha256Hex(canonicalStringify({ messages: p.messages, images: imageDigests, model: p.model, tools: { web: !!p.toolPrefs.web, scholar: !!p.toolPrefs.scholar, mcp: !!p.toolPrefs.mcp }, thinking: p.thinking ?? null }));
+      const sha = await sha256Hex(canonicalStringify({ messages: p.messages, images: imageDigests, model: p.model, tools: { web: !!p.toolPrefs.web, scholar: !!p.toolPrefs.scholar, mcp: !!p.toolPrefs.mcp }, ...(p.thinking ? { thinking: p.thinking } : {}) }));
       const shown = members.slice(0, 200);
       get().logEvent('commit', nodeId, {
         kind: 'request', sha: `sha256:${sha}`, n: p.messages.length, images: p.images.length, lane: p.lane, ...(p.model ? { model: p.model } : {}),

@@ -58,9 +58,7 @@ export interface ThinkingOverride {
 const THINKING_OFF = { thinking: { type: 'disabled' } };
 const CHAT_TEMPLATE_OFF = { chat_template_kwargs: { enable_thinking: false } };
 const EFFORT_NONE_OFF = { reasoning_effort: 'none' };
-const BUDGET_ZERO_OFF = { thinkingConfig: { thinkingBudget: 0 } };
 const EFFORT_LEVEL = { reasoning_effort: '{level}' };
-const THINKING_LEVEL = { thinkingConfig: { thinkingLevel: '{level}' } };
 
 const BUILTINS: {
   test: RegExp; levels: string[]; defaultLevel: string;
@@ -73,10 +71,20 @@ const BUILTINS: {
   { test: /(^|[/@])glm[-_.]?(\d|v)/i, levels: ['low', 'high', 'max'], defaultLevel: 'max', offBody: null, levelBody: EFFORT_LEVEL },
   // Qwen3 thinks by default; the chat template can disable it.
   { test: /(^|[/@])qwen[-_.]?3/i, levels: ['low', 'medium', 'xhigh'], defaultLevel: 'xhigh', offBody: CHAT_TEMPLATE_OFF, levelBody: EFFORT_LEVEL },
-  // GPT-5 / o-series: reasoning_effort, no separate switch.
-  { test: /(^|[/@])(gpt-5|o[1-9])(\b|[-_.])/i, levels: ['low', 'medium', 'high'], defaultLevel: 'medium', offBody: EFFORT_NONE_OFF, levelBody: EFFORT_LEVEL },
-  // Gemini exposes a thinking level (and a 0 budget that switches it off).
-  { test: /(^|[/@])gemini[-_.]?(2\.5|3)/i, levels: ['low', 'medium', 'high'], defaultLevel: 'high', offBody: BUDGET_ZERO_OFF, levelBody: THINKING_LEVEL },
+  // GPT-5.1 and later: reasoning_effort, and 'none' switches it off.
+  { test: /(^|[/@])gpt-5\.\d/i, levels: ['low', 'medium', 'high'], defaultLevel: 'medium', offBody: EFFORT_NONE_OFF, levelBody: EFFORT_LEVEL },
+  // GPT-5 and its mini/nano always reason ('none' is refused); 'minimal' is their lowest.
+  { test: /(^|[/@])gpt-5(\b|[-_])/i, levels: ['minimal', 'low', 'medium', 'high'], defaultLevel: 'medium', offBody: null, levelBody: EFFORT_LEVEL },
+  // The o-series always reasons.
+  { test: /(^|[/@])o[1-9](\b|[-_.])/i, levels: ['low', 'medium', 'high'], defaultLevel: 'medium', offBody: null, levelBody: EFFORT_LEVEL },
+  // Gemini 2.5 Flash thinks on a budget and can be switched off. The effort
+  // spelling is what Google's compatible endpoint takes; on the native lane
+  // the proxy hands it to the SDK, which turns it into a budget.
+  { test: /(^|[/@])gemini[-_.]?2\.5[-_.]?flash/i, levels: ['low', 'medium', 'high'], defaultLevel: 'medium', offBody: EFFORT_NONE_OFF, levelBody: EFFORT_LEVEL },
+  // Gemini 2.5 Pro always thinks.
+  { test: /(^|[/@])gemini[-_.]?2\.5/i, levels: ['low', 'medium', 'high'], defaultLevel: 'medium', offBody: null, levelBody: EFFORT_LEVEL },
+  // Gemini 3 always thinks; low and high are the levels every model of it takes.
+  { test: /(^|[/@])gemini[-_.]?3/i, levels: ['low', 'high'], defaultLevel: 'high', offBody: null, levelBody: EFFORT_LEVEL },
 ];
 
 const clone = (v: Record<string, unknown> | null): Record<string, unknown> | null =>
@@ -178,17 +186,26 @@ export function thinkingWire(resolved: ResolvedThinking, spec: ThinkingSpec, tra
   return Object.keys(body).length > 0 ? { mode: 'off', body } : undefined;
 }
 
-/** Raw chat-completions body fields for the browser-direct lane. OpenRouter
-    normalizes `reasoning`; the canonical effort spelling is translated for
-    it, while a body that already names `reasoning` is sent as written. */
+const OPENROUTER_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
+
+/** OpenRouter reads thinking from `reasoning` alone, whatever the model
+    behind it, so the choice is translated by its mode rather than by the
+    family's own fields (a DeepSeek or Qwen off switch means nothing there).
+    A body that already names `reasoning` is sent as written. Mirrored in
+    server.mjs and the Workers function. */
+export function openRouterReasoning(wire: ThinkingWire): { reasoning: Record<string, unknown> } {
+  const declared = wire.body.reasoning;
+  if (declared && typeof declared === 'object' && !Array.isArray(declared)) return { reasoning: declared as Record<string, unknown> };
+  if (wire.mode === 'off') return { reasoning: { effort: 'none' } };
+  const level = wire.level === 'max' ? 'xhigh' : wire.level;
+  return { reasoning: level && OPENROUTER_EFFORTS.has(level) ? { effort: level } : { enabled: true } };
+}
+
+/** Raw chat-completions body fields for the browser-direct lane: the body as
+    declared, or its OpenRouter translation. */
 export function thinkingBodyFields(wire: ThinkingWire | undefined, openrouter = false): Record<string, unknown> {
   if (!wire) return {};
-  if (!openrouter) return wire.body;
-  const b = wire.body;
-  if ('reasoning' in b) return b;
-  if (b.reasoning_effort === 'none') return { reasoning: { enabled: false } };
-  if (typeof b.reasoning_effort === 'string') return { reasoning: { effort: b.reasoning_effort } };
-  return b;
+  return openrouter ? openRouterReasoning(wire) : wire.body;
 }
 
 // ── The person's JSON, checked before it is stored ───────────────────────

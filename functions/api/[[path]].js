@@ -26,13 +26,12 @@ function providerEntries(providers) {
     const baseURL = String(p.baseURL ?? '').replace(/\/$/, '');
     if (!baseURL) continue;
     const name = String(p.name || 'Custom').slice(0, 40);
-    const make = createOpenAICompatible({
-      name: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-      apiKey: p.apiKey || 'none',
-      baseURL,
-    });
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const make = createOpenAICompatible({ name: slug, apiKey: p.apiKey || 'none', baseURL });
+    // the SDK reads provider options under the provider's own name, so an
+    // OpenRouter gateway named anything else still gets its reasoning stream
     const extra = isOpenRouter(baseURL)
-      ? { providerOptions: { openrouter: { reasoning: { enabled: true } } } }
+      ? { providerOptions: { [slug]: { reasoning: { enabled: true } } } }
       : {};
     const models = (Array.isArray(p.models) ? p.models : [])
       .map((m) => (typeof m === 'string' ? { id: m } : m))
@@ -47,7 +46,8 @@ function providerEntries(providers) {
         // browser-configured endpoints all speak the OpenAI-compatible
         // protocol; the slug is the providerOptions key the SDK reads
         transport: 'compat',
-        optionsKey: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        optionsKey: slug,
+        openrouter: isOpenRouter(baseURL),
         model: () => make(m.id), ...extra,
         // OpenRouter's :online variant makes the GATEWAY search the web —
         // same key, no extra configuration
@@ -286,24 +286,28 @@ function thinkingBody(raw) {
   return out;
 }
 
-// Mirror of server.mjs: the client sends the body fields its thinking choice
-// resolved to; a compatible provider takes them through the SDK's
-// provider-options key, which is spread into the request body.
+// Mirror of server.mjs (thinkingCall, compatible lanes only): the client
+// sends the body fields its thinking choice resolved to. OpenRouter reads
+// thinking from `reasoning` alone; any other endpoint gets the body as
+// written, with the effort passed as reasoningEffort because the SDK writes
+// reasoning_effort itself after spreading the options.
+const OPENROUTER_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
+function openRouterReasoning(thinking, body) {
+  if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) return { reasoning: body.reasoning };
+  if (thinking.mode === 'off') return { reasoning: { effort: 'none' } };
+  const level = thinking.level === 'max' ? 'xhigh' : thinking.level;
+  return { reasoning: OPENROUTER_EFFORTS.has(level) ? { effort: level } : { enabled: true } };
+}
 function thinkingProviderOptions(entry, thinking) {
   const base = entry.providerOptions;
   if (!thinking || !entry.optionsKey || !thinking.body) return base;
-  const key = entry.optionsKey;
   const body = thinkingBody(thinking.body);
   if (Object.keys(body).length === 0) return base;
-  const cur = base?.[key] ?? {};
-  const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
-  if (key === 'openrouter') {
-    if (body.reasoning) return add({ reasoning: body.reasoning });
-    if (body.reasoning_effort === 'none') return add({ reasoning: { enabled: false } });
-    if (typeof body.reasoning_effort === 'string') return add({ reasoning: { effort: body.reasoning_effort } });
-    return add(body);
-  }
-  return add(body);
+  const key = entry.optionsKey;
+  const add = (patch) => ({ ...base, [key]: { ...(base?.[key] ?? {}), ...patch } });
+  if (entry.openrouter) return add(openRouterReasoning(thinking, body));
+  const { reasoning_effort: effort, ...rest } = body;
+  return add(typeof effort === 'string' ? { ...rest, reasoningEffort: effort } : rest);
 }
 
 async function handleStream(body) {
@@ -311,7 +315,9 @@ async function handleStream(body) {
   const resolved = resolveModel(modelId, images && images.length > 0, providers);
   if (!resolved) return json({ error: 'No model configured. Add an API key first.' }, 503);
   const { entry, id: actualModelId, reroutedFrom } = resolved;
-  const providerOptions = thinkingProviderOptions(entry, thinking);
+  // a vision stand-in answers for another model: the thinking fields belong
+  // to the model that was asked (mirror of server.mjs)
+  const providerOptions = reroutedFrom ? entry.providerOptions : thinkingProviderOptions(entry, thinking);
 
   const enc = new TextEncoder();
   const stream = new ReadableStream({
@@ -514,7 +520,7 @@ async function handleStream(body) {
 }
 
 async function handleClaude(body) {
-  const { messages, model: modelId, images, providers, thinking } = body;
+  const { messages, model: modelId, images, providers } = body;
   const resolved = resolveModel(modelId, images && images.length > 0, providers);
   if (!resolved) return json({ error: 'No model configured. Add an API key first.' }, 503);
   const { entry, id: actualModelId } = resolved;
@@ -524,7 +530,7 @@ async function handleClaude(body) {
       model: entry.model(),
       system: prompt.system,
       messages: prompt.messages,
-      providerOptions: thinkingProviderOptions(entry, thinking),
+      providerOptions: entry.providerOptions,
     });
     // the model that answered: an id this proxy does not know falls back to its first model (as server.mjs reports it)
     return json({ text: result.text, model: actualModelId });

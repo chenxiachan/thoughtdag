@@ -47,9 +47,21 @@ eq(qwen.defaultLevel, 'xhigh', 'qwen default');
 eq(qwen.offBody, { chat_template_kwargs: { enable_thinking: false } }, 'qwen off body');
 
 const gpt = builtinThinkingSpec('gpt-5.1');
-eq(gpt.offBody, { reasoning_effort: 'none' }, 'gpt off body');
-const gemini = builtinThinkingSpec('gemini-2.5-pro');
-eq(gemini.levelBody, { thinkingConfig: { thinkingLevel: '{level}' } }, 'gemini level body');
+eq(gpt.offBody, { reasoning_effort: 'none' }, 'gpt-5.1 off body');
+// 'none' is a 400 on GPT-5 and its mini/nano, and on the o-series
+for (const id of ['gpt-5', 'gpt-5-mini', 'openai/gpt-5-nano', 'o3', 'o4-mini']) {
+  eq(builtinThinkingSpec(id).offBody, null, `${id} cannot be switched off`);
+}
+eq(builtinThinkingSpec('gpt-5-mini').levels, ['minimal', 'low', 'medium', 'high'], 'gpt-5-mini levels');
+eq(builtinThinkingSpec('gpt-5.2').offBody, { reasoning_effort: 'none' }, 'later 5.x can be switched off');
+// Gemini: one effort spelling (Google's compatible endpoint takes it; the
+// native lane hands it to the SDK, which makes 2.5 a budget and 3 a level)
+const gemini = builtinThinkingSpec('gemini-2.5-flash');
+eq(gemini.levelBody, { reasoning_effort: '{level}' }, 'gemini level body');
+eq(gemini.offBody, { reasoning_effort: 'none' }, 'gemini 2.5 flash can be switched off');
+eq(builtinThinkingSpec('gemini-2.5-pro').offBody, null, 'gemini 2.5 pro always thinks');
+eq(builtinThinkingSpec('google/gemini-3-pro-preview').levels, ['low', 'high'], 'gemini 3 levels');
+eq(builtinThinkingSpec('gemini-3-flash').offBody, null, 'gemini 3 always thinks');
 
 const unknown = builtinThinkingSpec('some-new-model');
 eq(unknown.levels, [], 'unknown model offers no invented levels');
@@ -87,7 +99,12 @@ eq(thinkingWire({ mode: 'level', level: 'high' }, nested, 'compat').body,
 eq(thinkingBodyFields({ mode: 'off', body: { thinking: { type: 'disabled' } } }), { thinking: { type: 'disabled' } }, 'direct: body as written');
 eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning_effort: 'high' } }), { reasoning_effort: 'high' }, 'direct: effort');
 eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning_effort: 'high' } }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter maps to reasoning.effort');
-eq(thinkingBodyFields({ mode: 'off', body: { reasoning_effort: 'none' } }, true), { reasoning: { enabled: false } }, 'direct OpenRouter off');
+eq(thinkingBodyFields({ mode: 'off', body: { reasoning_effort: 'none' } }, true), { reasoning: { effort: 'none' } }, 'direct OpenRouter off');
+// OpenRouter reads only `reasoning`: a family's own off switch becomes effort none there
+eq(thinkingBodyFields({ mode: 'off', body: { thinking: { type: 'disabled' } } }, true), { reasoning: { effort: 'none' } }, 'direct OpenRouter: DeepSeek off');
+eq(thinkingBodyFields({ mode: 'off', body: { chat_template_kwargs: { enable_thinking: false } } }, true), { reasoning: { effort: 'none' } }, 'direct OpenRouter: Qwen off');
+eq(thinkingBodyFields({ mode: 'level', level: 'max', body: { reasoning_effort: 'max' } }, true), { reasoning: { effort: 'xhigh' } }, 'direct OpenRouter: max is xhigh');
+eq(thinkingBodyFields({ mode: 'level', level: 'turbo', body: { x: 'turbo' } }, true), { reasoning: { enabled: true } }, 'direct OpenRouter: an unknown level keeps reasoning on');
 eq(thinkingBodyFields({ mode: 'level', level: 'high', body: { reasoning: { effort: 'high' } } }, true), { reasoning: { effort: 'high' } }, 'direct OpenRouter passthrough');
 
 // ── the person's JSON is checked, multi-line included ───────────────────
@@ -174,14 +191,16 @@ const ready = new Promise((resolve, reject) => {
 });
 
 const providers = [{ preset: 'custom', name: 'Test', baseURL, apiKey: 'test', models: [{ id: 'test-think' }] }];
-const ask = async (thinking) => {
+// a gateway is recognized as OpenRouter by its address, whatever it is named
+const orProviders = [{ preset: 'custom', name: 'My gateway', baseURL: `http://127.0.0.1:${fakePort}/openrouter.ai/v1`, apiKey: 'test', models: [{ id: 'test-think' }] }];
+const ask = async (thinking, provs = providers) => {
   seen.length = 0;
   const res = await fetch(`http://127.0.0.1:${port}/api/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       messages: [{ role: 'user', content: 'hi' }],
-      model: 'test-think', providers, thinking,
+      model: 'test-think', providers: provs, thinking,
       webSearch: false, scholarSearch: false, mcpTools: false,
     }),
   });
@@ -223,6 +242,16 @@ try {
   assert.equal(filtered.stream, true, 'stream is not overridable');
   assert.equal(Object.prototype.hasOwnProperty.call(filtered, '__proto__'), false, 'prototype key is dropped');
   assert.equal(Object.prototype.hasOwnProperty.call(filtered.thinking, '__proto__'), false, 'nested prototype key is dropped');
+
+  // OpenRouter: the choice goes in `reasoning`, replacing the default reasoning.enabled
+  const orDefault = await ask(undefined, orProviders);
+  assert.deepEqual(orDefault.reasoning, { enabled: true }, 'OpenRouter default keeps reasoning on');
+  const orOff = await ask({ mode: 'off', body: { thinking: { type: 'disabled' } } }, orProviders);
+  assert.deepEqual(orOff.reasoning, { effort: 'none' }, 'OpenRouter off is effort none');
+  assert.equal(orOff.thinking, undefined, 'OpenRouter gets no family off switch');
+  const orLevel = await ask({ mode: 'level', level: 'max', body: { reasoning_effort: 'max' } }, orProviders);
+  assert.deepEqual(orLevel.reasoning, { effort: 'xhigh' }, 'OpenRouter level is reasoning.effort');
+  assert.equal(orLevel.reasoning_effort, undefined, 'OpenRouter gets no reasoning_effort');
 
   // the capability report must let the picker know the transport
   const models = await (await fetch(`http://127.0.0.1:${port}/api/runtime-providers`, {

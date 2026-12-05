@@ -169,6 +169,7 @@ if (process.env.OPENROUTER_API_KEY) {
     vision: false,
     transport: 'compat',
     optionsKey: 'openrouter',
+    openrouter: true,
     providerOptions: { openrouter: { reasoning: { enabled: true } } },
   });
   void applyOpenRouterVision();
@@ -250,42 +251,51 @@ function thinkingBody(raw) {
 
 // ── Thinking mode ────────────────────────────────────────────────
 // The client resolved the ask's thinking choice against this model's declared
-// capabilities and sends the body fields to add — whatever JSON the person
-// wrote for that model, {level} already filled in. Compatible endpoints get
-// it on their provider-options key, which the SDK spreads into the request
-// body (an unknown key is ignored upstream, never fatal). The native
-// providers take their documented option name instead, picked out of the same
-// body; Anthropic's budget is not adjustable here.
-function thinkingProviderOptions(entry, thinking) {
-  const base = entry.providerOptions;
-  if (!thinking || !entry.optionsKey || !thinking.body) return base;
-  const key = entry.optionsKey;
+// capabilities and sends the body fields to add: whatever JSON the person
+// wrote for that model, {level} already filled in. Returns what a streamText
+// call spreads in: the provider options, and on a native Gemini lane the
+// SDK's own `reasoning` option.
+const OPENROUTER_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
+// OpenRouter reads thinking from `reasoning` alone, whatever the model behind
+// it, so the choice is translated by its mode (mirror of src/lib/thinking.ts).
+function openRouterReasoning(thinking, body) {
+  if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) return { reasoning: body.reasoning };
+  if (thinking.mode === 'off') return { reasoning: { effort: 'none' } };
+  const level = thinking.level === 'max' ? 'xhigh' : thinking.level;
+  return { reasoning: OPENROUTER_EFFORTS.has(level) ? { effort: level } : { enabled: true } };
+}
+function thinkingCall(entry, thinking) {
+  const plain = { providerOptions: entry.providerOptions };
+  if (!thinking || !entry.optionsKey || !thinking.body) return plain;
   const body = thinkingBody(thinking.body);
-  if (Object.keys(body).length === 0) return base;
-  const cur = base?.[key] ?? {};
-  const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
-  // OpenRouter normalizes `reasoning`; the canonical effort spelling is
-  // translated for it, a body that already names `reasoning` passes through.
-  if (key === 'openrouter') {
-    if (body.reasoning) return add({ reasoning: body.reasoning });
-    if (body.reasoning_effort === 'none') return add({ reasoning: { enabled: false } });
-    if (typeof body.reasoning_effort === 'string') return add({ reasoning: { effort: body.reasoning_effort } });
-    return add(body);
+  if (Object.keys(body).length === 0) return plain;
+  const key = entry.optionsKey;
+  const add = (patch) => ({ providerOptions: { ...entry.providerOptions, [key]: { ...(entry.providerOptions?.[key] ?? {}), ...patch } } });
+  if (entry.openrouter) return add(openRouterReasoning(thinking, body));
+  const effort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined;
+  switch (entry.transport) {
+    case 'anthropic': return plain; // budget semantics, not levels
+    case 'openai': return effort ? add({ reasoningEffort: effort }) : plain;
+    case 'deepseek': {
+      const patch = {};
+      if ('thinking' in body) patch.thinking = body.thinking;
+      if (effort) patch.reasoningEffort = effort;
+      return Object.keys(patch).length > 0 ? add(patch) : plain;
+    }
+    case 'google':
+      // a declared thinkingConfig goes as written; the effort spelling goes
+      // to the SDK, which makes it a budget on 2.5 and a level on 3
+      if ('thinkingConfig' in body) return add({ thinkingConfig: body.thinkingConfig });
+      return effort ? { ...plain, reasoning: effort } : plain;
+    default: {
+      // A compatible endpoint gets the body as written, except the effort:
+      // the SDK writes reasoning_effort itself, from reasoningEffort, after
+      // spreading these options, so the snake_case key would be overwritten
+      // with nothing.
+      const { reasoning_effort: _effort, ...rest } = body;
+      return add(effort ? { ...rest, reasoningEffort: effort } : rest);
+    }
   }
-  if (entry.transport === 'anthropic') return base; // budget semantics, not levels
-  if (entry.transport === 'openai') {
-    return 'reasoning_effort' in body ? add({ reasoningEffort: body.reasoning_effort }) : base;
-  }
-  if (entry.transport === 'deepseek') {
-    const patch = {};
-    if ('thinking' in body) patch.thinking = body.thinking;
-    if ('reasoning_effort' in body) patch.reasoningEffort = body.reasoning_effort;
-    return Object.keys(patch).length > 0 ? add(patch) : base;
-  }
-  if (entry.transport === 'google') {
-    return 'thinkingConfig' in body ? add({ thinkingConfig: body.thinkingConfig }) : base;
-  }
-  return add(body);
 }
 
 // Convert our wire format ({role, content}[] + images[]) to AI SDK inputs.
@@ -961,13 +971,12 @@ function providerEntries(providers) {
     const baseURL = String(p.baseURL ?? '').replace(/\/$/, '');
     if (!baseURL) continue;
     const name = String(p.name || 'Custom').slice(0, 40);
-    const make = createOpenAICompatible({
-      name: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-      apiKey: p.apiKey || 'none',
-      baseURL,
-    });
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const make = createOpenAICompatible({ name: slug, apiKey: p.apiKey || 'none', baseURL });
+    // the SDK reads provider options under the provider's own name, so an
+    // OpenRouter gateway named anything else still gets its reasoning stream
     const extra = isOpenRouter(baseURL)
-      ? { providerOptions: { openrouter: { reasoning: { enabled: true } } } }
+      ? { providerOptions: { [slug]: { reasoning: { enabled: true } } } }
       : {};
     const models = (Array.isArray(p.models) ? p.models : [])
       .map((m) => (typeof m === 'string' ? { id: m } : m))
@@ -984,7 +993,8 @@ function providerEntries(providers) {
         // every browser-configured endpoint speaks the OpenAI-compatible
         // protocol; the slug is also the providerOptions key the SDK reads
         transport: 'compat',
-        optionsKey: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        optionsKey: slug,
+        openrouter: isOpenRouter(baseURL),
         model: () => make(m.id), ...extra,
         ...(isOpenRouter(baseURL) ? { online: () => make(`${m.id}:online`) } : {}),
       };
@@ -1129,7 +1139,7 @@ app.post('/api/stream', async (req, res) => {
   // A vision stand-in answers differently from the model that was asked, so
   // its provider options stay untouched (the dialect belongs to the asked
   // model, not to whoever reads the images).
-  const providerOptions = reroutedFrom ? entry.providerOptions : thinkingProviderOptions(entry, thinking);
+  const think = reroutedFrom ? { providerOptions: entry.providerOptions } : thinkingCall(entry, thinking);
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -1193,7 +1203,7 @@ app.post('/api/stream', async (req, res) => {
       model: gatewayOnline ? entry.online() : entry.model(),
       system: prompt.system,
       messages: prompt.messages,
-      providerOptions,
+      ...think,
       tools,
       experimental_transform: smoothStream({ chunking: /[\u3040-\u30ff\u4e00-\u9fff]|\S+\s+/ }),
       stopWhen: stepCountIs(5),
@@ -1271,7 +1281,7 @@ app.post('/api/stream', async (req, res) => {
     if (gatewayOnline && emittedChars === 0) {
       const retry = streamText({
         model: entry.model(), system: prompt.system, messages: prompt.messages,
-        providerOptions,
+        ...think,
       });
       for await (const part of retry.fullStream) {
         if (part.type === 'text-delta') { emittedChars += part.text.length; res.write(`data: ${JSON.stringify({ text: part.text })}\n\n`); }
@@ -1303,7 +1313,7 @@ app.post('/api/stream', async (req, res) => {
               'Analyze rather than list; cite sources inline as [n] using the numbers above; if the results are not relevant, say so and answer from your own knowledge.',
           },
         ],
-        providerOptions,
+        ...think,
       });
       for await (const part of synth.fullStream) {
         if (part.type === 'text-delta') res.write(`data: ${JSON.stringify({ text: part.text })}\n\n`);
@@ -1342,7 +1352,7 @@ app.post('/api/stream', async (req, res) => {
             model: original.entry.model(),
             system: plainPrompt.system,
             messages: plainPrompt.messages,
-            providerOptions: thinkingProviderOptions(original.entry, thinking),
+            ...thinkingCall(original.entry, thinking),
           });
           for await (const part of rescue.fullStream) {
             if (part.type === 'text-delta') res.write(`data: ${JSON.stringify({ text: part.text })}\n\n`);

@@ -269,7 +269,7 @@ export const en = {
   'thinking.bodyTooLarge': 'Keep these fields under 4 KB.',
   'thinking.needLevelBody': 'Turn-on fields are required to declare levels.',
   'thinking.needDefaultLevel': 'Choose one of the declared levels to turn on with.',
-  'thinking.needOffBody': 'Off needs fields added when off; leave the mode at Default otherwise.',
+  'thinking.needOffBody': 'Off needs fields added when off; choose Keep default otherwise.',
   'thinking.builtinLine': 'Built-in:',
   'thinking.reset': 'Reset to built-in',
   'thinking.save': 'Save',

@@ -15,6 +15,7 @@ import { judgeConfigured } from '../../lib/judge';
 import { apiVisionModels } from '../../lib/background-model';
 import { thinkingSpec, defaultThinkingChoice, type ThinkingMode } from '../../lib/thinking';
 import { thinkingTone } from '../../lib/thinking-tone';
+import { IN_HARNESS } from '../../lib/embedded';
 
 // The model-interface manager: one door for every way in. Presets carry a
 // baseURL and a key page; the model list is always fetched live from the
@@ -430,14 +431,17 @@ export default function ApiKeyModal() {
                           <Camera size={11} strokeWidth={1.75} />
                         </button>
                       )}
-                      <button
-                        onClick={(e) => { e.preventDefault(); e.stopPropagation(); openThinkingSettings(m.id); }}
-                        title={`${t('thinking.pickerRow')} · ${thinkingLabel(m.id)}`}
-                        className={`flex items-center gap-0.5 text-2xs px-1.5 py-0.5 rounded-full transition-colors ${thinkingTone(thinkingMode(m.id))}`}
-                        data-model-thinking={m.id}
-                      >
-                        <Brain size={11} strokeWidth={1.75} />
-                      </button>
+                      {/* the Harness plugin's model lane does not carry the choice yet */}
+                      {!IN_HARNESS && (
+                        <button
+                          onClick={(e) => { e.preventDefault(); e.stopPropagation(); openThinkingSettings(m.id); }}
+                          title={`${t('thinking.pickerRow')} · ${thinkingLabel(m.id)}`}
+                          className={`flex items-center gap-0.5 text-2xs px-1.5 py-0.5 rounded-full transition-colors ${thinkingTone(thinkingMode(m.id))}`}
+                          data-model-thinking={m.id}
+                        >
+                          <Brain size={11} strokeWidth={1.75} />
+                        </button>
+                      )}
                     </label>
                   ))}
                 </div>
