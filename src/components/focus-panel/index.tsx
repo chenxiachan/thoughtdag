@@ -1,11 +1,14 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useStore } from '../../store';
 import { useUiStore } from '../../lib/ui-store';
+import { scrollKey } from '../../lib/scroll-memory';
+import { useScrollMemory } from '../../lib/use-scroll-memory';
 import { partitionContext } from '../../lib/graph';
 import { buildContext, resolveRoleFor } from '../../store/context-builder';
+import { agentPointerInfo, isAgentModel } from '../../lib/agents/agent-runtime';
 import { PANEL_WIDTH_KEY, PANEL_MIN_WIDTH, PANEL_DEFAULT_WIDTH, PANEL_INSET } from '../../lib/constants';
-import { awaitingInput } from '../../utils';
+import { awaitingInput, countTokens } from '../../utils';
 import { useT } from '../../i18n';
 import { isViewerMode } from '../../lib/viewer';
 import RoleLine from './RoleLine';
@@ -43,6 +46,7 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
   const setPanelWidth = useUiStore((s) => s.setPanelWidth);
   // the recall switch's current default, for a node asked before it existed
   const recallEnabled = useUiStore((s) => s.recallEnabled);
+  const globalModel = useUiStore((s) => s.selectedModel);
   const [resizing, setResizing] = useState(false);
 
   const onResizePointerDown = (e: React.PointerEvent) => {
@@ -77,6 +81,13 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
   }
 
   const node = nodes.find((n) => n.id === selectedNodeId);
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const pauseMainScrollSave = !!(node?.data.isLoading || node?.data.isEditing || node?.data.isEditingResponse);
+  useScrollMemory(
+    mainScrollRef,
+    selectedNodeId && node ? scrollKey.panelMain(selectedNodeId) : null,
+    { active: !!node, pauseSave: pauseMainScrollSave, restoreTrigger: pauseMainScrollSave },
+  );
 
   if (!node) {
     return null;
@@ -98,8 +109,22 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
   // Layered context view — same partition the prompt builder uses, so the
   // tree the user reads and the prompt the model reads never drift apart.
   const partition = partitionContext(selectedNodeId!, nodes, edges);
-  const { layerTokens } = buildContext(selectedNodeId!, nodes, edges);
-  const totalContextTokens = layerTokens.material + layerTokens.reference + layerTokens.chain;
+  const { messages: ctxMessages, layerTokens } = buildContext(selectedNodeId!, nodes, edges);
+  const currentGeneratedBy = data.generatedBy?.[data.responseIndex] ?? undefined;
+  const isAgentContext = isAgentModel(data.model || currentGeneratedBy || globalModel);
+  let pointerCount = 0;
+  let omittedPointerTokens = 0;
+  if (isAgentContext) {
+    for (const m of ctxMessages) {
+      if (m.role !== 'user') continue;
+      const ptr = agentPointerInfo(m.content);
+      if (ptr) {
+        pointerCount += 1;
+        omittedPointerTokens += Math.max(0, countTokens(m.content) - 28);
+      }
+    }
+  }
+  const totalContextTokens = Math.max(0, layerTokens.material - omittedPointerTokens) + layerTokens.reference + layerTokens.chain;
   const highlightedTexts = new Set(data.highlights.map((h) => h.text));
 
   return (
@@ -141,7 +166,11 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
       )}
 
       {/* Scrollable content: one card per section */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5">
+      <div
+        key={`panel-main-${selectedNodeId}`}
+        ref={mainScrollRef}
+        className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5"
+      >
         <AgentSessionLine data={data} />
         <HandoffLine nodeId={selectedNodeId!} data={data} />
         <QuestionSection
@@ -192,6 +221,8 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
           key={`c-${selectedNodeId}`}
           partition={partition}
           totalContextTokens={totalContextTokens}
+          isAgentContext={isAgentContext}
+          pointerCount={pointerCount}
           onFocusNode={onFocusNode}
         />
       </div>

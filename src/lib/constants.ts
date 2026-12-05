@@ -23,6 +23,10 @@ export const LAYOUT_H_GAP = 64;
 // into by hand; a third more air (2026-09) so the map-zoom plaques, which
 // outgrow the work card, meet their neighbours less often.
 export const LAYOUT_V_GAP = 96;
+export const LAYOUT_V_PAD = 24;
+
+// Question markdown box and inline editor cap (matching .question-md max-h-[180px]).
+export const QUESTION_MAX_HEIGHT = 180;
 
 // Collapsed node card height, used by layout estimation and collapse shifting.
 export const COLLAPSED_NODE_HEIGHT = 80;

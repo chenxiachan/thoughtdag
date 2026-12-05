@@ -64,7 +64,7 @@ export interface Highlight {
 
 /** A web source the model consulted while generating a response. */
 /** The agent runtimes the desktop shell can run a turn on. */
-export type AgentRuntime = 'pi' | 'codex' | 'claude-code';
+export type AgentRuntime = 'pi' | 'codex' | 'claude-code' | 'agy';
 
 /** An agent runtime asking the person whether one action may proceed —
     shown on the node while the turn waits. */
@@ -194,6 +194,7 @@ export interface AgentTraceEntry {
   name: string;
   query: string;
   status: 'running' | 'ok' | 'error';
+  error?: string;
   startedAt: string;
   endedAt?: string;
 }
@@ -230,6 +231,7 @@ export interface ThoughtData extends Record<string, unknown> {
   isEditingResponse: boolean;
   isLoading: boolean;
   generationFailed?: boolean; // set on LLM failure; cleared on retry/success (persisted so Retry survives refresh)
+  generationError?: string; // concise error reason shown on the failure banner; cleared on retry/success
   references?: Reference[]; // web sources cited by the current response ([n] markers)
   model?: string; // per-node LLM override; undefined = follow the global picker
   webSearch?: boolean; // may this node's generation use web search? (snapshotted at ask time; undefined = legacy, follow global)

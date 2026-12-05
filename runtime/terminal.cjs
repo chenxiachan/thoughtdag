@@ -18,6 +18,7 @@ const PROGRAMS = {
   'claude-code': (id) => `claude --resume ${shq(id)}`,
   codex: (id) => `codex resume ${shq(id)}`,
   pi: (id) => `pi --session ${shq(id)}`,
+  agy: (id) => `agy --conversation ${shq(id)}`,
 };
 
 const run = (bin, args) => new Promise((resolve) => {

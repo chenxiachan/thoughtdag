@@ -1,7 +1,8 @@
 import type { StateCreator } from 'zustand';
 import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId } from '../../utils';
-import { placeNewNodes } from '../../lib/layout';
+import { placeNewNodes, deleteCachedWorkHeights } from '../../lib/layout';
+import { clearNodesScrollOffsets } from '../../lib/scroll-memory';
 import { getDescendantIds, selectionSinks, walkUpAncestors } from '../../lib/graph';
 import { COLORS } from '../../lib/constants';
 import type { ContextMessage, ImageAttachment } from '../../lib/api';
@@ -603,6 +604,14 @@ ${intent.trim()}` : ''}` },
             markerEnd: { type: 'arrowclosed' as const, color: COLORS.accent, width: 18, height: 18 },
             data: {},
           }));
+          for (const rid of allRemove) {
+            const controller = activeAbortControllers.get(rid);
+            if (!controller) continue;
+            controller.abort();
+            activeAbortControllers.delete(rid);
+          }
+          deleteCachedWorkHeights(allRemove);
+          clearNodesScrollOffsets(allRemove);
           set((state) => ({
             nodes: state.nodes.filter((n) => !allRemove.has(n.id)),
             edges: [
@@ -610,6 +619,7 @@ ${intent.trim()}` : ''}` },
               ...rewired,
             ],
           }));
+          void import('../../lib/atlas/canonical').then((m) => m.unsubscribeOrphanedSessions());
         }
       },
     });

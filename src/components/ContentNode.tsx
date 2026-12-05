@@ -12,6 +12,8 @@ import { Markdown } from './Markdown';
 import ZoomText from './ZoomText';
 import { useLocalLadder } from '../lib/local-ladder-cache';
 import { usePlaqueClip } from '../lib/use-plaque-clip';
+import { scrollKey } from '../lib/scroll-memory';
+import { useScrollMemory } from '../lib/use-scroll-memory';
 import { countTokens } from '../utils';
 import { useT, fmt } from '../i18n';
 import { isViewerMode } from '../lib/viewer';
@@ -123,6 +125,12 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
   const ladder = useLocalLadder(zoomedOut && !glyphTier && !!contentBody, id, contentTitle || data.question, contentBody, null, null);
   const plaqueLine = useRef<HTMLDivElement>(null);
   usePlaqueClip(plaqueLine, zoomedOut && !glyphTier && !!ladder, 0, ladder);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const linkPreviewRef = useRef<HTMLDivElement>(null);
+  const bodyActive = !glyphTier && !(zoomedOut && !!ladder) && !(kind === 'note' && editing);
+  const linkPreviewActive = bodyActive && kind === 'link' && !linkLoading && !!data.question;
+  useScrollMemory(bodyRef, scrollKey.contentBody(id), { active: bodyActive });
+  useScrollMemory(linkPreviewRef, scrollKey.contentLink(id), { active: linkPreviewActive });
 
   if (glyphTier) {
     // Glyph tier: material collapses to its own icon — a note, a document,
@@ -143,7 +151,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
         }`}>
           {kind === 'note' ? <StickyNote size={60} strokeWidth={2} /> : kind === 'link' ? <Link2 size={60} strokeWidth={2} /> : <FileText size={60} strokeWidth={2} />}
         </span>
-        <Handle type="source" position={Position.Bottom} id="continue" className="!bg-ink-faint !border-2 !border-white tdag-handle !w-6 !h-6 tdag-handle-lg" style={{ left: '50%' }} />
+        <Handle type="source" position={Position.Bottom} id="continue" className="!bg-transparent !border-0 !w-6 !h-6 tdag-handle tdag-handle-lg tdag-handle-glyph" style={{ left: '50%', top: 'calc(50% + 56px)', bottom: 'auto' }} />
         {/* reader-grown branches leave through this handle — without it,
             React Flow drops those edges entirely at glyph zoom */}
         <Handle type="source" position={Position.Right} id="branch" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%', left: 'calc(50% + 56px)', right: 'auto' }} />
@@ -253,7 +261,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
           height (a long note would otherwise cover the cards below it once
           the canvas zooms in); when the card is resized the body becomes the
           scroll region (wheel scrolls text, not zoom) */}
-      <div className="px-4 py-3 nodrag flex-1 min-h-0 overflow-y-auto nowheel" style={kind === 'note' && !resized ? { maxHeight: NOTE_BODY_MAX } : undefined} data-content-body>
+      <div ref={bodyRef} className="px-4 py-3 nodrag flex-1 min-h-0 overflow-y-auto nowheel" style={kind === 'note' && !resized ? { maxHeight: NOTE_BODY_MAX } : undefined} data-content-body>
         {/* a quote from the why layer says where it came from, above its text */}
         {kind === 'note' && data.recallSource && (
           <div className="text-2xs text-ink-faint font-mono truncate mb-1.5" title={data.recallSource.file} data-recall-source>
@@ -304,7 +312,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
                 </button>
               )}
               {data.question && (
-                <div className="text-xs text-ink-muted leading-relaxed max-h-[200px] overflow-y-auto nopan nowheel whitespace-pre-wrap">
+                <div ref={linkPreviewRef} className="text-xs text-ink-muted leading-relaxed max-h-[200px] overflow-y-auto nopan nowheel whitespace-pre-wrap">
                   {data.question.slice(0, 1200)}{data.question.length > 1200 ? '…' : ''}
                 </div>
               )}

@@ -55,18 +55,18 @@ export const createHighlightSlice: StateCreator<StoreState, [], [], HighlightSli
     }));
   },
 
-  setSummary: (nodeId: string, summary: string, forResponse: string, type?: string, topic?: string, confidence?: number, conclusive?: number) => {
+  setSummary: (nodeId: string, summary: string | undefined, forResponse: string, type?: string, topic?: string, confidence?: number, conclusive?: number) => {
     set((state) => ({
       nodes: state.nodes.map((n) => {
         if (n.id !== nodeId) return n;
         const idx = n.data.responses.indexOf(forResponse);
         if (idx === -1) return n; // the version was edited/deleted meanwhile
-        const summaries = [...(n.data.summaries ?? [])];
-        summaries[idx] = summary;
+        const summaries = summary !== undefined ? [...(n.data.summaries ?? [])] : n.data.summaries;
+        if (summary !== undefined && summaries) summaries[idx] = summary;
         const summaryTypes = [...(n.data.summaryTypes ?? [])];
         summaryTypes[idx] = type ?? 'insight';
-        const summaryTopics = [...(n.data.summaryTopics ?? [])];
-        summaryTopics[idx] = topic;
+        const summaryTopics = topic !== undefined ? [...(n.data.summaryTopics ?? [])] : n.data.summaryTopics;
+        if (topic !== undefined && summaryTopics) summaryTopics[idx] = topic;
         const summaryTypeConfidences = [...(n.data.summaryTypeConfidences ?? [])];
         summaryTypeConfidences[idx] = confidence;
         const summaryConclusiveness = [...(n.data.summaryConclusiveness ?? [])];

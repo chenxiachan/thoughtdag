@@ -4,6 +4,7 @@ import { useT, type MessageKey as TKey } from '../../i18n';
 import { useUiStore } from '../../lib/ui-store';
 import { useProjects } from '../../store/projects';
 import { isAgentModel, runtimeOf, setGuardMode, allowLocation } from '../../lib/agents/agent-runtime';
+import { useAgentsReady } from '../../lib/use-models';
 import { isHarnessAgentModel } from '../../lib/atlas/dsh-bridge';
 import { IN_HARNESS } from '../../lib/embedded';
 import { API_BASE } from '../../lib/constants';
@@ -16,13 +17,13 @@ import type { AgentPermissionMode } from '../../types';
 // that is picked. Questions the agent puts to the person are not affected:
 // they always reach the node.
 
-type Lane = 'claude-code' | 'codex' | 'pi' | 'harness';
+type Lane = 'claude-code' | 'codex' | 'pi' | 'agy' | 'harness';
 
 const ASK_HINT: Record<Lane, TKey> = {
-  'claude-code': 'agent.permAskClaude', codex: 'agent.permAskCodex', pi: 'agent.permAskPi', harness: 'agent.permAskHarness',
+  'claude-code': 'agent.permAskClaude', codex: 'agent.permAskCodex', pi: 'agent.permAskPi', agy: 'agent.permAskAgy', harness: 'agent.permAskHarness',
 };
 const AUTO_HINT: Record<Lane, TKey> = {
-  'claude-code': 'agent.permAutoClaude', codex: 'agent.permAutoCodex', pi: 'agent.permAutoNone', harness: 'agent.permAutoHarness',
+  'claude-code': 'agent.permAutoClaude', codex: 'agent.permAutoCodex', pi: 'agent.permAutoNone', agy: 'agent.permAutoAgy', harness: 'agent.permAutoHarness',
 };
 const ICON = { ask: ShieldCheck, auto: ShieldEllipsis, allow: ShieldOff } as const;
 const LABEL: Record<AgentPermissionMode, TKey> = { ask: 'agent.permAsk', auto: 'agent.permAuto', allow: 'agent.permAllow' };
@@ -36,8 +37,9 @@ export default function AgentPermissionChip() {
   // inside the harness: whether its Auto review is installed (null = not asked yet)
   const [hostAuto, setHostAuto] = useState<boolean | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const agentsReady = useAgentsReady();
   const harness = IN_HARNESS && !!window.desktopSessions && isHarnessAgentModel(selectedModel);
-  const visible = !!window.desktopAgents && (isAgentModel(selectedModel) || harness);
+  const visible = agentsReady && (isAgentModel(selectedModel) || harness);
   const lane: Lane = harness ? 'harness' : (runtimeOf(selectedModel) ?? 'pi');
 
   useEffect(() => {

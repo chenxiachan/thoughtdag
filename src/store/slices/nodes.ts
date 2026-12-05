@@ -1,8 +1,18 @@
 import type { StateCreator } from 'zustand';
 import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId, countTokens } from '../../utils';
-import { COLORS } from '../../lib/constants';
-import { healLegacyNoteEdges, autoLayout, placeNewNodes, estimateNodeHeight, nodeHeight } from '../../lib/layout';
+import { COLORS, COLLAPSED_LAYOUT_HEIGHT, NODE_CSS_WIDTH } from '../../lib/constants';
+import {
+  healLegacyNoteEdges,
+  autoLayout,
+  placeNewNodes,
+  nodeHeight,
+  workHeightSignature,
+  saveExpandedHeight,
+  consumeExpandedHeight,
+  deleteCachedWorkHeights,
+} from '../../lib/layout';
+import { clearNodesScrollOffsets, shiftVersionScrollOffsets } from '../../lib/scroll-memory';
 import { getDescendantIds, walkUpAncestors } from '../../lib/graph';
 import { referenceBlockContent, upstreamFingerprint, buildContext } from '../context-builder';
 import { pruneHighlights } from '../../lib/highlight-match';
@@ -43,6 +53,8 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     const descendants = getDescendantIds(nodeId, edges);
     const removeIds = new Set([nodeId, ...descendants]);
     abortGenerations(removeIds);
+    deleteCachedWorkHeights(removeIds);
+    clearNodesScrollOffsets(removeIds);
     set((state) => ({
       nodes: state.nodes.filter((n) => !removeIds.has(n.id)),
       edges: state.edges.filter((e) => !removeIds.has(e.source) && !removeIds.has(e.target)),
@@ -101,10 +113,23 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     // folding moves everything below it: one step of its own
     get().pushHistory();
 
-    // Current height is measured; the post-toggle height must be estimated
+    // Collapse saves pre-collapse work height; expand restores it (falling back
+    // to nodeHeight/estimate) and clamps delta direction so children never drift
+    // the wrong way.
+    const collapsing = !node.data.isCollapsed;
+    const sig = workHeightSignature(node.data);
     const oldHeight = nodeHeight(node);
-    const newHeight = estimateNodeHeight({ ...node, data: { ...node.data, isCollapsed: !node.data.isCollapsed } });
-    const delta = newHeight - oldHeight;
+    let newHeight: number;
+    if (collapsing) {
+      saveExpandedHeight(nodeId, sig, oldHeight);
+      newHeight = COLLAPSED_LAYOUT_HEIGHT;
+    } else {
+      const toggled = { ...node, data: { ...node.data, isCollapsed: false } };
+      const restored = consumeExpandedHeight(nodeId, sig);
+      newHeight = Math.max(restored ?? 0, nodeHeight(toggled));
+    }
+    const rawDelta = newHeight - oldHeight;
+    const delta = collapsing ? Math.min(0, rawDelta) : Math.max(0, rawDelta);
 
     // Find all descendants of this node
     const descendants = getDescendantIds(nodeId, get().edges);
@@ -365,7 +390,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
           ...n,
           // navigating away from a failed placeholder reclaims the older answer;
           // the question mirrors its version's wording (a version is a PAIR)
-          data: { ...n.data, responseIndex: newIndex, response: responses[newIndex], question: n.data.questions?.[newIndex] ?? n.data.question, generationFailed: undefined, highlights: pruneHighlights(n.data.highlights, responses[newIndex]) },
+          data: { ...n.data, responseIndex: newIndex, response: responses[newIndex], question: n.data.questions?.[newIndex] ?? n.data.question, generationFailed: undefined, generationError: undefined, highlights: pruneHighlights(n.data.highlights, responses[newIndex]) },
         };
       }),
     }));
@@ -373,6 +398,10 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
   },
 
   deleteVersion: (nodeId: string, versionIndex: number) => {
+    const existing = get().nodes.find((n) => n.id === nodeId);
+    if (existing && existing.data.responses.length > 1) {
+      shiftVersionScrollOffsets(nodeId, versionIndex);
+    }
     get().pushHistory();
     set((state) => ({
       nodes: state.nodes.map((n) => {
@@ -487,6 +516,8 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     get().pushHistory();
     const removeSet = new Set(nodeIds);
     abortGenerations(removeSet);
+    deleteCachedWorkHeights(removeSet);
+    clearNodesScrollOffsets(removeSet);
     set((state) => ({
       nodes: state.nodes.filter((n) => !removeSet.has(n.id)),
       edges: state.edges.filter((e) => !removeSet.has(e.source) && !removeSet.has(e.target)),
@@ -505,12 +536,17 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     if (originals.length === 0) return;
     get().pushHistory();
 
-    const boxOf = (n: ThoughtNode) => ({
-      x: n.position.x,
-      y: n.position.y,
-      w: n.measured?.width ?? n.width ?? 520,
-      h: n.measured?.height ?? n.height ?? nodeHeight(n),
-    });
+    const boxOf = (n: ThoughtNode) => {
+      const isContent = ['note', 'file', 'link', 'frame'].includes(n.data.stepKind ?? '');
+      return {
+        x: n.position.x,
+        y: n.position.y,
+        w: n.measured?.width ?? n.width ?? NODE_CSS_WIDTH,
+        h: isContent
+          ? (n.measured?.height ?? n.height ?? nodeHeight(n))
+          : (n.data.isCollapsed ? COLLAPSED_LAYOUT_HEIGHT : Math.max(n.measured?.height ?? 0, n.height ?? 0, nodeHeight(n))),
+      };
+    };
 
     // Selection bounding box → candidate landing spots (right, below,
     // diagonal, then farther out) — first collision-free offset wins.

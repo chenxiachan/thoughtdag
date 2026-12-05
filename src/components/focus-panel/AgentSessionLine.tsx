@@ -1,6 +1,7 @@
 import { FolderOpen, SquareTerminal, Pin } from 'lucide-react';
 import { useT } from '../../i18n';
 import { useProjects, setProjectAgentCwd } from '../../store/projects';
+import { useAgentsReady } from '../../lib/use-models';
 import { toast } from '../../lib/ui-store';
 import type { ThoughtData } from '../../types';
 
@@ -9,12 +10,13 @@ import type { ThoughtData } from '../../types';
 // and is not edited here; one click makes it the canvas's working directory
 // for the next turns (then regenerate, if that is the intent), one opens it.
 
-const RUNTIME_LABEL: Record<string, string> = { pi: 'Pi', dsh: 'DeepSeek Harness', 'claude-code': 'Claude Code', codex: 'Codex' };
+const RUNTIME_LABEL: Record<string, string> = { pi: 'Pi', dsh: 'DeepSeek Harness', 'claude-code': 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 
 export default function AgentSessionLine({ data }: { data: ThoughtData }) {
   const t = useT();
   const activeId = useProjects((s) => s.activeId);
   const chosen = useProjects((s) => s.projects.find((p) => p.id === s.activeId)?.agentCwd);
+  const agentsReady = useAgentsReady();
   const runner = data.agentSession?.runtime ?? data.importSource?.runner;
   const cwd = data.agentSession?.cwd ?? data.importSource?.cwd ?? null;
   if (!runner || !cwd) return null;
@@ -22,7 +24,7 @@ export default function AgentSessionLine({ data }: { data: ThoughtData }) {
   // the pin is offered only when this directory is not already the canvas's:
   // neither the chosen one nor the canvas's own workspace by default
   const isOwnWorkspace = !chosen && !!activeId && cwd.endsWith(`/workspaces/${activeId}`);
-  const canPin = !!window.desktopAgents && !!activeId && chosen !== cwd && !isOwnWorkspace;
+  const canPin = agentsReady && !!activeId && chosen !== cwd && !isOwnWorkspace;
   const short = cwd.split('/').filter(Boolean).slice(-2).join('/');
 
   return (

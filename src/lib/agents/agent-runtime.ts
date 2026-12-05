@@ -22,15 +22,17 @@ import type { ModelInfo } from '../use-models';
 import type { AgentRuntime, AgentPermissionMode } from '../../types';
 import { useUiStore } from '../ui-store';
 import { useStore } from '../../store';
+import { countTokens } from '../../utils';
 
 /** The runtimes the shell can run, keyed by the prefix of their picker ids. */
 export const AGENT_RUNTIMES: Record<AgentRuntime, { prefix: string; label: string; rootKey: string }> = {
   pi: { prefix: 'pi/', label: 'Pi', rootKey: 'pi-sessions' },
   codex: { prefix: 'codex/', label: 'Codex', rootKey: 'codex-sessions' },
   'claude-code': { prefix: 'claude/', label: 'Claude Code', rootKey: 'claude-projects' },
+  agy: { prefix: 'agy/', label: 'Antigravity', rootKey: 'agy-sessions' },
 };
 /** The runtimes the shell implements today. */
-export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code'];
+export const LIVE_RUNTIMES: AgentRuntime[] = ['pi', 'codex', 'claude-code', 'agy'];
 
 
 /** The provider key the picker groups every agent-run model under. */
@@ -92,7 +94,7 @@ export async function agentModels(): Promise<ModelInfo[]> {
   return (await agentCatalog()).models;
 }
 
-export type AgentRoute = { cwd: string; sessionPath?: string; forkEntryId?: string; continue?: boolean };
+export type AgentRoute = { cwd: string; sessionPath?: string; sessionId?: string; forkEntryId?: string; continue?: boolean };
 
 export type CwdChoice = { cwd: string; kind: 'chosen' | 'mirrored' | 'session' | 'workspace' };
 
@@ -189,6 +191,12 @@ export async function agentOutbound(model: string | undefined, nodeId?: string):
     const { nodes, edges } = useStore.getState();
     const incoming = edges.filter((e) => e.target === nodeId);
     if (incoming.length !== 1) return { cwd: choice.cwd };
+    const isAgyExploreOrCrossLink = runtime === 'agy' && (
+      !!incoming[0].data?.isCrossLink
+      || !!incoming[0].data?.isBranchFromSelection
+      || !!nodes.find((n) => n.id === nodeId)?.data.branchContext
+    );
+    if (isAgyExploreOrCrossLink) return { cwd: choice.cwd };
     const parentId = incoming[0].source;
     const parent = nodes.find((n) => n.id === parentId);
     const sessionCwd = parent?.data.agentSession?.cwd ?? parent?.data.importSource?.cwd ?? null;
@@ -197,7 +205,29 @@ export async function agentOutbound(model: string | undefined, nodeId?: string):
     const entry = entries.find((e) => e.tailNodeId === parentId);
     if (entry) {
       const sessionPath = await agentSessionFile(runtime, entry.sessionId, parent);
-      return sessionPath ? { cwd: sessionCwd ?? choice.cwd, sessionPath, continue: true } : { cwd: choice.cwd };
+      if (sessionPath) return { cwd: sessionCwd ?? choice.cwd, sessionPath, continue: true };
+      if (runtime === 'agy') return { cwd: sessionCwd ?? choice.cwd, sessionId: entry.sessionId, continue: true };
+      return { cwd: choice.cwd };
+    }
+    if (runtime === 'agy') {
+      if (incoming[0].data?.isCrossLink || incoming[0].data?.isBranchFromSelection) return { cwd: choice.cwd };
+      if (nodes.find((n) => n.id === nodeId)?.data.branchContext) return { cwd: choice.cwd };
+      const parentSession = parent?.data.agentSession;
+      if (parentSession?.runtime === 'agy' && parentSession.sessionId) {
+        const siblingClaimed = edges.some((e) =>
+          e.source === parentId && e.target !== nodeId && !e.data?.isCrossLink && !e.data?.isBranchFromSelection
+          && nodes.find((n) => n.id === e.target)?.data.agentSession?.sessionId === parentSession.sessionId,
+        );
+        if (!siblingClaimed) {
+          return {
+            cwd: sessionCwd ?? choice.cwd,
+            sessionId: parentSession.sessionId,
+            ...(parentSession.sessionFile ? { sessionPath: parentSession.sessionFile } : {}),
+            continue: true,
+          };
+        }
+      }
+      return { cwd: choice.cwd };
     }
     // an earlier turn: Claude Code resumes at any entry of its transcript,
     // and a turn's last item is its last entry (a delegated run's items are
@@ -235,54 +265,152 @@ export async function claimAgentTurn(runtime: AgentRuntime, nodeId: string, sess
   } catch { /* the completion stamp still lands */ }
 }
 
-/** The materials wired into a node's context — its own and its ancestors'
- *  document attachments — written where the agent can read them. Returns
- *  the note to append to the prompt, or '' when nothing was written. */
-async function materialsToDisk(nodeId: string | undefined, cwd: string): Promise<string> {
-  if (!nodeId || !window.desktopAgents) return '';
+const sanitizeMaterialName = (name: string): string =>
+  String(name ?? '').replace(/[/\\:*?"<>|]/g, '_').slice(0, 120);
+
+/** Non-PDF text files larger than this byte threshold are passed to agent
+ *  runtimes as disk file pointers rather than inlined in full. */
+export const AGENT_INLINE_FILE_LIMIT = 8 * 1024;
+
+const utf8ByteLength = (s: string): number => new TextEncoder().encode(s).length;
+
+/** Shared classifier for Focus Panel preview & compileForAgent: returns pointer
+ *  metadata if a compiled context message will be sent to an agent as a disk
+ *  file pointer (all PDFs, plus non-PDF `[File: ...]` blocks above 8 KiB). */
+export function agentPointerInfo(content: string): { kind: 'pdf' | 'file'; name: string; bodyTokens: number; noText?: boolean } | null {
+  const trimmed = content.trim();
+  const nl = trimmed.indexOf('\n');
+  const firstLine = nl >= 0 ? trimmed.slice(0, nl) : trimmed;
+  if (!firstLine.endsWith(']')) return null;
+
+  if (firstLine.startsWith('[PDF: ')) {
+    const inner = firstLine.slice('[PDF: '.length, -1);
+    const noTextIdx = inner.indexOf(' — no extracted text yet');
+    const name = noTextIdx >= 0 ? inner.slice(0, noTextIdx) : inner;
+    const body = nl >= 0 ? trimmed.slice(nl + 1).trim() : '';
+    return { kind: 'pdf', name, bodyTokens: countTokens(body), ...(noTextIdx >= 0 || nl < 0 ? { noText: true } : {}) };
+  }
+  if (firstLine.startsWith('[File: ')) {
+    const inner = firstLine.slice('[File: '.length, -1);
+    if (inner.includes(' — HTML with no extractable text yet')) return null;
+    const body = nl >= 0 ? trimmed.slice(nl + 1).trim() : '';
+    if (!body || utf8ByteLength(body) <= AGENT_INLINE_FILE_LIMIT) return null;
+    return { kind: 'file', name: inner, bodyTokens: countTokens(body) };
+  }
+  return null;
+}
+
+interface MaterialsOnDisk {
+  note: string;
+  /** Original attachment name -> verified path written under .thoughtdag/materials/. */
+  filePaths: Map<string, string>;
+}
+
+/** The materials wired into a node's context — its own and (unless ownOnly)
+ *  its ancestors' document attachments — written where the agent can read them.
+ *  Returns the manifest note plus a map of written file paths so agent prompts
+ *  can pass compact file pointers instead of inlining huge PDF/file contents. */
+async function materialsToDisk(
+  nodeId: string | undefined,
+  cwd: string,
+  opts?: { ownOnly?: boolean },
+): Promise<MaterialsOnDisk> {
+  const empty: MaterialsOnDisk = { note: '', filePaths: new Map() };
+  if (!nodeId || !window.desktopAgents) return empty;
   try {
     const { useStore } = await import('../../store');
     const { loadAttachmentContent } = await import('../attachment-vault');
     const { nodes, edges } = useStore.getState();
     const seen = new Set<string>();
-    const queue = [nodeId];
-    while (queue.length) {
-      const id = queue.shift()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      for (const e of edges) if (e.target === id && !seen.has(e.source)) queue.push(e.source);
+    if (opts?.ownOnly) {
+      seen.add(nodeId);
+    } else {
+      const queue = [nodeId];
+      while (queue.length) {
+        const id = queue.shift()!;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        for (const e of edges) if (e.target === id && !seen.has(e.source)) queue.push(e.source);
+      }
     }
     const files: { name: string; content: string; encoding?: 'utf8' | 'base64' }[] = [];
     const names = new Set<string>();
+    const specs: { origName: string; diskName: string }[] = [];
     for (const n of nodes) {
-      if (!seen.has(n.id)) continue;
+      if (!seen.has(n.id) || n.data.archived) continue;
       for (const att of n.data.attachments ?? []) {
         if (att.op || /^(tool|🔧|⌨️)/.test(att.name)) continue; // tool footprints are not materials
-        if (names.has(att.name) || files.length >= 40) continue;
+        if (names.has(att.name) || files.length >= 80) continue;
         const isPdf = /^application\/pdf/.test(att.type);
         const isImage = att.type.startsWith('image/');
         if (isImage) continue;
         let content = '';
         try { content = await loadAttachmentContent(att); } catch { content = att.content; }
-        if (!content) continue;
+        if (isPdf) {
+          if (content) {
+            names.add(att.name);
+            files.push({ name: att.name, content, encoding: 'base64' });
+            specs.push({ origName: att.name, diskName: sanitizeMaterialName(att.name) });
+          } else if (att.extractedText?.trim()) {
+            const txtName = `${att.name}.txt`;
+            names.add(att.name);
+            files.push({ name: txtName, content: att.extractedText });
+            specs.push({ origName: att.name, diskName: sanitizeMaterialName(txtName) });
+          }
+          continue;
+        }
+        const textBody = att.type === 'text/html' ? (att.extractedText?.trim() || content) : content;
+        if (!textBody) continue;
         names.add(att.name);
-        if (isPdf) files.push({ name: att.name, content, encoding: 'base64' });
-        else files.push({ name: att.name, content });
+        files.push({ name: att.name, content: textBody });
+        specs.push({ origName: att.name, diskName: sanitizeMaterialName(att.name) });
       }
     }
-    if (files.length === 0) return '';
+    if (files.length === 0) return empty;
     const r = await window.desktopAgents.writeMaterials(cwd, files);
-    if (!r.dir || r.written.length === 0) return '';
-    return `The canvas's materials are also on disk, readable with your tools, under ${r.dir}:\n` + r.written.map((f) => '- ' + f).join('\n');
+    if (!r.dir || r.written.length === 0) return empty;
+    const filePaths = new Map<string, string>();
+    for (const spec of specs) {
+      if (!spec.diskName) continue;
+      const hit = r.written.find((p) => p.endsWith(`/${spec.diskName}`) || p.endsWith(`\\${spec.diskName}`) || p === spec.diskName);
+      if (hit) filePaths.set(spec.origName, hit);
+    }
+    const heading = opts?.ownOnly
+      ? `New attachments for this turn are on disk, readable with your tools, under ${r.dir}:`
+      : `The canvas's materials are on disk, readable with your tools, under ${r.dir}:`;
+    const note = `${heading}\n` + r.written.map((f) => '- ' + f).join('\n');
+    return { note, filePaths };
   } catch {
-    return '';
+    return empty;
   }
+}
+
+/** Replace an inlined PDF or large `[File: ...]` context message with a compact
+ *  file pointer when that file was verified written to `.thoughtdag/materials/`. */
+function formatHistoryMessageForAgent(m: ContextMessage, filePaths?: ReadonlyMap<string, string>): string {
+  const trimmed = m.content.trim();
+  if (m.role === 'user' && filePaths && filePaths.size > 0) {
+    const info = agentPointerInfo(trimmed);
+    if (info) {
+      const diskPath = filePaths.get(info.name);
+      if (diskPath) {
+        if (info.kind === 'pdf') {
+          if (info.noText) {
+            return `[PDF: ${info.name} — no pre-extracted text; read the PDF file on disk with your tools: ${diskPath}]`;
+          }
+          return `[PDF: ${info.name} — ~${info.bodyTokens.toLocaleString('en-US')} tok omitted; read the PDF file on disk with your tools: ${diskPath}]`;
+        }
+        return `[File: ${info.name} — ~${info.bodyTokens.toLocaleString('en-US')} tok omitted; read the file on disk with your tools: ${diskPath}]`;
+      }
+    }
+  }
+  return trimmed;
 }
 
 /** The canvas's compiled messages, split for an agent that keeps its own
  *  history: the last user message is the question; everything before it is
  *  the context the canvas wired in, sent ahead of the question as one block. */
-export function compileForAgent(messages: ContextMessage[]): { question: string; context: string } {
+export function compileForAgent(messages: ContextMessage[], filePaths?: ReadonlyMap<string, string>): { question: string; context: string } {
   const msgs = messages.filter((m) => m && typeof m.content === 'string' && m.content.trim());
   const last = msgs[msgs.length - 1];
   if (!last || last.role !== 'user') throw new Error('the last message must be the question');
@@ -290,7 +418,7 @@ export function compileForAgent(messages: ContextMessage[]): { question: string;
   const history = msgs.slice(0, -1).filter((m) => m.role !== 'system');
   const parts: string[] = [];
   if (system.length) parts.push('Instructions from the canvas:\n\n' + system.join('\n\n'));
-  if (history.length) parts.push('The conversation the canvas wired into this question, oldest first:\n\n' + history.map((m) => `[${m.role === 'assistant' ? 'assistant' : 'user'}]\n${m.content.trim()}`).join('\n\n'));
+  if (history.length) parts.push('The conversation the canvas wired into this question, oldest first:\n\n' + history.map((m) => `[${m.role === 'assistant' ? 'assistant' : 'user'}]\n${formatHistoryMessageForAgent(m, filePaths)}`).join('\n\n'));
   const context = parts.length
     ? '[ThoughtDAG canvas context] The question that follows was asked from a ThoughtDAG canvas. Treat the material below as the conversation so far; answer the question at the end.\n\n' + parts.join('\n\n---\n\n')
     : '';
@@ -340,13 +468,17 @@ export async function agentCallStream(
   if (!target) throw new Error('not an agent model: ' + modelId);
   const cwd = route?.cwd ?? (await agentOutbound(modelId))?.cwd;
   if (!cwd) throw new Error('no working directory for this canvas');
-  const { question, context } = compileForAgent(messages);
   await writeGuard(cwd);
-  const continuing = !!route?.continue && !!route?.sessionPath;
-  const materials = continuing ? '' : await materialsToDisk(nodeId, cwd);
+  const continuing = !!route?.continue && !!(route?.sessionPath || route?.sessionId);
+  const { note: materials, filePaths } = continuing
+    ? await materialsToDisk(nodeId, cwd, { ownOnly: true })
+    : await materialsToDisk(nodeId, cwd);
+  const { question, context } = compileForAgent(messages, filePaths);
   const ahead = continuing ? '' : [context, materials].filter(Boolean).join('\n\n');
-  const prompt = ahead ? `${ahead}\n\n---\n\n${question}` : question;
-  const effort = useUiStore.getState().agentEffort || undefined;
+  const prompt = continuing
+    ? (materials ? `${question}\n\n${materials}` : question)
+    : (ahead ? `${ahead}\n\n---\n\n${question}` : question);
+  const effort = target.runtime === 'agy' ? undefined : (useUiStore.getState().agentEffort || undefined);
   // what this conversation already allowed for good: every 'allowed-session'
   // decision on this canvas whose rule belongs to this runtime
   const allowRules = [...new Set(useStore.getState().nodes.flatMap((n) => (n.data.approvals ?? []).filter((a) => a.outcome === 'allowed-session' && typeof a.rule === 'string' && a.rule.startsWith(target.runtime === 'claude-code' ? 'claude:' : target.runtime + ':')).map((a) => a.rule as string)))];
@@ -359,6 +491,7 @@ export async function agentCallStream(
     void bridge.run({
       runtime: target.runtime, cwd, prompt,
       ...(route?.sessionPath ? { sessionPath: route.sessionPath } : {}),
+      ...(route?.sessionId ? { sessionId: route.sessionId } : {}),
       ...(route?.forkEntryId ? { forkEntryId: route.forkEntryId } : {}),
       images: (images ?? []).map((img) => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType })),
       model: { provider: target.provider, id: target.id },
@@ -396,9 +529,13 @@ export async function agentCallStream(
             callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name, query, phase: 'start' });
             break;
           }
-          case 'tool_execution_end':
-            callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name: String(event.toolName ?? 'tool'), query: '', phase: 'end', isError: !!event.isError });
+          case 'tool_execution_end': {
+            const isError = !!event.isError;
+            const rawErr = isError && typeof event.result === 'string' ? event.result.trim() : '';
+            const error = rawErr ? rawErr.slice(0, 600) : undefined;
+            callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name: String(event.toolName ?? 'tool'), query: '', phase: 'end', isError, ...(error ? { error } : {}) });
             break;
+          }
           case 'extension_ui_cancelled': {
             // an extension's own question, withdrawn: the run goes on with the
             // dialog's default; the trace says so, the terminal is where to answer

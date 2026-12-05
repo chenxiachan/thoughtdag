@@ -62,6 +62,7 @@ export async function installAgentsHttpBridge(apiBase: string): Promise<boolean>
     available: async () => available,
     models: async (runtime) => {
       const r = await fetch(api + '/agents/models' + (runtime ? `?runtime=${encodeURIComponent(runtime)}` : ''), { credentials: 'same-origin' });
+      if (!r.ok) return { installed: false, models: [], default: null, error: `HTTP ${r.status}` };
       return r.json();
     },
     run: async (request) => { ensureFeed(); const r = await post<{ runId: string }>('/agents/run', request); return r.runId; },

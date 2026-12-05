@@ -98,13 +98,15 @@ interface DesktopAgentModel {
 
 interface DesktopAgentRunRequest {
   /** which runtime runs the turn (default: pi) */
-  runtime?: 'pi' | 'codex' | 'claude-code';
+  runtime?: 'pi' | 'codex' | 'claude-code' | 'agy';
   /** absolute working directory the agent runs in */
   cwd: string;
   prompt: string;
   images?: { type: 'image'; data: string; mimeType: string }[];
   /** continue this session file (absolute path) instead of opening a fresh one */
   sessionPath?: string;
+  /** continue this session id when the runtime resumes by id without a session file */
+  sessionId?: string;
   /** branch the current session at this entry (with sessionPath) */
   forkEntryId?: string;
   model?: { provider: string; id: string };
@@ -120,7 +122,7 @@ interface DesktopAgentsBridge {
   capabilities?: { nativePicker: boolean };
   /** where the runtime's binary is, or null when not installed */
   available(): Promise<Record<string, string | null>>;
-  models(runtime?: 'pi' | 'codex' | 'claude-code'): Promise<{ installed: boolean; models: DesktopAgentModel[]; default: string | null; thinkingLevel?: string | null; /** where the host looked, when the CLI was not found (PATH, the login shell's PATH, the usual homes) */ searched?: string[]; error?: string }>;
+  models(runtime?: 'pi' | 'codex' | 'claude-code' | 'agy'): Promise<{ installed: boolean; models: DesktopAgentModel[]; default: string | null; thinkingLevel?: string | null; /** where the host looked, when the CLI was not found (PATH, the login shell's PATH, the usual homes) */ searched?: string[]; error?: string }>;
   /** resolves with the run id at once; events follow through onEvent */
   run(request: DesktopAgentRunRequest): Promise<string>;
   abort(runId: string): Promise<boolean>;

@@ -5,6 +5,7 @@ import { useUiStore } from '../../lib/ui-store';
 import { useProjects, setProjectAgentCwd } from '../../store/projects';
 import { useStore } from '../../store';
 import { isAgentModel, resolveAgentCwd, mirroredCwd, type CwdChoice } from '../../lib/agents/agent-runtime';
+import { useAgentsReady } from '../../lib/use-models';
 import { isHarnessAgentModel } from '../../lib/atlas/dsh-bridge';
 import { IN_HARNESS } from '../../lib/embedded';
 
@@ -27,10 +28,11 @@ export default function AgentCwdChip() {
   const [typed, setTyped] = useState('');
   const [, rerender] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
+  const agentsReady = useAgentsReady();
   // the runtimes the canvas launches itself, and inside the harness its own
   // agent too: a fresh harness session runs where this says
   const harness = IN_HARNESS && !!window.desktopSessions && isHarnessAgentModel(selectedModel);
-  const visible = !!window.desktopAgents && (isAgentModel(selectedModel) || harness);
+  const visible = agentsReady && (isAgentModel(selectedModel) || harness);
 
   useEffect(() => {
     if (!visible) return;

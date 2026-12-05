@@ -1,8 +1,9 @@
-import { useMemo } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { BaseEdge, EdgeLabelRenderer, type EdgeProps } from '@xyflow/react';
 import { X } from 'lucide-react';
 import { useStore } from '../store';
 import { routeEdge } from '../lib/edge-path';
+import { getSharedZoomTier, subscribeSharedZoomTier } from '../lib/layout';
 import { walkUpAncestors } from '../lib/graph';
 import { referenceBlockContent } from '../store/context-builder';
 import { countTokens } from '../utils';
@@ -55,9 +56,10 @@ export default function ThoughtEdgeView({
       .filter((n) => n.id !== source && !['note', 'file', 'link'].includes(n.data.stepKind ?? ''));
     return countTokens(referenceBlockContent({ source: src, edge: { id, source, target, data } as ThoughtEdge, depth: 'quote', chain }));
   }, [selected, convertible, isRef, depth, source, target, id, nodes, edges, data, src]);
+  const glyphTier = useSyncExternalStore(subscribeSharedZoomTier, () => getSharedZoomTier() === 'glyph', () => false);
   const { path, labelX, labelY } = useMemo(
-    () => routeEdge(sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, source, target, nodes),
-    [sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, source, target, nodes],
+    () => routeEdge(sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, source, target, nodes, glyphTier),
+    [sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, source, target, nodes, glyphTier],
   );
 
   // When selected, force full visibility (overrides the ancestor-dim pass)
