@@ -4,6 +4,8 @@ import { storedProviders, pushProviders } from './runtime-providers';
 import { agentCatalog, AGENT_PROVIDER, AGENT_RUNTIMES, agentTarget, isAgentModel, type RuntimeStatus } from './agents/agent-runtime';
 import type { AgentRuntime } from '../types';
 import { t, fmt } from '../i18n';
+import { useUiStore } from './ui-store';
+import type { ThinkingTransport } from './thinking';
 
 export interface ModelInfo {
   id: string;
@@ -12,6 +14,8 @@ export interface ModelInfo {
   /** agent models: the provider the runtime serves this model through, set when the runtime lists more than one */
   vendor?: string;
   vision: boolean;
+  /** how the proxy reaches this model — decides the shape of a thinking request */
+  transport?: ThinkingTransport;
   /** agent models: the effort levels this runtime accepts for the model, in its own words (read from the CLI) */
   efforts?: string[];
   /** the runtime's own default among them, when it says */
@@ -60,6 +64,7 @@ export function getModelsOnce(): Promise<ModelData | null> {
     // never touches an agent should not pay. Last launch's agent list stands
     // in; the runtimes are asked the first time a picker opens (ensureAgentsFresh).
     cache = withRemembered(base);
+    useUiStore.getState().setDefaultModelId(cache.default ?? null);
     return cache;
   })();
   return inflight;
@@ -201,6 +206,9 @@ if (typeof window !== 'undefined') {
 export function setModelsCache(d: ModelData): void {
   cache = d;
   inflight = Promise.resolve(d);
+  // an unpinned ask runs on this model; the thinking snapshot resolves its
+  // stored choice through the same id the picker's chip writes
+  useUiStore.getState().setDefaultModelId(d.default ?? null);
   for (const fn of listeners) fn(d);
   // a list rebuilt from a runtime-key change carries no agent group yet:
   // last launch's entries come back, and a fresh answer only if this

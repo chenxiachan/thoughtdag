@@ -7,6 +7,7 @@ import { useUiStore } from '../../lib/ui-store';
 import { buildContext } from '../../store/context-builder';
 import { processFile, FILE_INPUT_ACCEPT } from '../../lib/attachments';
 import SearchToggles from '../ui/SearchToggles';
+import ThinkingChip from '../ui/ThinkingChip';
 import type { Attachment } from '../../types';
 import { countTokens } from '../../utils';
 import { useT, fmt } from '../../i18n';
@@ -216,14 +217,6 @@ export default function FollowUpInput({
         />
         <input ref={fileRef} type="file" accept={FILE_INPUT_ACCEPT} multiple className="hidden"
           onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = ''; }} />
-        <SearchToggles />
-        <button
-          onClick={() => fileRef.current?.click()}
-          title={t('followup.attach')}
-          className="text-ink-faint hover:text-accent transition-colors shrink-0 rounded-full w-8 h-8 flex items-center justify-center hover:bg-line"
-        >
-          <Paperclip size={16} strokeWidth={1.75} />
-        </button>
         <button
           onClick={submit}
           disabled={!continueInput.trim()}
@@ -232,8 +225,17 @@ export default function FollowUpInput({
           <Send size={18} strokeWidth={1.75} />
         </button>
       </div>
-      <div className="flex gap-4 mt-1.5 px-1">
-        <label className="flex items-center gap-2 text-xs text-ink-muted cursor-pointer select-none">
+      <div className="flex items-center gap-1 mt-1.5 px-1">
+        <SearchToggles />
+        <ThinkingChip iconOnly modelHint={nodes.find((n) => n.id === nodeId)?.data.model} />
+        <button
+          onClick={() => fileRef.current?.click()}
+          title={t('followup.attach')}
+          className="text-ink-faint hover:text-accent transition-colors shrink-0 rounded-full w-8 h-8 flex items-center justify-center hover:bg-line"
+        >
+          <Paperclip size={16} strokeWidth={1.75} />
+        </button>
+        <label className="ml-auto flex items-center gap-2 text-xs text-ink-muted cursor-pointer select-none">
           <input type="checkbox" checked={continueInheritAttachments} onChange={(e) => setContinueInheritAttachments(e.target.checked)} className="rounded border-line text-accent focus:ring-accent w-3 h-3" />
           {t('followup.inheritAttachments')}
         </label>

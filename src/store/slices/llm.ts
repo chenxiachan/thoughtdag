@@ -7,7 +7,7 @@ import { COLORS } from '../../lib/constants';
 import type { ContextMessage, ImageAttachment } from '../../lib/api';
 import { buildContext, resolveExplicitRole, applyRoleOverride, type MessageSource } from '../context-builder';
 import { activeAbortControllers, autoRunCounts, runNodeGeneration, triggerParadigmCascade } from '../streaming';
-import { useUiStore, toast, recallSnapshot } from '../../lib/ui-store';
+import { useUiStore, toast, recallSnapshot, thinkingSnapshot } from '../../lib/ui-store';
 // the stale set a request carries is the one the preview shows: the fingerprint's minus the judge's dismissals (#51)
 import { shownStaleIds } from '../../lib/stale-judge';
 import { t, fmt } from '../../i18n';
@@ -63,6 +63,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
         // the input, so reruns of this node keep behaving the same way
         webSearch: useUiStore.getState().webSearchEnabled,
         scholarSearch: useUiStore.getState().scholarSearchEnabled,
+        thinking: thinkingSnapshot(inheritedModel),
         ...recallSnapshot(),
       },
     };
@@ -229,6 +230,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
           autoRerunRounds: rounds,
           webSearch: useUiStore.getState().webSearchEnabled,
           scholarSearch: useUiStore.getState().scholarSearchEnabled,
+          thinking: thinkingSnapshot(),
           ...recallSnapshot(),
         },
       });
@@ -316,6 +318,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
         roleMode: 'inherit', isRoot: false, isBranch: false,
         webSearch: useUiStore.getState().webSearchEnabled,
         scholarSearch: useUiStore.getState().scholarSearchEnabled,
+        thinking: thinkingSnapshot(exploreModel),
         ...recallSnapshot(),
       },
     };
@@ -387,7 +390,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
     // are snapshotted now, the recall menu's one-ask choice spent here. A
     // re-worded question keeps the snapshot its node was asked with.
     const firstAsk = !prevQuestion
-      ? { webSearch: useUiStore.getState().webSearchEnabled, scholarSearch: useUiStore.getState().scholarSearchEnabled, ...recallSnapshot() }
+      ? { webSearch: useUiStore.getState().webSearchEnabled, scholarSearch: useUiStore.getState().scholarSearchEnabled, thinking: thinkingSnapshot(get().nodes.find((n) => n.id === nodeId)?.data.model), ...recallSnapshot() }
       : {};
     set((state) => ({
       nodes: state.nodes.map((n) =>
@@ -454,6 +457,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
         isRoot: !parentId,
         isBranch: node.data.isBranch,
         model: node.data.model, // sibling keeps the original's model override
+        thinking: node.data.thinking ?? thinkingSnapshot(node.data.model),
       },
     };
 
@@ -519,6 +523,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
         isBranch: false,
         webSearch: useUiStore.getState().webSearchEnabled,
         scholarSearch: useUiStore.getState().scholarSearchEnabled,
+        thinking: thinkingSnapshot(),
         ...recallSnapshot(),
       },
     };

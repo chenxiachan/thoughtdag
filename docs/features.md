@@ -55,6 +55,7 @@ Guide: [Merge, highlight, and condense](/guides/organize)
 
 - Runtime provider presets, OpenRouter sign-in, Ollama, custom OpenAI-compatible endpoints, `.env` providers, and supported plan connections.
 - Global model selection and node-level model pinning; model provenance stored per answer version.
+- Thinking mode in the ask box: default (nothing added), off where the model allows it, or one of its own levels; snapshotted per node like the search switches. Built-in readings cover DeepSeek V4, GLM, Qwen3, GPT-5/o-series and Gemini; the model list's brain button declares any model's levels and the exact JSON fields to add to the request.
 - Web search, scholarly search, vision routing, and local/remote MCP tools.
 - Inherited/set/reset node roles and editable role library.
 - Memory as documents: a preferences and an identity document rewritten as facts arrive (with changelog and undo), one dossier per topic written from the labelled conversations (what it is, decisions, where it stands, still open; every line sourced), an inbox for project facts no topic claimed, and the other agents' memory files as read-only sources.

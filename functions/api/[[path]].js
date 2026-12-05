@@ -44,6 +44,10 @@ function providerEntries(providers) {
         // three states (mirror of server.mjs): false reroutes, undefined
         // ships images optimistically for the client's capability learning
         name: `${shortId} (${name})`, provider: name, vision: m.vision,
+        // browser-configured endpoints all speak the OpenAI-compatible
+        // protocol; the slug is the providerOptions key the SDK reads
+        transport: 'compat',
+        optionsKey: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
         model: () => make(m.id), ...extra,
         // OpenRouter's :online variant makes the GATEWAY search the web —
         // same key, no extra configuration
@@ -258,11 +262,56 @@ function makeTools(sources, onSearch, prefs = {}) {
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
 
+// The body is the person's own JSON, so it is filtered before it becomes
+// provider options: prototype keys are dropped at any depth, and the keys
+// that define the call itself (model / messages / stream …) never come from
+// here. A body beyond the client's size limit is ignored whole.
+const THINKING_RESERVED = new Set(['model', 'messages', 'stream', 'tools', 'tool_choice', 'input', 'prompt', 'images']);
+const THINKING_DANGEROUS = new Set(['__proto__', 'constructor', 'prototype']);
+function thinkingBody(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (JSON.stringify(raw).length > 8192) return {};
+  const walk = (v, depth) => {
+    if (depth > 8 || v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (THINKING_DANGEROUS.has(k)) continue;
+      out[k] = walk(x, depth + 1);
+    }
+    return out;
+  };
+  const out = walk(raw, 0);
+  for (const k of THINKING_RESERVED) delete out[k];
+  return out;
+}
+
+// Mirror of server.mjs: the client sends the body fields its thinking choice
+// resolved to; a compatible provider takes them through the SDK's
+// provider-options key, which is spread into the request body.
+function thinkingProviderOptions(entry, thinking) {
+  const base = entry.providerOptions;
+  if (!thinking || !entry.optionsKey || !thinking.body) return base;
+  const key = entry.optionsKey;
+  const body = thinkingBody(thinking.body);
+  if (Object.keys(body).length === 0) return base;
+  const cur = base?.[key] ?? {};
+  const add = (patch) => ({ ...base, [key]: { ...cur, ...patch } });
+  if (key === 'openrouter') {
+    if (body.reasoning) return add({ reasoning: body.reasoning });
+    if (body.reasoning_effort === 'none') return add({ reasoning: { enabled: false } });
+    if (typeof body.reasoning_effort === 'string') return add({ reasoning: { effort: body.reasoning_effort } });
+    return add(body);
+  }
+  return add(body);
+}
+
 async function handleStream(body) {
-  const { messages, model: modelId, images, webSearch, scholarSearch, searchEngine, anysearchKey, providers } = body;
+  const { messages, model: modelId, images, webSearch, scholarSearch, searchEngine, anysearchKey, providers, thinking } = body;
   const resolved = resolveModel(modelId, images && images.length > 0, providers);
   if (!resolved) return json({ error: 'No model configured. Add an API key first.' }, 503);
   const { entry, id: actualModelId, reroutedFrom } = resolved;
+  const providerOptions = thinkingProviderOptions(entry, thinking);
 
   const enc = new TextEncoder();
   const stream = new ReadableStream({
@@ -318,7 +367,7 @@ async function handleStream(body) {
           model: useOnline ? entry.online() : entry.model(),
           system: prompt.system,
           messages: prompt.messages,
-          providerOptions: entry.providerOptions,
+          providerOptions,
           tools,
           // No smoothStream here: its per-word re-chunking multiplies the
           // delta count ~10\u00d7 \u2014 pure CPU cost on Workers with no upside once
@@ -365,7 +414,7 @@ async function handleStream(body) {
         if (useOnline && emittedChars === 0) {
           const retry = streamText({
             model: entry.model(), system: prompt.system, messages: prompt.messages,
-            providerOptions: entry.providerOptions,
+            providerOptions,
           });
           for await (const part of retry.fullStream) {
             if (part.type === 'text-delta') { emittedChars += part.text.length; push('text', part.text); }
@@ -395,7 +444,7 @@ async function handleStream(body) {
                   'Analyze rather than list; cite sources inline as [n] using the numbers above; if the results are not relevant, say so and answer from your own knowledge.',
               },
             ],
-            providerOptions: entry.providerOptions,
+            providerOptions,
           });
           for await (const part of synth.fullStream) {
             if (part.type === 'text-delta') push('text', part.text);
@@ -429,7 +478,7 @@ async function handleStream(body) {
                 model: original.entry.model(),
                 system: plainPrompt.system,
                 messages: plainPrompt.messages,
-                providerOptions: original.entry.providerOptions,
+                providerOptions: thinkingProviderOptions(original.entry, thinking),
               });
               for await (const part of rescue.fullStream) {
                 if (part.type === 'text-delta') push('text', part.text);
@@ -465,7 +514,7 @@ async function handleStream(body) {
 }
 
 async function handleClaude(body) {
-  const { messages, model: modelId, images, providers } = body;
+  const { messages, model: modelId, images, providers, thinking } = body;
   const resolved = resolveModel(modelId, images && images.length > 0, providers);
   if (!resolved) return json({ error: 'No model configured. Add an API key first.' }, 503);
   const { entry, id: actualModelId } = resolved;
@@ -475,7 +524,7 @@ async function handleClaude(body) {
       model: entry.model(),
       system: prompt.system,
       messages: prompt.messages,
-      providerOptions: entry.providerOptions,
+      providerOptions: thinkingProviderOptions(entry, thinking),
     });
     // the model that answered: an id this proxy does not know falls back to its first model (as server.mjs reports it)
     return json({ text: result.text, model: actualModelId });
@@ -514,7 +563,7 @@ async function handleProbeModels(body) {
 
 function modelsPayloadFor(providers, anysearchKey) {
   const overlay = providerEntries(providers);
-  const models = Object.entries(overlay).map(([id, m]) => ({ id, name: m.name, provider: m.provider, vision: m.vision }));
+  const models = Object.entries(overlay).map(([id, m]) => ({ id, name: m.name, provider: m.provider, vision: m.vision, ...(m.transport ? { transport: m.transport } : {}) }));
   return {
     models,
     default: models[0]?.id ?? null,

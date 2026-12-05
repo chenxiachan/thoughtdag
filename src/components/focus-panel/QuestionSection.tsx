@@ -6,6 +6,7 @@ import { useT } from '../../i18n';
 import { isViewerMode } from '../../lib/viewer';
 import { toast } from '../../lib/ui-store';
 import SearchToggles from '../ui/SearchToggles';
+import ThinkingChip from '../ui/ThinkingChip';
 import { Markdown } from '../Markdown';
 
 export default function QuestionSection({
@@ -110,6 +111,7 @@ export default function QuestionSection({
               {/* the node's own switches, what a re-ask runs with; mousedown defaulted away so the textarea keeps focus */}
               <div className="mr-auto flex items-center gap-1" onMouseDown={(e) => e.preventDefault()} data-edit-toggles>
                 <SearchToggles nodeId={nodeId} size={15} />
+                <ThinkingChip nodeId={nodeId} />
               </div>
               <button
                 onMouseDown={(e) => e.preventDefault()}
