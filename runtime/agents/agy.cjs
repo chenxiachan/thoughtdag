@@ -1,9 +1,11 @@
-// Antigravity CLI (`agy`) as an agent runtime: one `agy` headless process
-// per turn, emitting NDJSON via `--output-format stream-json` (with
-// `--print` for normal prompts and `--input-format stream-json` over stdin
-// when the prompt exceeds safe argv length). Sessions continue across turns
-// via `--conversation <id>`. Same 6-method contract and event kinds as the
-// other runtimes.
+// Antigravity CLI (`agy`) as an agent runtime via the Agent Client Protocol
+// (ACP) over stdio JSON-RPC (`agy acp --stdio`).
+//
+// Each turn launches an isolated `agy acp --stdio` process inside `req.cwd`,
+// creates or resumes (`session/load`) a conversation, sets model/mode, streams
+// thoughts/text/tool updates, and bridges `session/request_permission`
+// interactively to ThoughtDAG's node approval cards via `question` / `answer()`.
+// Same 6-method contract and event kinds as the other runtimes.
 'use strict';
 
 const { spawn, execFile } = require('node:child_process');
@@ -17,17 +19,17 @@ const fsp = fs.promises;
 const { locate, childEnv: envWith } = require('./where.cjs');
 
 const EXTRA_HOMES = [path.join(os.homedir(), '.local', 'bin')];
-const PROMPT_ARG_LIMIT = 16384; // UTF-8 byte ceiling before falling back to stdin stream-json
-// Antigravity CLI silently truncates single user prompts above ~192 KB from the tail,
-// which cuts off the current question when many PDFs are inlined. Offload oversized
-// prompts to .thoughtdag/materials/ below that ceiling so the full question and recent
-// conversation always arrive intact while the agent reads materials on demand.
+// Antigravity CLI truncates very large single user prompts from the tail.
+// Offload oversized prompts to .thoughtdag/materials/ below 120 KiB so the
+// full question and recent conversation always arrive intact while the agent
+// reads materials on demand.
 const INLINE_PROMPT_LIMIT = 120 * 1024;
 const INLINE_ATTACHMENT_MAX = 4096;
 const INLINE_FALLBACK_HEAD = 16 * 1024;
 const INLINE_FALLBACK_TAIL = 92 * 1024;
 const MODELS_TIMEOUT_MS = 15000;
 const DEFAULT_MODEL_TIMEOUT_MS = 5000;
+const RPC_SETUP_TIMEOUT_MS = 30000;
 
 let located = null;
 const findAgy = () => (located ??= locate('agy', EXTRA_HOMES));
@@ -118,8 +120,8 @@ function parseModelsStdout(stdout) {
   return out;
 }
 
-/** Map `<cwd>/.thoughtdag/guard.json` to agy CLI permission flags. */
-async function permissionFlagsFor(cwd) {
+/** Read `<cwd>/.thoughtdag/guard.json` and map to ACP CLI flags + mode. */
+async function guardConfigFor(cwd) {
   let mode = 'ask';
   let allow = [];
   try {
@@ -130,13 +132,12 @@ async function permissionFlagsFor(cwd) {
     }
   } catch { /* default to ask */ }
 
-  const args = [];
+  const args = ['acp', '--stdio'];
   if (mode === 'allow') args.push('--dangerously-skip-permissions');
-  else if (mode === 'auto') args.push('--mode', 'auto');
   else args.push('--sandbox');
 
   for (const dir of allow) args.push('--add-dir', dir);
-  return args;
+  return { mode, allow, args };
 }
 
 const IMAGE_EXT = {
@@ -160,7 +161,7 @@ async function materializeImages(cwd, runId, images) {
     const ext = IMAGE_EXT[String(img.mimeType || '').toLowerCase()] ?? '.png';
     const dest = path.join(dir, `${prefix}-${i + 1}${ext}`);
     await fsp.writeFile(dest, Buffer.from(img.data, 'base64'));
-    written.push(dest);
+    written.push({ path: dest, data: img.data, mimeType: String(img.mimeType || 'image/png') });
   }
   return written;
 }
@@ -193,7 +194,7 @@ const OFFLOADABLE_HEADER_RE = /^\[user\]\n(\[(?:PDF:|File:|Link snapshot:|Image:
  * When a compiled prompt exceeds Antigravity CLI's safe inline ceiling (~120 KiB),
  * write the complete untruncated prompt to `.thoughtdag/materials/agy-context-<id>.md`
  * and compact the inline copy so the user's question and conversation turns never get
- * silently truncated by the CLI's ~192 KB per-message cap.
+ * silently truncated.
  */
 async function compactOversizedPrompt(cwd, runId, prompt) {
   const totalBytes = Buffer.byteLength(prompt, 'utf8');
@@ -204,14 +205,12 @@ async function compactOversizedPrompt(cwd, runId, prompt) {
   const contextPath = path.join(materialsDir, `agy-context-${runId.slice(0, 8)}.md`);
   await fsp.writeFile(contextPath, prompt, 'utf8');
 
-  // Identify boundary positions where compiled turns / footer sections begin.
   const boundaryRe = /\n\n(?=\[(?:user|assistant)\]\n|The canvas's materials are also on disk|\[Attached images saved on disk)/g;
   const boundaries = [0];
   let m;
   while ((m = boundaryRe.exec(prompt)) !== null) {
     boundaries.push(m.index + 2);
   }
-  // Also mark the final `\n\n---\n\n` (which separates canvas context from the current question)
   const attachedIdx = prompt.lastIndexOf('\n\n[Attached images saved on disk');
   const searchEnd = attachedIdx >= 0 ? attachedIdx : prompt.length;
   const finalSep = prompt.lastIndexOf('\n\n---\n\n', searchEnd);
@@ -219,7 +218,6 @@ async function compactOversizedPrompt(cwd, runId, prompt) {
   boundaries.push(prompt.length);
   const uniq = [...new Set(boundaries)].sort((a, b) => a - b);
 
-  // Pass 1: offload oversized inlined PDF/File/Record blocks (> 4 KiB) to contextPath pointers.
   let offloadedCount = 0;
   let lineCursor = 1;
   let prevEnd = 0;
@@ -261,8 +259,6 @@ async function compactOversizedPrompt(cwd, runId, prompt) {
     return compact;
   }
 
-  // Pass 2: fallback when remaining conversation itself still exceeds INLINE_PROMPT_LIMIT.
-  // Preserve the opening instructions and the full tail (recent turns + current question).
   const totalLines = countLines(prompt);
   const head = sliceUtf8Head(compact, INLINE_FALLBACK_HEAD);
   const tail = sliceUtf8Tail(compact, INLINE_FALLBACK_TAIL);
@@ -296,6 +292,82 @@ function killTree(proc) {
   }, 3500);
   force.unref?.();
   proc.once('exit', () => clearTimeout(force));
+}
+
+function writeJson(proc, obj) {
+  try {
+    if (!proc?.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) return false;
+    proc.stdin.write(JSON.stringify(obj) + '\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function extractAcpText(content) {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (content.type === 'text' && typeof content.text === 'string') return content.text;
+  if (content.content && typeof content.content === 'object') return extractAcpText(content.content);
+  if (Array.isArray(content)) {
+    return content.map(extractAcpText).filter(Boolean).join('\n');
+  }
+  return '';
+}
+
+function extractAcpToolOutcome(u) {
+  const rawOut = u.rawOutput && typeof u.rawOutput === 'object' ? u.rawOutput : null;
+  const errObj = rawOut?.error ?? u.error;
+  const errText = typeof errObj === 'string'
+    ? errObj
+    : (typeof errObj?.message === 'string' ? errObj.message : undefined);
+  const nonEmptyErrText = typeof errText === 'string' && errText.trim() ? errText.trim() : undefined;
+  const hasErrorObj = !!errObj && (
+    typeof errObj === 'string'
+      ? errObj.trim().length > 0
+      : (typeof errObj === 'object'
+        ? Object.values(errObj).some((v) => (typeof v === 'string' ? v.trim().length > 0 : Boolean(v)))
+        : Boolean(errObj))
+  );
+  const badExitCode = typeof rawOut?.exit_code === 'number' && rawOut.exit_code !== 0;
+  const isError = u.status === 'failed'
+    || u.status === 'error'
+    || u.status === 'cancelled'
+    || hasErrorObj
+    || !!rawOut?.is_error
+    || badExitCode;
+
+  const contentText = extractAcpText(u.content);
+  const rawRes = nonEmptyErrText
+    ?? (isError && hasErrorObj && errObj && typeof errObj === 'object' ? errObj : undefined)
+    ?? (typeof rawOut?.output === 'string' && rawOut.output.trim() ? rawOut.output : undefined)
+    ?? (typeof rawOut?.result === 'string' && rawOut.result.trim() ? rawOut.result : undefined)
+    ?? (contentText.trim() ? contentText : undefined)
+    ?? (rawOut && typeof rawOut === 'object' && Object.keys(rawOut).length > 0 ? rawOut : '');
+
+  const result = typeof rawRes === 'string' ? rawRes.slice(0, 4000) : JSON.stringify(rawRes).slice(0, 4000);
+  return { isError, result };
+}
+
+function summarizeToolLine(tc) {
+  const input = (tc?.rawInput && typeof tc.rawInput === 'object' ? tc.rawInput : null)
+    ?? (tc?.args && typeof tc.args === 'object' ? tc.args : null)
+    ?? {};
+  const candidate = input.CommandLine
+    ?? input.command
+    ?? input.cmd
+    ?? input.AbsolutePath
+    ?? input.TargetFile
+    ?? input.DirectoryPath
+    ?? input.SearchPath
+    ?? input.path
+    ?? input.file_path
+    ?? input.Url
+    ?? input.url
+    ?? tc?.title;
+  if (typeof candidate === 'string' && candidate.trim()) return candidate.trim().slice(0, 400);
+  const s = JSON.stringify(input);
+  return s && s !== '{}' ? s.slice(0, 240) : String(tc?.name || 'tool');
 }
 
 function createAgyRuntime({ log, locateBin } = {}) {
@@ -369,18 +441,22 @@ function createAgyRuntime({ log, locateBin } = {}) {
         runId,
         proc: null,
         text: '',
-        final: null,
         sessionId: null,
         resolvedModel: null,
         startedTools: new Set(),
         endedTools: new Set(),
-        ended: false,
+        asks: new Map(),
+        allowRules: new Set(),
+        pendingRpc: new Map(),
+        nextRpcId: 1,
+        promptActive: false,
+        promptDone: false,
+        closing: false,
         aborted: false,
         timedOut: false,
         errorEmitted: false,
-        resultSeen: false,
-        resultStatus: '',
         lastErr: '',
+        lastToolError: null,
       };
       runs.set(runId, state);
 
@@ -391,38 +467,60 @@ function createAgyRuntime({ log, locateBin } = {}) {
         let watchdog = null;
         let proc = null;
 
+        const rejectAllPending = (err) => {
+          for (const [id, p] of state.pendingRpc) {
+            state.pendingRpc.delete(id);
+            if (p.timer) clearTimeout(p.timer);
+            p.reject(err);
+          }
+        };
+
+        const rpcCall = (method, params, timeoutMs = 0) => new Promise((resolve, reject) => {
+          if (!proc || state.aborted || proc.exitCode !== null || proc.signalCode !== null) {
+            reject(new Error('agy acp process is not running'));
+            return;
+          }
+          const id = state.nextRpcId++;
+          let timer = null;
+          if (timeoutMs > 0) {
+            timer = setTimeout(() => {
+              state.pendingRpc.delete(id);
+              reject(new Error(`agy acp ${method} timed out`));
+            }, timeoutMs);
+            timer.unref?.();
+          }
+          state.pendingRpc.set(id, { resolve, reject, timer });
+          if (!writeJson(proc, { jsonrpc: '2.0', id, method, params })) {
+            state.pendingRpc.delete(id);
+            if (timer) clearTimeout(timer);
+            reject(new Error(`failed to write agy acp ${method}`));
+          }
+        });
+
         try {
           // Materialize attached images and any oversized prompt under .thoughtdag/materials/ before snapshotting cwd
-          const imagePaths = await materializeImages(cwd, runId, req.images);
+          const materializedImages = await materializeImages(cwd, runId, req.images);
           let prompt = String(req.prompt ?? '');
-          if (imagePaths.length > 0) {
-            prompt += '\n\n[Attached images saved on disk; inspect them with view_file if needed:]\n' + imagePaths.map((p) => `- ${p}`).join('\n');
+          if (materializedImages.length > 0) {
+            prompt += '\n\n[Attached images saved on disk; inspect them with view_file if needed:]\n'
+              + materializedImages.map((img) => `- ${img.path}`).join('\n');
           }
           prompt = await compactOversizedPrompt(cwd, runId, prompt);
 
           const before = await snapshotDir(cwd).catch(() => null);
-          const permArgs = await permissionFlagsFor(cwd);
+          const guard = await guardConfigFor(cwd);
           if (state.aborted) {
             mark({ type: 'run_end', text: '', how: 'aborted' });
             return;
           }
+
           const model = req.model && typeof req.model === 'object' && req.model.id && req.model.id !== 'default' ? String(req.model.id) : null;
           const resumeId = safeSessionId(req.sessionId) || sessionIdOf(req.sessionPath);
 
-          const commonArgs = ['--output-format', 'stream-json', '--disable-slash-commands', ...permArgs];
-          if (model) commonArgs.push('--model', model);
-          if (resumeId) commonArgs.push('--conversation', resumeId);
-
-          const usePrint = Buffer.byteLength(prompt, 'utf8') <= PROMPT_ARG_LIMIT && !prompt.includes('\0');
-          const args = usePrint
-            ? ['--print', prompt, ...commonArgs]
-            : ['--input-format', 'stream-json', ...commonArgs];
-          const stdio = usePrint ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'];
-
-          proc = spawn(b, args, {
+          proc = spawn(b, guard.args, {
             cwd,
             env: childEnv(),
-            stdio,
+            stdio: ['pipe', 'pipe', 'pipe'],
             detached: process.platform !== 'win32',
           });
           proc.stdin?.on('error', () => {});
@@ -432,250 +530,325 @@ function createAgyRuntime({ log, locateBin } = {}) {
           proc.stderr.setEncoding('utf8');
           state.proc = proc;
 
-          let buf = '';
-          const handle = (m, done) => {
-            if (!m || typeof m !== 'object') return;
-            switch (m.event) {
-              case 'init': {
-                const cid = m.conversation_id || m.init?.conversation_id || null;
-                if (typeof cid === 'string' && cid) state.sessionId = cid;
-                const resolvedModel = typeof m.init?.model === 'string' && m.init.model ? m.init.model : null;
-                if (resolvedModel) state.resolvedModel = resolvedModel;
-                const modelId = model ?? resolvedModel;
-                mark({
-                  type: 'session',
-                  sessionId: state.sessionId,
-                  sessionFile: sessionFileSync(state.sessionId),
-                  model: modelId
-                    ? {
-                        provider: 'agy',
-                        id: modelId,
-                        name: modelId,
-                        ...(model && resolvedModel && resolvedModel !== model ? { resolved: resolvedModel } : {}),
-                      }
-                    : null,
-                  cwd,
-                });
+          const handleUpdate = (u) => {
+            if (!u || typeof u !== 'object' || !state.promptActive) return;
+            switch (u.sessionUpdate) {
+              case 'agent_message_chunk': {
+                const delta = extractAcpText(u.content);
+                if (delta) {
+                  state.text += delta;
+                  mark({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
+                }
                 break;
               }
-              case 'step_update': {
-                const u = m.step_update ?? {};
-                if (u.step_type === 'agent_response' || u.step_type === 'model_response' || u.step_type === 'thinking') {
-                  if (typeof u.text_delta === 'string' && u.text_delta) {
-                    state.text += u.text_delta;
-                    mark({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: u.text_delta } });
-                  }
-                  if (typeof u.thinking_delta === 'string' && u.thinking_delta) {
-                    mark({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: u.thinking_delta } });
-                  }
-                } else if (u.step_type === 'tool' || u.step_type === 'tool_call' || u.step_type === 'subagent') {
-                  const callId = (typeof u.tool_info?.call_id === 'string' && u.tool_info.call_id)
-                    || `${u.conversation_id || state.sessionId || 'agy'}-step-${u.step_index ?? 'x'}`;
-                  const toolName = u.tool_name || u.tool_info?.name || (u.step_type === 'subagent' ? 'invoke_subagent' : 'tool');
-                  const rawParams = (u.tool_info?.parameters && typeof u.tool_info.parameters === 'object' ? u.tool_info.parameters : null)
-                    ?? (u.tool_info?.args && typeof u.tool_info.args === 'object' ? u.tool_info.args : null)
-                    ?? {};
-                  const argsObj = u.step_type === 'subagent' && Array.isArray(u.subagent_info?.subagents)
-                    ? {
-                        subagents: u.subagent_info.subagents
-                          .map((s) => `${s.type_name || 'subagent'}:${s.conversation_id || ''}`)
-                          .join(', '),
-                        ...rawParams,
-                      }
-                    : rawParams;
+              case 'agent_thought_chunk': {
+                const delta = extractAcpText(u.content);
+                if (delta) {
+                  mark({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta } });
+                }
+                break;
+              }
+              case 'tool_call':
+              case 'tool_call_update': {
+                const callId = (typeof u.toolCallId === 'string' && u.toolCallId)
+                  || `${state.sessionId || 'agy'}-tool-${state.startedTools.size + 1}`;
+                const toolName = u.name || u.title || 'tool';
+                const argsObj = (u.args && typeof u.args === 'object' ? u.args : null)
+                  ?? (u.rawInput && typeof u.rawInput === 'object' ? u.rawInput : null)
+                  ?? (u.title ? { title: u.title } : {});
+                const st = String(u.status || '').toLowerCase();
 
-                  if (u.state === 'ACTIVE' || u.state === 'running') {
-                    if (!state.startedTools.has(callId)) {
-                      state.startedTools.add(callId);
-                      mark({ type: 'tool_execution_start', toolCallId: callId, toolName, args: argsObj });
-                    }
-                  } else if (u.state === 'DONE' || u.state === 'completed' || u.state === 'ERROR' || u.state === 'error' || u.state === 'failed') {
-                    if (!state.startedTools.has(callId)) {
-                      state.startedTools.add(callId);
-                      mark({ type: 'tool_execution_start', toolCallId: callId, toolName, args: argsObj });
-                    }
-                    if (!state.endedTools.has(callId)) {
-                      state.endedTools.add(callId);
-                      const errObj = u.tool_info?.error;
-                      const errText = typeof errObj === 'string'
-                        ? errObj
-                        : (typeof errObj?.message === 'string' ? errObj.message : undefined);
-                      const nonEmptyErrText = typeof errText === 'string' && errText.trim() ? errText : undefined;
-                      const hasErrorObj = !!errObj && (
-                        typeof errObj === 'string'
-                          ? errObj.trim().length > 0
-                          : (typeof errObj === 'object'
-                            ? Object.values(errObj).some((v) => (typeof v === 'string' ? v.trim().length > 0 : Boolean(v)))
-                            : Boolean(errObj))
-                      );
-                      const isError = u.state === 'ERROR' || u.state === 'error' || u.state === 'failed' || hasErrorObj || !!u.tool_info?.is_error;
-                      const rawRes = nonEmptyErrText
-                        ?? (isError && hasErrorObj && errObj && typeof errObj === 'object' ? errObj : undefined)
-                        ?? u.tool_info?.output
-                        ?? u.tool_info?.result
-                        ?? '';
-                      const result = typeof rawRes === 'string' ? rawRes.slice(0, 4000) : JSON.stringify(rawRes).slice(0, 4000);
-                      mark({ type: 'tool_execution_end', toolCallId: callId, toolName, result, isError });
-                    }
-                  }
+                if (!state.startedTools.has(callId)) {
+                  state.startedTools.add(callId);
+                  mark({ type: 'tool_execution_start', toolCallId: callId, toolName, args: argsObj });
                 }
-                break;
-              }
-              case 'result': {
-                const res = m.result ?? {};
-                state.resultSeen = true;
-                state.resultStatus = typeof res.status === 'string' ? res.status : '';
-                if (!state.sessionId && typeof res.conversation_id === 'string' && res.conversation_id) {
-                  state.sessionId = res.conversation_id;
-                }
-                state.final = typeof res.response === 'string' && res.response ? res.response : null;
-                if (state.resultStatus !== 'SUCCESS') {
-                  const canceled = state.resultStatus === 'CANCELED' || state.resultStatus === 'INTERRUPTED';
-                  if (state.aborted && !state.timedOut && canceled) {
-                    done('aborted');
-                  } else {
-                    const rawResErr = typeof res.error === 'string'
-                      ? res.error.trim()
-                      : (typeof res.error?.message === 'string' ? res.error.message.trim() : '');
-                    const errText = rawResErr
-                      || res.finished_reason
-                      || `agy ended with status ${state.resultStatus || 'UNKNOWN'}`;
-                    if (!state.errorEmitted) {
-                      state.errorEmitted = true;
-                      mark({ type: 'run_error', message: errText });
+                if (st === 'completed' || st === 'failed' || st === 'error' || st === 'cancelled') {
+                  if (!state.endedTools.has(callId)) {
+                    state.endedTools.add(callId);
+                    const { isError, result } = extractAcpToolOutcome(u);
+                    if (isError && result.trim()) {
+                      state.lastToolError = { name: toolName, message: result.trim().slice(0, 600) };
                     }
-                    done('error');
+                    mark({ type: 'tool_execution_end', toolCallId: callId, toolName, result, isError });
                   }
-                } else {
-                  done('end');
                 }
                 break;
               }
               default:
+                // usage_update, session_info_update, available_commands_update, etc. still prove liveness
+                lastEvent = Date.now();
                 break;
             }
           };
 
-          const finished = new Promise((resolve) => {
-            const done = (how) => {
-              if (state.ended) return;
-              state.ended = true;
-              resolve(how);
+          const handlePermissionRequest = (rpcId, params) => {
+            lastEvent = Date.now();
+            const tc = params?.toolCall ?? {};
+            const options = Array.isArray(params?.options) ? params.options : [];
+            const allowOnceOpt = options.find((o) => o?.kind === 'allow_once')
+              || options.find((o) => o?.kind === 'allow_always')
+              || options.find((o) => /allow/i.test(String(o?.optionId || o?.name || '')))
+              || options[0];
+            const allowAlwaysOpt = options.find((o) => o?.kind === 'allow_always') || null;
+            const rejectOpt = options.find((o) => o?.kind === 'reject_once')
+              || options.find((o) => o?.kind === 'reject_always')
+              || options.find((o) => /deny|reject/i.test(String(o?.optionId || o?.name || '')))
+              || null;
+
+            const callId = typeof tc.toolCallId === 'string' && tc.toolCallId ? tc.toolCallId : null;
+            const toolName = tc.name || tc.kind || 'tool';
+            const argsObj = (tc.args && typeof tc.args === 'object' ? tc.args : null)
+              ?? (tc.rawInput && typeof tc.rawInput === 'object' ? tc.rawInput : null)
+              ?? {};
+            if (callId && !state.startedTools.has(callId)) {
+              state.startedTools.add(callId);
+              mark({ type: 'tool_execution_start', toolCallId: callId, toolName, args: argsObj });
+            }
+
+            const line = summarizeToolLine(tc);
+            const title = `${toolName} needs approval`;
+            const rule = allowAlwaysOpt ? `agy:${toolName}` : null;
+            const reqId = `acp-perm-${rpcId}`;
+
+            const sendSelected = (opt) => {
+              if (opt?.optionId != null) {
+                writeJson(proc, { jsonrpc: '2.0', id: rpcId, result: { outcome: { outcome: 'selected', optionId: opt.optionId } } });
+              } else {
+                writeJson(proc, { jsonrpc: '2.0', id: rpcId, result: { outcome: { outcome: 'cancelled' } } });
+              }
             };
 
-            const processLine = (line) => {
-              if (!line.trim()) return;
-              let m;
-              try { m = JSON.parse(line); } catch { return; }
-              handle(m, done);
-            };
+            if (guard.mode === 'allow' && allowOnceOpt) {
+              sendSelected(allowAlwaysOpt || allowOnceOpt);
+              mark({ type: 'question_answered', id: reqId, outcome: 'allowed-session', value: null, auto: true, title, message: line, rule });
+              return;
+            }
+            if (rule && state.allowRules.has(rule) && (allowAlwaysOpt || allowOnceOpt)) {
+              sendSelected(allowAlwaysOpt || allowOnceOpt);
+              mark({ type: 'question_answered', id: reqId, outcome: 'allowed-session', value: null, auto: true, title, message: line, rule });
+              return;
+            }
 
-            proc.stdout.on('data', (d) => {
-              buf += String(d);
-              let i;
-              while ((i = buf.indexOf('\n')) >= 0) {
-                const line = buf.slice(0, i);
-                buf = buf.slice(i + 1);
-                processLine(line);
-              }
-            });
-
-            proc.stderr.on('data', (d) => {
-              const text = String(d);
-              const s = cleanErrorText(text);
-              if (s) state.lastErr = s;
-              say('[agy stderr] ' + text.trim().slice(0, 400));
-            });
-
-            proc.on('error', (e) => {
-              if (!state.errorEmitted) {
-                state.errorEmitted = true;
-                mark({ type: 'run_error', message: 'spawn error: ' + e.message });
-              }
-              done('error');
-            });
-
-            proc.on('close', (code, signal) => {
-              if (buf.trim()) {
-                processLine(buf);
-                buf = '';
-              }
-              if (!state.ended) {
-                if (state.aborted && !state.timedOut) {
-                  done('aborted');
-                } else if (code !== 0 || signal) {
-                  if (!state.errorEmitted) {
-                    state.errorEmitted = true;
-                    mark({ type: 'run_error', message: `agy exited (${signal || code})${state.lastErr ? ': ' + state.lastErr : ''}` });
-                  }
-                  done('error');
-                } else if (!state.resultSeen) {
-                  if (!state.errorEmitted) {
-                    state.errorEmitted = true;
-                    mark({ type: 'run_error', message: `agy exited without a result event${state.lastErr ? ': ' + state.lastErr : ''}` });
-                  }
-                  done('error');
+            state.asks.set(reqId, (answer) => {
+              const yes = !!answer?.confirmed;
+              const forSession = yes && answer?.scope === 'session' && !!rule;
+              if (forSession) state.allowRules.add(rule);
+              if (yes && (allowAlwaysOpt || allowOnceOpt)) {
+                sendSelected(forSession && allowAlwaysOpt ? allowAlwaysOpt : allowOnceOpt);
+                mark({ type: 'question_answered', id: reqId, outcome: forSession ? 'allowed-session' : 'allowed-once', value: null, ...(forSession ? { rule } : {}) });
+              } else {
+                if (answer?.cancelled) {
+                  writeJson(proc, { jsonrpc: '2.0', id: rpcId, result: { outcome: { outcome: 'cancelled' } } });
                 } else {
-                  done('end');
+                  sendSelected(rejectOpt);
                 }
+                mark({ type: 'question_answered', id: reqId, outcome: answer?.cancelled ? 'cancelled' : 'rejected', value: null });
               }
             });
 
-            const checkMs = Math.min(15000, Math.max(50, Math.floor(IDLE / 3)));
-            watchdog = setInterval(() => {
-              if (Date.now() - lastEvent < IDLE) return;
-              state.timedOut = true;
-              state.aborted = true;
-              if (!state.errorEmitted) {
-                state.errorEmitted = true;
-                mark({ type: 'run_error', message: `no activity for ${IDLE >= 60000 ? Math.round(IDLE / 60000) + ' min' : Math.round(IDLE / 1000) + ' s'}; the turn was stopped` });
+            mark({
+              type: 'question',
+              kind: 'confirm',
+              id: reqId,
+              rule,
+              title,
+              message: line,
+              options: [],
+              placeholder: null,
+              prefill: null,
+              paths: [],
+              suggest: null,
+            });
+          };
+
+          const handleMessage = (m) => {
+            if (!m || typeof m !== 'object') return;
+            // JSON-RPC response to our outgoing call
+            if (m.id != null && !m.method) {
+              const p = state.pendingRpc.get(m.id);
+              if (!p) return;
+              state.pendingRpc.delete(m.id);
+              if (p.timer) clearTimeout(p.timer);
+              if (m.error) {
+                const msg = typeof m.error === 'string'
+                  ? m.error
+                  : (m.error.message || JSON.stringify(m.error));
+                p.reject(new Error(msg));
+              } else {
+                p.resolve(m.result);
               }
-              killTree(proc);
-              done('error');
-            }, checkMs);
-            watchdog.unref?.();
+              return;
+            }
+            // Incoming JSON-RPC request from agent -> client
+            if (m.id != null && typeof m.method === 'string') {
+              if (m.method === 'session/request_permission') {
+                handlePermissionRequest(m.id, m.params);
+              } else {
+                writeJson(proc, { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not supported: ${m.method}` } });
+              }
+              return;
+            }
+            // Incoming JSON-RPC notification
+            if (m.method === 'session/update') {
+              handleUpdate(m.params?.update);
+            }
+          };
+
+          let buf = '';
+          const processLine = (line) => {
+            if (!line.trim()) return;
+            let m;
+            try { m = JSON.parse(line); } catch { return; }
+            handleMessage(m);
+          };
+
+          proc.stdout.on('data', (d) => {
+            buf += String(d);
+            let i;
+            while ((i = buf.indexOf('\n')) >= 0) {
+              const line = buf.slice(0, i);
+              buf = buf.slice(i + 1);
+              processLine(line);
+            }
           });
 
-          if (!usePrint) {
-            try {
-              proc.stdin.write(JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n');
-              proc.stdin.end();
-            } catch { /* process exited early */ }
+          proc.stderr.on('data', (d) => {
+            const text = String(d);
+            const s = cleanErrorText(text);
+            if (s) state.lastErr = s;
+            say('[agy acp stderr] ' + text.trim().slice(0, 400));
+          });
+
+          proc.on('error', (e) => {
+            rejectAllPending(new Error('spawn error: ' + e.message));
+          });
+
+          proc.on('close', (code, signal) => {
+            if (buf.trim()) {
+              processLine(buf);
+              buf = '';
+            }
+            if (!state.closing && !state.promptDone) {
+              const reason = state.aborted
+                ? 'aborted'
+                : `agy acp exited (${signal || code})${state.lastErr ? ': ' + state.lastErr : ''}`;
+              rejectAllPending(new Error(reason));
+            }
+          });
+
+          const checkMs = Math.min(15000, Math.max(50, Math.floor(IDLE / 3)));
+          watchdog = setInterval(() => {
+            // Never time out while waiting for the person to answer an approval card
+            if (state.asks.size > 0) {
+              lastEvent = Date.now();
+              return;
+            }
+            if (Date.now() - lastEvent < IDLE) return;
+            state.timedOut = true;
+            state.aborted = true;
+            const msg = `no activity for ${IDLE >= 60000 ? Math.round(IDLE / 60000) + ' min' : Math.round(IDLE / 1000) + ' s'}; the turn was stopped`;
+            if (!state.errorEmitted) {
+              state.errorEmitted = true;
+              mark({ type: 'run_error', message: msg });
+            }
+            rejectAllPending(new Error(msg));
+            killTree(proc);
+          }, checkMs);
+          watchdog.unref?.();
+
+          // 1. ACP initialize
+          const initRes = await rpcCall('initialize', {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: 'thoughtdag', version: '0.1.0' },
+          }, RPC_SETUP_TIMEOUT_MS);
+
+          // 2. Create or resume session (replayed session/update events during session/load are ignored while promptActive=false)
+          const sessRes = resumeId
+            ? await rpcCall('session/load', { sessionId: resumeId, cwd, mcpServers: [] }, RPC_SETUP_TIMEOUT_MS)
+            : await rpcCall('session/new', { cwd, mcpServers: [] }, RPC_SETUP_TIMEOUT_MS);
+
+          state.sessionId = (typeof sessRes?.sessionId === 'string' && sessRes.sessionId) ? sessRes.sessionId : (resumeId || null);
+          state.resolvedModel = typeof sessRes?.models?.currentModelId === 'string' && sessRes.models.currentModelId
+            ? sessRes.models.currentModelId
+            : null;
+
+          // 3. Select requested model & auto mode if configured
+          if (model && model !== state.resolvedModel) {
+            await rpcCall('session/set_model', { sessionId: state.sessionId, modelId: model }, RPC_SETUP_TIMEOUT_MS);
+            state.resolvedModel = model;
+          }
+          if (guard.mode === 'auto' && state.sessionId) {
+            await rpcCall('session/set_mode', { sessionId: state.sessionId, modeId: 'auto' }, 10000).catch(() => {});
           }
 
-          let how = await finished;
-
-          // Wait for the process to actually exit (up to 8s) so we can verify exitCode === 0
-          await new Promise((resolve) => {
-            if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
-            const t = setTimeout(() => { killTree(proc); resolve(); }, 8000);
-            t.unref?.();
-            proc.once('exit', () => { clearTimeout(t); resolve(); });
+          const modelId = model ?? state.resolvedModel;
+          mark({
+            type: 'session',
+            sessionId: state.sessionId,
+            sessionFile: sessionFileSync(state.sessionId),
+            model: modelId
+              ? {
+                  provider: 'agy',
+                  id: modelId,
+                  name: modelId,
+                  ...(model && state.resolvedModel && state.resolvedModel !== model ? { resolved: state.resolvedModel } : {}),
+                }
+              : null,
+            cwd,
           });
 
-          if (state.timedOut) {
-            how = 'error';
-          } else if (state.aborted) {
-            how = 'aborted';
-          } else {
-            const badExit = proc.exitCode !== 0 || proc.signalCode !== null;
-            const badResult = !state.resultSeen || state.resultStatus !== 'SUCCESS';
-            if (badExit || badResult) {
-              if (!state.errorEmitted) {
-                state.errorEmitted = true;
-                const reason = badExit
-                  ? `agy exited (${proc.signalCode || (proc.exitCode ?? 'timeout')})${state.lastErr ? ': ' + state.lastErr : ''}`
-                  : `agy ended with status ${state.resultStatus || 'UNKNOWN'}`;
-                mark({ type: 'run_error', message: reason });
-              }
-              how = 'error';
+          // 4. Send prompt (native ACP image blocks when supported, plus disk paths for tools)
+          const promptBlocks = [{ type: 'text', text: prompt }];
+          if (initRes?.agentCapabilities?.promptCapabilities?.image && materializedImages.length > 0) {
+            for (const img of materializedImages) {
+              promptBlocks.push({ type: 'image', data: img.data, mimeType: img.mimeType });
             }
           }
+
+          state.promptActive = true;
+          const promptRes = await rpcCall('session/prompt', {
+            sessionId: state.sessionId,
+            prompt: promptBlocks,
+          });
+          state.promptDone = true;
+
+          let how = 'end';
+          const stopReason = typeof promptRes?.stopReason === 'string' ? promptRes.stopReason : '';
+          if (state.timedOut) {
+            how = 'error';
+          } else if (state.aborted || stopReason === 'cancelled') {
+            how = 'aborted';
+          } else if (stopReason === 'refusal') {
+            if (!state.errorEmitted) {
+              state.errorEmitted = true;
+              mark({ type: 'run_error', message: 'Antigravity refused to complete this turn.' });
+            }
+            how = 'error';
+          } else if (!state.text.trim() && state.lastToolError) {
+            const detailLine = state.lastToolError.message.split(/\r?\n/).slice(0, 3).join(' ').trim().slice(0, 320);
+            if (!state.errorEmitted) {
+              state.errorEmitted = true;
+              mark({ type: 'run_error', message: `Tool "${state.lastToolError.name}" failed with no response: ${detailLine}` });
+            }
+            how = 'error';
+          }
+
+          // 5. Gracefully close ACP server so transcript flushes to disk
+          state.closing = true;
+          try { proc.stdin.end(); } catch { /* gone */ }
+          await new Promise((resolve) => {
+            if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
+            const grace = setTimeout(() => { killTree(proc); }, 600);
+            const hard = setTimeout(() => { killTree(proc); resolve(); }, 3500);
+            grace.unref?.();
+            hard.unref?.();
+            proc.once('exit', () => { clearTimeout(grace); clearTimeout(hard); resolve(); });
+          });
 
           if (state.sessionId) {
             const file = await sessionFileFor(state.sessionId);
             if (file) {
-              const modelId = model ?? state.resolvedModel;
               mark({
                 type: 'session',
                 sessionId: state.sessionId,
@@ -703,13 +876,22 @@ function createAgyRuntime({ log, locateBin } = {}) {
             }
           }
 
-          mark({ type: 'run_end', text: state.text || state.final || '', how });
+          mark({ type: 'run_end', text: state.text, how });
         } catch (e) {
-          if (!state.errorEmitted) {
-            state.errorEmitted = true;
-            mark({ type: 'run_error', message: e instanceof Error ? e.message : String(e) });
+          state.closing = true;
+          if (proc) {
+            try { proc.stdin.end(); } catch { /* gone */ }
+            killTree(proc);
           }
-          mark({ type: 'run_end', text: state.text || state.final || '', how: 'error' });
+          if (state.aborted && !state.timedOut) {
+            mark({ type: 'run_end', text: state.text, how: 'aborted' });
+          } else {
+            if (!state.errorEmitted) {
+              state.errorEmitted = true;
+              mark({ type: 'run_error', message: e instanceof Error ? e.message : String(e) });
+            }
+            mark({ type: 'run_end', text: state.text, how: 'error' });
+          }
         } finally {
           if (watchdog) clearInterval(watchdog);
           runs.delete(runId);
@@ -723,17 +905,34 @@ function createAgyRuntime({ log, locateBin } = {}) {
       const r = runs.get(runId);
       if (!r) return false;
       r.aborted = true;
+      for (const [id, respond] of r.asks) {
+        r.asks.delete(id);
+        respond({ cancelled: true });
+      }
+      if (r.sessionId && r.proc) {
+        writeJson(r.proc, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: r.sessionId } });
+      }
       killTree(r.proc);
       return true;
     },
 
-    answer() {
-      return false;
+    answer(runId, requestId, response) {
+      const r = runs.get(runId);
+      const respond = r?.asks.get(String(requestId));
+      if (!respond) return false;
+      r.asks.delete(String(requestId));
+      const a = response && typeof response === 'object' ? response : { confirmed: !!response };
+      respond(a.cancelled ? { cancelled: true } : a);
+      return true;
     },
 
     shutdown() {
       for (const r of runs.values()) {
         r.aborted = true;
+        for (const [id, respond] of r.asks) {
+          r.asks.delete(id);
+          respond({ cancelled: true });
+        }
         killTree(r.proc);
       }
     },

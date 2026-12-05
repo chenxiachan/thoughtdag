@@ -191,7 +191,7 @@ export async function runNodeGeneration(
   set((state) => ({
     nodes: state.nodes.map((n) =>
       n.id === nodeId
-        ? { ...n, data: { ...n.data, generationFailed: undefined, reasoning: undefined, restreaming: n.data.response ? true : undefined } }
+        ? { ...n, data: { ...n.data, generationFailed: undefined, generationError: undefined, reasoning: undefined, restreaming: n.data.response ? true : undefined } }
         : n
     ),
   }));
@@ -233,7 +233,7 @@ export async function runNodeGeneration(
   // live sweep firing while the agent works does not append it a second time
   let harnessClaim: Promise<boolean> | null = null;
 
-  const writeFinal = (response: string, failed = false) => {
+  const writeFinal = (response: string, failed = false, errorDetail?: string) => {
     if (!isCurrent()) return; // superseded: a newer generation owns this node
     const tokenCount = countTokens(question + response);
     const modelUsed = actualModel ?? requestedModel;
@@ -268,7 +268,7 @@ export async function runNodeGeneration(
         const reasoningTokens = kept.some(({ rt }) => rt) ? [...kept.map(({ rt }) => rt), undefined] : undefined;
         const generatedAts = [...kept.map(({ at }) => at), now];
         const editedAts = [...kept.map(({ ed }) => ed), undefined];
-        return { ...n, data: { ...n.data, response, responses, questions, generatedBy, gatewaySearches, generatedEfforts, reasonings, reasoningTokens, generatedAts, editedAts, reasoning: undefined, restreaming: undefined, pendingApprovals: undefined, agentTrace: undefined, responseIndex: responses.length - 1, isLoading: false, tokenCount, generationFailed: failed || undefined, references, highlights: pruneHighlights(n.data.highlights, response), lastContextHash: contextHash, lastContextParts: contextParts, lastGeneratedAt: now } };
+        return { ...n, data: { ...n.data, response, responses, questions, generatedBy, gatewaySearches, generatedEfforts, reasonings, reasoningTokens, generatedAts, editedAts, reasoning: undefined, restreaming: undefined, pendingApprovals: undefined, agentTrace: undefined, responseIndex: responses.length - 1, isLoading: false, tokenCount, generationFailed: failed || undefined, generationError: failed ? (errorDetail || undefined) : undefined, references, highlights: pruneHighlights(n.data.highlights, response), lastContextHash: contextHash, lastContextParts: contextParts, lastGeneratedAt: now } };
       }),
     }));
   };
@@ -459,7 +459,7 @@ export async function runNodeGeneration(
             if (n.id !== nodeId) return n;
             const trace = [...(n.data.agentTrace ?? [])];
             if (call.phase === 'start') trace.push({ id: call.id || `${trace.length}`, name: call.name, query: call.query, status: 'running', startedAt: now });
-            else { const i = trace.findIndex((e) => e.id === call.id && e.status === 'running'); if (i >= 0) trace[i] = { ...trace[i], status: call.isError ? 'error' : 'ok', endedAt: now }; }
+            else { const i = trace.findIndex((e) => e.id === call.id && e.status === 'running'); if (i >= 0) trace[i] = { ...trace[i], status: call.isError ? 'error' : 'ok', ...(call.error ? { error: call.error } : {}), endedAt: now }; }
             return { ...n, data: { ...n.data, agentTrace: trace } };
           }),
         }));
@@ -588,7 +588,7 @@ export async function runNodeGeneration(
       } else {
         toast('error', fmt(t('toast.generationFailed'), { message }));
       }
-      writeFinal(partial || t('node.failedPlaceholder'), true);
+      writeFinal(partial || t('node.failedPlaceholder'), true, message);
     }
     get().settleNode(nodeId);
   }

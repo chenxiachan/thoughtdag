@@ -529,9 +529,13 @@ export async function agentCallStream(
             callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name, query, phase: 'start' });
             break;
           }
-          case 'tool_execution_end':
-            callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name: String(event.toolName ?? 'tool'), query: '', phase: 'end', isError: !!event.isError });
+          case 'tool_execution_end': {
+            const isError = !!event.isError;
+            const rawErr = isError && typeof event.result === 'string' ? event.result.trim() : '';
+            const error = rawErr ? rawErr.slice(0, 600) : undefined;
+            callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name: String(event.toolName ?? 'tool'), query: '', phase: 'end', isError, ...(error ? { error } : {}) });
             break;
+          }
           case 'extension_ui_cancelled': {
             // an extension's own question, withdrawn: the run goes on with the
             // dialog's default; the trace says so, the terminal is where to answer

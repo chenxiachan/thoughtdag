@@ -269,7 +269,7 @@ export const zh: Record<keyof typeof en, string> = {
   'agent.permAskClaude': '改文件、跑命令之前先问你。',
   'agent.permAskCodex': '在工作区沙箱里直接做，要越出沙箱时先问你。',
   'agent.permAskPi': '工作目录之外的读写和命令先问你。',
-  'agent.permAskAgy': '在沙箱审查模式下运行；在非交互运行中需要确认的操作会被拦截。',
+  'agent.permAskAgy': '在工作区沙箱里运行，需要越界或执行受限命令时会先在节点上向你确认。',
   'agent.permAskHarness': '按这个会话在 Harness 里的权限设置，越界的操作先问你。',
   'agent.permAutoClaude': '由它的自动模式判断每一步，判断有风险的才问你。',
   'agent.permAutoCodex': '要越出沙箱时先交给它的自动审查，被拒绝的才问你。',
