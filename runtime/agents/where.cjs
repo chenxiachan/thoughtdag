@@ -9,7 +9,8 @@
 // so the picker can say where it looked when a runtime is missing.
 'use strict';
 
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const { createRequire } = require('node:module');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -83,9 +84,9 @@ async function searchDirs(extraHomes = []) {
 
 async function executable(p) { try { await fsp.access(p, fs.constants.X_OK); return true; } catch { return false; } }
 
-/** The first executable called `name` (Windows tries .cmd and .exe too): `{ path, searched }`, path null when nowhere. */
+/** The first executable called `name` (Windows prefers a native executable in each directory). */
 async function locate(name, extraHomes = []) {
-  const names = isWin ? [`${name}.cmd`, `${name}.exe`, name] : [name];
+  const names = isWin ? [`${name}.exe`, `${name}.cmd`, name] : [name];
   const searched = await searchDirs(extraHomes);
   for (const d of searched) for (const n of names) { const p = path.join(d, n); if (await executable(p)) return { path: p, searched }; }
   return { path: null, searched };
@@ -96,4 +97,84 @@ function childEnv(extraHomes = []) {
   return { ...process.env, PATH: dirsSync(extraHomes, loginSeen).join(path.delimiter) };
 }
 
-module.exports = { locate, childEnv, searchDirs, loginPath };
+const NPM_PACKAGES = {
+  codex: ['@openai/codex'],
+  claude: ['@anthropic-ai/claude-code'],
+  pi: ['@earendil-works/pi-coding-agent', '@mariozechner/pi-coding-agent'],
+};
+
+function isFile(file) {
+  try { return fs.statSync(file).isFile(); } catch { return false; }
+}
+
+function codexNative(packageDir) {
+  const architecture = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+  if (!architecture) return null;
+  let platformDir = packageDir;
+  try {
+    const fromCodex = createRequire(path.join(packageDir, 'package.json'));
+    platformDir = path.dirname(fromCodex.resolve(`@openai/codex-win32-${process.arch}/package.json`));
+  } catch (err) {
+    if (err.code !== 'MODULE_NOT_FOUND') throw err;
+  }
+  const binary = path.join(platformDir, 'vendor', `${architecture}-pc-windows-msvc`, 'bin', 'codex.exe');
+  return isFile(binary) ? binary : null;
+}
+
+// A Windows npm .cmd is a batch file. Resolve the installed package's entry
+// so arguments and the agent's stdio go straight to a real executable.
+function agentCommand(bin, args) {
+  if (!isWin || path.extname(bin).toLowerCase() !== '.cmd') return [bin, args];
+
+  const shimDir = path.dirname(path.resolve(bin));
+  const name = path.basename(bin, path.extname(bin)).toLowerCase();
+  if (!Object.hasOwn(NPM_PACKAGES, name)) throw new Error(`Unsupported agent batch file: ${bin}`);
+  const unsupported = () => new Error(`Cannot launch ${name}: no supported npm executable or JavaScript entry for ${bin}`);
+  // Read only the quoted, shim-relative target of the generated command.
+  // Multiple versions can coexist, so use the package this shim points to.
+  const normalize = (file) => file.replaceAll('\\', '/').toLowerCase();
+  const shim = fs.readFileSync(bin, 'utf8');
+  const targets = new Set(Array.from(
+    shim.matchAll(/"%(?:dp0%[\\/]|~dp0[\\/]?)([^"\r\n]+)"[ \t]+%\*/gi),
+    (match) => normalize(match[1]),
+  ));
+  if (targets.size !== 1) throw unsupported();
+  const [relativeTarget] = targets;
+  const pkg = NPM_PACKAGES[name].find((candidate) => relativeTarget.startsWith(`node_modules/${candidate}/`));
+  if (!pkg) throw unsupported();
+
+  const dir = path.join(shimDir, 'node_modules', pkg);
+  const manifest = path.join(dir, 'package.json');
+  if (!isFile(manifest)) throw unsupported();
+  const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  const entry = typeof metadata.bin === 'string' ? metadata.bin : metadata.bin?.[name];
+  if (metadata.name !== pkg || typeof entry !== 'string') throw unsupported();
+  const target = path.resolve(dir, entry);
+  const relative = normalize(path.relative(shimDir, target));
+  if (relative !== relativeTarget || !relative.startsWith(`node_modules/${pkg}/`) || !isFile(target)) throw unsupported();
+
+  const native = name === 'codex' ? codexNative(dir) : null;
+  if (native) return [native, args];
+  const extension = path.extname(target).toLowerCase();
+  if (extension === '.exe') return [target, args];
+  if (!['.js', '.cjs', '.mjs'].includes(extension)) throw unsupported();
+
+  const interpreter = [shimDir, ...dirsSync([], loginSeen)]
+    .filter(path.isAbsolute)
+    .map((directory) => path.join(directory, 'node.exe'))
+    .find(isFile);
+  if (!interpreter) throw new Error(`Cannot launch ${name}: node.exe was not found`);
+  return [interpreter, [target, ...args]];
+}
+
+function spawnAgent(bin, args, options) {
+  const [command, argv] = agentCommand(bin, args);
+  return spawn(command, argv, options);
+}
+
+function execAgentFile(bin, args, options, callback) {
+  const [command, argv] = agentCommand(bin, args);
+  return execFile(command, argv, options, callback);
+}
+
+module.exports = { locate, childEnv, searchDirs, loginPath, spawnAgent, execAgentFile };
