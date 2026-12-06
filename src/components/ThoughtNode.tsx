@@ -131,7 +131,8 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   const glyphTier = zoomTier === 'glyph' && zoomedOut;
   // Handles move to hug the seal at glyph tier — tell React Flow to re-measure
   const updateNodeInternals = useUpdateNodeInternals();
-  useEffect(() => { updateNodeInternals(id); }, [glyphTier, id, updateNodeInternals]);
+  const sealHalf = (data.isEvaluator || data.digestOf || (data.summaryTypes?.[data.responseIndex] || activeSummary(data))) ? 56 : 32;
+  useEffect(() => { updateNodeInternals(id); }, [glyphTier, sealHalf, id, updateNodeInternals]);
   // Upstream changed since this answer was written (see recomputeStaleness)
   const isStale = useStore((s) => s.staleIds.includes(id) && !staleHiddenByJudge(s, id));
   const staleVerdict = useStore((s) => currentStaleVerdict(s, id));
@@ -437,7 +438,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
     <div
       ref={nodeRef}
       className={glyphTier
-        ? `w-[520px] animate-fade-in transition-all duration-200 ${isBeacon ? 'beacon-node ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${selectedNodeId === id ? 'glyph-selected ' : ''}`
+        ? `relative w-[520px] animate-fade-in transition-opacity duration-200 ${isBeacon ? 'beacon-node ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${selectedNodeId === id ? 'glyph-selected ' : ''}`
         : `thought-node relative rounded-xl w-[520px] animate-fade-in transition-all duration-200 ${isBeacon ? 'beacon-node ' : ''}${zoomedOut ? 'map-node ' : ''}${condenseLit ? 'condense-lit ' : ''}${data.archived ? 'opacity-35 saturate-50 ' : ''}${isWaitingUpstream ? 'opacity-60 ' : ''}${
         data.isEvaluator ? 'evaluator-node' : isHuman ? 'human-node' : isBranch ? 'orange-node' : isRoot ? 'root-node' : 'branch-node'
       } ${data.isLoading ? 'loading-border' : ''} ${selectedNodeId === id ? 'ring-2 ring-accent !border-accent selected-glow' : ''} ${isDropTarget ? 'ring-2 ring-accent/50 ring-dashed' : ''}`}
@@ -470,12 +471,20 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
           {t('focus.downstream')}
         </span>
       )}
-      <Handle type="target" position={Position.Top} id="top" className={`!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`} />
+      <Handle
+        type="target"
+        position={Position.Top}
+        id="top"
+        style={glyphTier ? { top: `calc(50% - ${sealHalf + 8}px)` } : undefined}
+        className={glyphTier
+          ? '!bg-transparent !border-0 !w-6 !h-6 tdag-handle tdag-handle-lg tdag-handle-glyph'
+          : `!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`}
+      />
       {/* Side anchors: NOT interaction targets — the system routes dashed
           reference edges through them so cross-chain lines never cut across
           the vertical chain grammar. Two handles for people (top in, bottom
           out); four anchors for the layout. */}
-      <Handle type="target" position={Position.Left} id="left" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={glyphTier ? { top: '50%', left: 'calc(50% - 56px)' } : { top: '40%' }} />
+      <Handle type="target" position={Position.Left} id="left" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={glyphTier ? { top: '50%', left: `calc(50% - ${sealHalf}px)` } : { top: '40%' }} />
 
       {/* Stale dot pins to the CARD's corner — at glyph tier the card is
           gone (one centered seal), so the seal wears an amber ring instead
@@ -500,7 +509,18 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
         // Typed moves keep their color, takeaway-bearing steps spark ✦,
         // evaluators wear the red eye, digests the book, plain steps a dot.
         <div
-          className="drag-handle cursor-grab active:cursor-grabbing w-full h-32 flex items-center justify-center"
+          className="drag-handle cursor-grab active:cursor-grabbing relative w-full h-32 flex items-center justify-center"
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setSelectedNodeId(id);
+            if (e.metaKey || e.ctrlKey) {
+              useUiStore.getState().setPanelOpen(true);
+              return;
+            }
+            // Glyph dot is a map overview marker: double-click dives smoothly to working scale
+            const n = rf.getNode(id);
+            if (n) rf.setCenter(n.position.x + 260, n.position.y + 120, { zoom: 1, duration: 300 });
+          }}
           title={[
             data.isEvaluator
               ? t('evaluator.badge')
@@ -515,19 +535,19 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
           data-glyph-node
         >
           {data.isEvaluator ? (
-            <span className={`w-28 h-28 rounded-[2rem] bg-watch text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
+            <span className={`relative z-10 w-28 h-28 rounded-[2rem] bg-watch text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
               <Eye size={60} strokeWidth={2} />
             </span>
           ) : data.digestOf ? (
-            <span className={`w-28 h-28 rounded-[2rem] bg-teal-500 text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
+            <span className={`relative z-10 w-28 h-28 rounded-[2rem] bg-teal-500 text-white flex items-center justify-center border-4 border-card shadow-lg${staleRing}`}>
               <BookOpen size={60} strokeWidth={2} />
             </span>
           ) : glyphSeal ? (
-            <span title={takeawayType && takeawayType !== 'insight' ? badgeTitle : undefined} data-map-seal={takeawayType ?? 'insight'} className={`w-28 h-28 rounded-[2rem] text-7xl font-bold flex items-center justify-center border-4 border-card shadow-lg ${glyphSeal.solid}${staleRing}`}>
+            <span title={takeawayType && takeawayType !== 'insight' ? badgeTitle : undefined} data-map-seal={takeawayType ?? 'insight'} className={`relative z-10 w-28 h-28 rounded-[2rem] text-7xl font-bold flex items-center justify-center border-4 border-card shadow-lg ${glyphSeal.solid}${staleRing}`}>
               <span className={glyphSeal.nudge}>{glyphSeal.glyph}</span>
             </span>
           ) : (
-            <span className={`w-14 h-14 rounded-full bg-ink/25 border-4 border-card shadow-md${staleRing}`} />
+            <span className={`relative z-10 w-16 h-16 rounded-full bg-ink-faint border-4 border-card shadow-md${staleRing}`} />
           )}
         </div>
       ) : zoomedOut ? (
@@ -1165,14 +1185,22 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
       </>
       )}
 
-      <Handle type="source" position={Position.Bottom} id="continue" className={`!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`} />
+      <Handle
+        type="source"
+        position={Position.Bottom}
+        id="continue"
+        style={glyphTier ? { top: `calc(50% + ${sealHalf}px)`, bottom: 'auto' } : undefined}
+        className={glyphTier
+          ? '!bg-transparent !border-0 !w-6 !h-6 tdag-handle tdag-handle-lg tdag-handle-glyph'
+          : `!bg-accent !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`}
+      />
       <Handle
         type="source"
         position={Position.Right}
         id="branch"
         isConnectable={false}
         className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none"
-        style={glyphTier ? { top: '50%', left: 'calc(50% + 56px)', right: 'auto' } : { top: '50%' }}
+        style={glyphTier ? { top: '50%', left: `calc(50% + ${sealHalf}px)`, right: 'auto' } : { top: '50%' }}
       />
 
       {/* Floating toolbar for text selection */}

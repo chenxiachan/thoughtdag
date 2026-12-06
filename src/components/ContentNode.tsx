@@ -143,7 +143,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
         }`}>
           {kind === 'note' ? <StickyNote size={60} strokeWidth={2} /> : kind === 'link' ? <Link2 size={60} strokeWidth={2} /> : <FileText size={60} strokeWidth={2} />}
         </span>
-        <Handle type="source" position={Position.Bottom} id="continue" className="!bg-ink-faint !border-2 !border-white tdag-handle !w-6 !h-6 tdag-handle-lg" style={{ left: '50%' }} />
+        <Handle type="source" position={Position.Bottom} id="continue" className="!bg-transparent !border-0 !w-6 !h-6 tdag-handle tdag-handle-lg tdag-handle-glyph" style={{ left: '50%', top: 'calc(50% + 56px)', bottom: 'auto' }} />
         {/* reader-grown branches leave through this handle — without it,
             React Flow drops those edges entirely at glyph zoom */}
         <Handle type="source" position={Position.Right} id="branch" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%', left: 'calc(50% + 56px)', right: 'auto' }} />
