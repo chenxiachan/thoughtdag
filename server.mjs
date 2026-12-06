@@ -33,7 +33,7 @@ try {
 } catch { /* .env is optional — env vars may come from the shell */ }
 
 const ZHIPU_KEY = process.env.ZHIPU_API_KEY;
-const QWEN_KEY = process.env.DASHSCOPE_API_KEY;
+const QWEN_KEY = (process.env.DASHSCOPE_API_KEY ?? '').trim();
 const PORT = Number(process.env.PORT) || 3001;
 
 // Optional dependency: poppler's pdftoppm renders PDF pages as images for Vision.
@@ -764,23 +764,57 @@ app.post('/api/pdf-extract', async (req, res) => {
 // /v1/systemone may sit on this very machine. The key rides in the request
 // and is not kept. Any http(s) target is allowed here — this proxy serves
 // one person's own machine.
+const BAILIAN_MAAS_HOST_RE = /^[a-z0-9-]+\.[a-z0-9-]+\.maas\.aliyuncs\.com$/i;
+const BAILIAN_SYSTEMONE_PATH_RE = /^\/(?:compatible-mode\/)?v1\/systemone$/i;
 app.post('/api/judge', async (req, res) => {
   const { url, headers, body } = req.body || {};
   try {
     const parsed = new URL(String(url));
     if (!/^https?:$/.test(parsed.protocol)) throw new Error('Only http(s) URLs are supported');
+    let targetUrl = parsed.href;
+    // Server-side DASHSCOPE_API_KEY fallback applies ONLY to Bailian's
+    // /systemone decision endpoint (never to chat/completions or other paths).
+    const isBailianSystemOne = parsed.protocol === 'https:'
+      && BAILIAN_MAAS_HOST_RE.test(parsed.hostname)
+      && BAILIAN_SYSTEMONE_PATH_RE.test(parsed.pathname);
+    const decisionMirrorBase = (process.env.DASHSCOPE_DECISION_URL || '').trim().replace(/\/+$/, '');
+    if (isBailianSystemOne && decisionMirrorBase) {
+      targetUrl = decisionMirrorBase;
+    }
+    const incomingHeaders = headers && typeof headers === 'object' ? { ...headers } : {};
+    for (const k of Object.keys(incomingHeaders)) {
+      if (k.toLowerCase() === 'authorization') {
+        const v = String(incomingHeaders[k] ?? '').trim();
+        if (!v || /^Bearer\s*$/i.test(v)) delete incomingHeaders[k];
+      }
+    }
+    const hasAuth = Object.keys(incomingHeaders).some((k) => k.toLowerCase() === 'authorization');
+    if (isBailianSystemOne && !hasAuth) {
+      if (QWEN_KEY) {
+        incomingHeaders.Authorization = `Bearer ${QWEN_KEY}`;
+      } else {
+        res.status(401).json({ error: 'DASHSCOPE_API_KEY is not configured' });
+        return;
+      }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60000);
-    const r = await fetch(parsed.href, {
-      method: 'POST', signal: controller.signal,
-      headers: { 'Content-Type': 'application/json', ...(headers && typeof headers === 'object' ? headers : {}) },
-      body: JSON.stringify(body ?? {}),
-    });
-    clearTimeout(timer);
-    const text = await r.text();
-    res.status(r.status).type('application/json').send(text || '{}');
+    const onClose = () => { if (!res.writableFinished) controller.abort(); };
+    res.on('close', onClose);
+    try {
+      const r = await fetch(targetUrl, {
+        method: 'POST', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', ...incomingHeaders },
+        body: JSON.stringify(body ?? {}),
+      });
+      const text = await r.text();
+      res.status(r.status).type('application/json').send(text || '{}');
+    } finally {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    }
   } catch (e) {
-    res.status(502).json({ error: e instanceof Error ? e.message : String(e) });
+    if (!res.headersSent) res.status(502).json({ error: e instanceof Error ? e.message : String(e) });
   }
 });
 
@@ -904,6 +938,7 @@ function modelsPayload() {
       anysearch: true,
       // a DeepSeek key is at hand, so the DeepSeek engine can be picked
       deepseekSearch: !!DEEPSEEK_KEY,
+      dashscopeEnv: !!QWEN_KEY,
       scholarSearch: true,
       vision: models.some((m) => m.vision),
     },
