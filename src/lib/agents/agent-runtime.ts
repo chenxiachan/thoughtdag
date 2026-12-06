@@ -318,6 +318,28 @@ function toolQuery(name: string, args: unknown): string {
   return typeof first === 'string' ? first.slice(0, 120) : name;
 }
 
+/** Extract a concise displayable error string from a failed tool_execution_end result
+ *  across all agent runtimes (plain strings from Claude Code/Codex, or structured
+ *  content/error objects from Pi). */
+export function extractToolError(result: unknown): string | undefined {
+  if (typeof result === 'string') {
+    const s = result.trim();
+    return s ? s.slice(0, 600) : undefined;
+  }
+  if (result && typeof result === 'object') {
+    const obj = result as { error?: unknown; message?: unknown; content?: unknown };
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim().slice(0, 600);
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim().slice(0, 600);
+    if (Array.isArray(obj.content)) {
+      const texts = obj.content
+        .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string' ? (c as { text: string }).text.trim() : ''))
+        .filter(Boolean);
+      if (texts.length > 0) return texts.join('\n').slice(0, 600);
+    }
+  }
+  return undefined;
+}
+
 /**
  * One turn on the Pi runtime with the streamed-call contract: text deltas
  * through onChunk, thinking through onReasoning, tool starts through
@@ -396,9 +418,12 @@ export async function agentCallStream(
             callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name, query, phase: 'start' });
             break;
           }
-          case 'tool_execution_end':
-            callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name: String(event.toolName ?? 'tool'), query: '', phase: 'end', isError: !!event.isError });
+          case 'tool_execution_end': {
+            const isError = !!event.isError;
+            const error = isError ? extractToolError(event.result) : undefined;
+            callbacks?.onAgentTool?.({ id: String(event.toolCallId ?? ''), name: String(event.toolName ?? 'tool'), query: '', phase: 'end', isError, ...(error ? { error } : {}) });
             break;
+          }
           case 'extension_ui_cancelled': {
             // an extension's own question, withdrawn: the run goes on with the
             // dialog's default; the trace says so, the terminal is where to answer

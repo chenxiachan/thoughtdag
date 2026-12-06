@@ -221,7 +221,7 @@ export interface StreamCallbacks {
   /** Reasoning/thinking tokens (models that emit them; never enters context). */
   onReasoning?: (chunk: string, fullSoFar: string) => void;
   /** An agent runtime's tool call starting or ending, for the node's live trace. */
-  onAgentTool?: (call: { id: string; name: string; query: string; phase: 'start' | 'end'; isError?: boolean }) => void;
+  onAgentTool?: (call: { id: string; name: string; query: string; phase: 'start' | 'end'; isError?: boolean; error?: string }) => void;
   /** An agent runtime in the desktop app: what changed on disk during the turn. */
   onAgentChanges?: (changes: { changed: string[]; added: string[]; removed: string[]; truncated?: boolean }) => void;
   /** An agent runtime in the desktop app: which session this turn ran in. */
