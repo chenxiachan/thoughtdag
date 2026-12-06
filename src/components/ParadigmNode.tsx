@@ -4,6 +4,7 @@ import type { ThoughtNode as ThoughtNodeType, ThoughtData } from '../types';
 import { useStore } from '../store';
 import { effectiveRoles } from '../lib/role-templates';
 import { useUiStore } from '../lib/ui-store';
+import { IN_OBSIDIAN } from '../lib/embedded';
 import { useI18n, useT } from '../i18n';
 
 // Orchestration-view card. A paradigm has exactly two node kinds:
@@ -120,15 +121,17 @@ export default function ParadigmNode({ id, data }: NodeProps<ThoughtNodeType>) {
             >
               <Globe size={12} strokeWidth={1.75} /> {t('paradigm.webSearch')}
             </button>
-            <button
-              onClick={() => patch({ scholarSearch: !data.scholarSearch })}
-              title={data.scholarSearch ? t('toolbar.scholarSearch') : t('toolbar.scholarSearchOff')}
-              className={`text-2xs px-2 py-1 rounded-full transition-colors flex items-center gap-1 ${
-                data.scholarSearch ? 'bg-accent/10 text-accent' : 'bg-wash text-ink-faint hover:bg-line'
-              }`}
-            >
-              <GraduationCap size={12} strokeWidth={1.75} /> {t('paradigm.scholarSearch')}
-            </button>
+            {!IN_OBSIDIAN && (
+              <button
+                onClick={() => patch({ scholarSearch: !data.scholarSearch })}
+                title={data.scholarSearch ? t('toolbar.scholarSearch') : t('toolbar.scholarSearchOff')}
+                className={`text-2xs px-2 py-1 rounded-full transition-colors flex items-center gap-1 ${
+                  data.scholarSearch ? 'bg-accent/10 text-accent' : 'bg-wash text-ink-faint hover:bg-line'
+                }`}
+              >
+                <GraduationCap size={12} strokeWidth={1.75} /> {t('paradigm.scholarSearch')}
+              </button>
+            )}
           </div>
         )}
       </div>

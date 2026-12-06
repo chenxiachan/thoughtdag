@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Info, Loader2, Scale } from 'lucide-react';
 import { useUiStore } from '../../lib/ui-store';
 import { judgeSelfTest, storedOpenRouterKey, judgeConfigured, judgeTripped, effectiveProvider, type JudgeProviderId, type JudgeResult } from '../../lib/judge';
+import { IN_OBSIDIAN } from '../../lib/embedded';
 import { useT, fmt } from '../../i18n';
 
 // The decision model (the judge), configured where the other keys are.
@@ -11,7 +12,9 @@ import { useT, fmt } from '../../i18n';
 // self-hosted /v1/systemone, or the chat model as an uncalibrated stand-in.
 // Off, every decision falls back to its rule.
 
-const PROVIDERS: JudgeProviderId[] = ['openrouter', 'typesafe', 'cloudflare', 'custom', 'llm', 'off'];
+const PROVIDERS: JudgeProviderId[] = IN_OBSIDIAN
+  ? ['openrouter', 'custom', 'llm', 'off']
+  : ['openrouter', 'typesafe', 'cloudflare', 'custom', 'llm', 'off'];
 
 export default function JudgeSettings() {
   const t = useT();
@@ -84,8 +87,8 @@ export default function JudgeSettings() {
           {(choosing || !configured) && (
             <div className="space-y-2">
               {(judgeCfg.provider === 'openrouter' || judgeCfg.provider === 'none') && field(t('judge.key'), judgeCfg.openrouterKey || storedKey, (v) => setJudge({ openrouterKey: v, provider: 'openrouter' }), { secret: true, placeholder: 'sk-or-…', hint: usingStored ? t('judge.openrouterStored') : t('judge.openrouterHint') })}
-              {judgeCfg.provider === 'typesafe' && field(t('judge.key'), judgeCfg.typesafeKey, (v) => setJudge({ typesafeKey: v }), { secret: true, hint: t('judge.typesafeHint') })}
-              {judgeCfg.provider === 'cloudflare' && (<>
+              {!IN_OBSIDIAN && judgeCfg.provider === 'typesafe' && field(t('judge.key'), judgeCfg.typesafeKey, (v) => setJudge({ typesafeKey: v }), { secret: true, hint: t('judge.typesafeHint') })}
+              {!IN_OBSIDIAN && judgeCfg.provider === 'cloudflare' && (<>
                 {field(t('judge.account'), judgeCfg.cloudflareAccount, (v) => setJudge({ cloudflareAccount: v }))}
                 {field(t('judge.token'), judgeCfg.cloudflareToken, (v) => setJudge({ cloudflareToken: v }), { secret: true, hint: t('judge.cloudflareHint') })}
               </>)}

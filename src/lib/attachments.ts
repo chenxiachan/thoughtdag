@@ -6,6 +6,7 @@ import { PDF_VISION_PAGE_THRESHOLD } from './constants';
 import { internAttachment } from './attachment-vault';
 import { NOTEBOOK_EXTENSION, NOTEBOOK_FIGURE_THRESHOLD, NOTEBOOK_TYPE, isNotebook, notebookMaterial, parseNotebook } from './notebook';
 import { toast } from './ui-store';
+import { IN_OBSIDIAN } from './embedded';
 import { t } from '../i18n';
 
 // last-resort readable copy when the HTML extraction pipeline itself fails
@@ -144,6 +145,32 @@ async function renderPdfPages(doc: PDFDocumentProxy): Promise<string[]> {
   return images;
 }
 
+async function extractPdfInBrowser(base64: string, cb: ProcessFileCallbacks, attId: string): Promise<void> {
+  try {
+    const doc = await openPdf(base64);
+    const pages: string[] = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      try {
+        const page = await doc.getPage(i);
+        const content = await page.getTextContent();
+        pages.push(content.items.map((it) => ('str' in it ? it.str : '')).join(' '));
+      } catch { pages.push(''); }
+    }
+    let images: string[] | undefined;
+    try { images = await renderPdfPages(doc); } catch { images = undefined; }
+    void doc.destroy();
+    cb.update(attId, {
+      extractedText: pages.join('\n\n').trim(),
+      pageImages: images?.length ? images : undefined,
+      numPages: doc.numPages,
+      renderMode: doc.numPages > PDF_VISION_PAGE_THRESHOLD ? 'text-only' : 'full',
+      isExtracting: false,
+    });
+  } catch {
+    cb.update(attId, { isExtracting: false });
+  }
+}
+
 export interface ProcessFileCallbacks {
   /** Called once with the initial attachment (PDFs arrive with isExtracting: true). */
   add: (att: Attachment) => void;
@@ -208,6 +235,10 @@ export async function processFile(file: File, cb: ProcessFileCallbacks): Promise
   // `att.content` closure value.
   const light = await internAttachment(att);
   cb.add({ ...light, isExtracting: true });
+  if (IN_OBSIDIAN) {
+    await extractPdfInBrowser(att.content, cb, att.id);
+    return;
+  }
   try {
     const data = await extractPdf(att.content);
     // A proxy whose pdfjs is broken answers 200 with an all-empty result
@@ -238,28 +269,6 @@ export async function processFile(file: File, cb: ProcessFileCallbacks): Promise
     // No extraction backend at all (the public demo has none): extract the
     // text layer and render the pages in the browser instead. Summaries,
     // digests, the text view and Recognize all keep working.
-    try {
-      const doc = await openPdf(att.content);
-      const pages: string[] = [];
-      for (let i = 1; i <= doc.numPages; i++) {
-        try {
-          const page = await doc.getPage(i);
-          const content = await page.getTextContent();
-          pages.push(content.items.map((it) => ('str' in it ? it.str : '')).join(' '));
-        } catch { pages.push(''); }
-      }
-      let images: string[] | undefined;
-      try { images = await renderPdfPages(doc); } catch { images = undefined; }
-      void doc.destroy();
-      cb.update(att.id, {
-        extractedText: pages.join('\n\n').trim(),
-        pageImages: images?.length ? images : undefined,
-        numPages: doc.numPages,
-        renderMode: doc.numPages > PDF_VISION_PAGE_THRESHOLD ? 'text-only' : 'full',
-        isExtracting: false,
-      });
-    } catch {
-      cb.update(att.id, { isExtracting: false });
-    }
+    await extractPdfInBrowser(att.content, cb, att.id);
   }
 }

@@ -10,6 +10,7 @@ import { backgroundCall } from './background-model';
 import { API_BASE } from './constants';
 import { storedProviders } from './runtime-providers';
 import { toast, useUiStore } from './ui-store';
+import { IN_OBSIDIAN } from './embedded';
 import { t, fmt } from '../i18n';
 
 export type JudgeQuestion =
@@ -195,7 +196,9 @@ export function effectiveProvider(s: JudgeSettings = judgeSettings()): JudgeProv
 /** Whether a judge is configured, regardless of whether it is answering right now. */
 export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
   if (s.enabled === false || s.provider === 'off') return false;
-  switch (effectiveProvider(s)) {
+  const eff = effectiveProvider(s);
+  if (IN_OBSIDIAN && (eff === 'typesafe' || eff === 'cloudflare')) return false;
+  switch (eff) {
     case 'openrouter': return !!(s.openrouterKey || storedOpenRouterKey());
     case 'typesafe': return !!s.typesafeKey;
     case 'cloudflare': return !!(s.cloudflareAccount && s.cloudflareToken);
@@ -282,8 +285,9 @@ export async function judge(rawState: unknown, questions: Record<string, JudgeQu
     if (w.direct) {
       // a browser can reach OpenRouter and (usually) a self-hosted endpoint directly; the proxy is the fallback for CORS
       try { res = await post(w.url, w.headers, w.body, signal); }
-      catch (e) { if (signal.aborted) throw e; res = await viaProxy(w, signal); }
+      catch (e) { if (IN_OBSIDIAN || signal.aborted) throw e; res = await viaProxy(w, signal); }
     } else {
+      if (IN_OBSIDIAN) throw new Error('This judge provider requires the desktop proxy and is unavailable in the Obsidian plugin.');
       res = await viaProxy(w, signal);
     }
     const text = await res.text();

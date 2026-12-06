@@ -6,8 +6,8 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  // the Remotion video project and the docs build cache are not app code
-  globalIgnores(['dist', 'video', 'docs/.vitepress/cache']),
+  // the Remotion video project, docs build cache, and built Obsidian bundle are not source
+  globalIgnores(['dist', 'video', 'docs/.vitepress/cache', 'obsidian/dist', 'obsidian/.dist-tmp', 'obsidian/node_modules']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
@@ -19,6 +19,16 @@ export default defineConfig([
     languageOptions: {
       ecmaVersion: 2020,
       globals: globals.browser,
+    },
+  },
+  {
+    files: ['obsidian/src/**/*.ts'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      globals: {
+        ...globals.browser,
+        ...globals.node,
+      },
     },
   },
 ])

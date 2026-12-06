@@ -1,0 +1,390 @@
+import { ItemView, Notice, TFile, TFolder, type WorkspaceLeaf } from 'obsidian';
+
+export const VIEW_TYPE_THOUGHTDAG = 'thoughtdag-canvas';
+
+export interface BridgeRuntimeInfo {
+  port: number;
+  url: string;
+  origin: string;
+  token: string;
+}
+
+export interface ThoughtDAGHostPlugin {
+  getBridgeInfo(): BridgeRuntimeInfo | null;
+  getBridgeError(): string | null;
+}
+
+interface PendingNote {
+  x: number;
+  y: number;
+  title: string;
+  path: string;
+  content: string;
+}
+
+interface ObsidianDraggable {
+  type?: string;
+  file?: unknown;
+  files?: unknown[];
+}
+
+type DragClassification =
+  | { kind: 'none' }
+  | { kind: 'md'; files: TFile[]; skippedCount: number }
+  | { kind: 'unsupported'; reason: 'folder' | 'non-md' };
+
+function currentObsidianTheme(): 'dark' | 'light' {
+  return document.body.classList.contains('theme-dark') ? 'dark' : 'light';
+}
+
+function openExternalUrl(url: string): void {
+  if (!/^https?:\/\//i.test(url)) return;
+  try {
+    // Obsidian desktop renders inside Electron with Node integration available.
+    const req = (globalThis as { require?: (id: string) => unknown }).require;
+    const electron = req?.('electron') as { shell?: { openExternal?: (u: string) => Promise<void> } } | undefined;
+    if (electron?.shell?.openExternal) {
+      void electron.shell.openExternal(url);
+      return;
+    }
+  } catch {
+    /* fall back to window.open */
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export class ThoughtDAGView extends ItemView {
+  private plugin: ThoughtDAGHostPlugin;
+  private iframe: HTMLIFrameElement | null = null;
+  private overlay: HTMLDivElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private mounted = false;
+  private mountedOrigin: string | null = null;
+  private ready = false;
+  private dragMode: 'md' | 'unsupported' | null = null;
+  private pendingNotes: PendingNote[] = [];
+  private flushWaiters: Array<() => void> = [];
+  private cleanups: Array<() => void> = [];
+
+  constructor(leaf: WorkspaceLeaf, plugin: ThoughtDAGHostPlugin) {
+    super(leaf);
+    this.plugin = plugin;
+  }
+
+  getViewType(): string {
+    return VIEW_TYPE_THOUGHTDAG;
+  }
+
+  getDisplayText(): string {
+    return 'ThoughtDAG';
+  }
+
+  getIcon(): string {
+    return 'git-branch';
+  }
+
+  async onOpen(): Promise<void> {
+    this.contentEl.empty();
+    this.contentEl.addClass('thoughtdag-view-content');
+
+    const bridge = this.plugin.getBridgeInfo();
+    if (!bridge) {
+      const msg = this.plugin.getBridgeError() ?? 'ThoughtDAG local bridge is not running.';
+      const errBox = this.contentEl.createDiv({ cls: 'thoughtdag-bridge-error' });
+      errBox.createEl('h3', { text: 'ThoughtDAG bridge unavailable' });
+      errBox.createEl('p', { text: msg });
+      return;
+    }
+
+    const iframe = this.contentEl.createEl('iframe', {
+      cls: 'thoughtdag-iframe is-loading',
+    });
+    iframe.setAttribute('allow', 'clipboard-read; clipboard-write');
+    iframe.setAttribute('title', 'ThoughtDAG Canvas');
+    this.iframe = iframe;
+
+    const overlay = this.contentEl.createDiv({ cls: 'thoughtdag-drop-overlay' });
+    this.overlay = overlay;
+
+    let fallbackRevealTimer: number | null = null;
+    const clearFallbackTimer = () => {
+      if (fallbackRevealTimer !== null) {
+        window.clearTimeout(fallbackRevealTimer);
+        fallbackRevealTimer = null;
+      }
+    };
+
+    const tryMountIframe = () => {
+      if (this.mounted || !this.iframe) return;
+      if (document.visibilityState === 'hidden') return;
+      if (this.contentEl.clientWidth <= 0 || this.contentEl.clientHeight <= 0) return;
+
+      const info = this.plugin.getBridgeInfo();
+      if (!info) return;
+
+      this.mounted = true;
+      this.mountedOrigin = info.origin;
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = null;
+
+      const theme = currentObsidianTheme();
+      this.iframe.src = `${info.url}/#obs-token=${encodeURIComponent(info.token)}&obs-theme=${theme}`;
+      fallbackRevealTimer = window.setTimeout(() => {
+        this.iframe?.classList.remove('is-loading');
+      }, 1500);
+    };
+
+    this.resizeObserver = new ResizeObserver(() => tryMountIframe());
+    this.resizeObserver.observe(this.contentEl);
+
+    const onVisibility = () => tryMountIframe();
+    document.addEventListener('visibilitychange', onVisibility);
+    this.cleanups.push(() => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearFallbackTimer();
+    });
+
+    const onMessage = (event: MessageEvent) => {
+      if (!this.mountedOrigin || event.source !== this.iframe?.contentWindow || event.origin !== this.mountedOrigin) {
+        return;
+      }
+      const data = event.data as { type?: string; url?: unknown } | null;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'thoughtdag:ready') {
+        this.ready = true;
+        clearFallbackTimer();
+        this.iframe?.classList.remove('is-loading');
+        this.postTheme();
+        this.flushQueuedNotes();
+        return;
+      }
+
+      if (data.type === 'thoughtdag:flushed') {
+        const waiters = this.flushWaiters.splice(0, this.flushWaiters.length);
+        for (const resolve of waiters) resolve();
+        return;
+      }
+
+      if (data.type === 'thoughtdag:open-external' && typeof data.url === 'string') {
+        openExternalUrl(data.url);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    this.cleanups.push(() => window.removeEventListener('message', onMessage));
+
+    const cssChangeRef = this.app.workspace.on('css-change', () => {
+      this.postTheme();
+    });
+    this.cleanups.push(() => this.app.workspace.offref(cssChangeRef));
+
+    const classifyDrag = (): DragClassification => {
+      const dm = (this.app as unknown as { dragManager?: { draggable?: ObsidianDraggable | null } }).dragManager;
+      const draggable = dm?.draggable;
+      if (!draggable) return { kind: 'none' };
+
+      if (draggable.type === 'folder') {
+        return { kind: 'unsupported', reason: 'folder' };
+      }
+      if (draggable.type === 'file') {
+        const f = draggable.file;
+        if (f instanceof TFolder) return { kind: 'unsupported', reason: 'folder' };
+        if (f instanceof TFile) {
+          return f.extension.toLowerCase() === 'md'
+            ? { kind: 'md', files: [f], skippedCount: 0 }
+            : { kind: 'unsupported', reason: 'non-md' };
+        }
+        return { kind: 'none' };
+      }
+      if (draggable.type === 'files' && Array.isArray(draggable.files)) {
+        const mdFiles: TFile[] = [];
+        let skipped = 0;
+        for (const item of draggable.files) {
+          if (item instanceof TFile && item.extension.toLowerCase() === 'md') {
+            mdFiles.push(item);
+          } else {
+            skipped++;
+          }
+        }
+        if (mdFiles.length > 0) return { kind: 'md', files: mdFiles, skippedCount: skipped };
+        if (skipped > 0) return { kind: 'unsupported', reason: 'non-md' };
+        return { kind: 'none' };
+      }
+      return { kind: 'none' };
+    };
+
+    const showOverlay = (mode: 'md' | 'unsupported') => {
+      if (!this.overlay) return;
+      this.dragMode = mode;
+      this.overlay.dataset.mode = mode;
+      this.overlay.classList.add('is-active');
+    };
+
+    const hideOverlay = () => {
+      this.dragMode = null;
+      if (!this.overlay) return;
+      delete this.overlay.dataset.mode;
+      this.overlay.classList.remove('is-active');
+    };
+
+    const onWindowDragStartOrOver = () => {
+      const classified = classifyDrag();
+      if (classified.kind === 'none') {
+        if (this.dragMode) hideOverlay();
+        return;
+      }
+      showOverlay(classified.kind);
+    };
+
+    const onWindowDragStart = () => {
+      queueMicrotask(onWindowDragStartOrOver);
+      window.setTimeout(onWindowDragStartOrOver, 0);
+    };
+
+    const onOverlayDragEnter = (e: DragEvent) => {
+      if (!this.dragMode) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+
+    const onOverlayDragOver = (e: DragEvent) => {
+      if (!this.dragMode) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        // Keep dropEffect='copy' even for unsupported drags so Chromium/Win32 enters onOverlayDrop to show Notice.
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+
+    const onOverlayDrop = async (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const classified = classifyDrag();
+      hideOverlay();
+
+      if (classified.kind === 'unsupported') {
+        new Notice(
+          classified.reason === 'folder'
+            ? 'Folders cannot be dropped into ThoughtDAG. Drag Markdown (.md) notes instead.'
+            : 'Only Markdown (.md) notes can be dropped from Obsidian.',
+        );
+        return;
+      }
+      if (classified.kind !== 'md' || !this.iframe) return;
+
+      if (classified.skippedCount > 0) {
+        new Notice(`Skipped ${classified.skippedCount} non-Markdown item(s); only .md notes are dropped.`);
+      }
+
+      const rect = this.iframe.getBoundingClientRect();
+      const baseX = e.clientX - rect.left;
+      const baseY = e.clientY - rect.top;
+
+      for (let i = 0; i < classified.files.length; i++) {
+        const file = classified.files[i];
+        try {
+          const content = await this.app.vault.cachedRead(file);
+          this.sendOrQueueNote({
+            x: baseX + i * 28,
+            y: baseY + i * 28,
+            title: file.basename,
+            path: file.path,
+            content,
+          });
+        } catch (err) {
+          new Notice(`Failed to read note "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    };
+
+    // Five-layer anti-stick dismissal: drop + dragend + blur + Escape + pointermove(buttons===0)
+    const onDragEnd = () => hideOverlay();
+    const onWindowBlur = () => hideOverlay();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && this.dragMode) hideOverlay();
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (this.dragMode && e.buttons === 0) hideOverlay();
+    };
+
+    window.addEventListener('dragstart', onWindowDragStart, true);
+    window.addEventListener('dragenter', onWindowDragStartOrOver, true);
+    window.addEventListener('dragover', onWindowDragStartOrOver, true);
+    window.addEventListener('dragend', onDragEnd, true);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('pointermove', onPointerMove, true);
+    overlay.addEventListener('dragenter', onOverlayDragEnter);
+    overlay.addEventListener('dragover', onOverlayDragOver);
+    overlay.addEventListener('drop', (e) => { void onOverlayDrop(e); });
+
+    this.cleanups.push(() => {
+      window.removeEventListener('dragstart', onWindowDragStart, true);
+      window.removeEventListener('dragenter', onWindowDragStartOrOver, true);
+      window.removeEventListener('dragover', onWindowDragStartOrOver, true);
+      window.removeEventListener('dragend', onDragEnd, true);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('pointermove', onPointerMove, true);
+    });
+
+    requestAnimationFrame(() => tryMountIframe());
+  }
+
+  async onClose(): Promise<void> {
+    const origin = this.mountedOrigin;
+    if (this.ready && this.iframe?.contentWindow && origin) {
+      const flushed = new Promise<void>((resolve) => {
+        this.flushWaiters.push(resolve);
+      });
+      try {
+        this.iframe.contentWindow.postMessage({ type: 'thoughtdag:flush', id: Date.now() }, origin);
+      } catch {
+        /* ignore postMessage failure during teardown */
+      }
+      await Promise.race([
+        flushed,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 120)),
+      ]);
+    }
+
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    for (const fn of this.cleanups.splice(0, this.cleanups.length)) fn();
+    this.flushWaiters.splice(0, this.flushWaiters.length);
+    this.pendingNotes = [];
+    this.ready = false;
+    this.mounted = false;
+    this.mountedOrigin = null;
+    this.dragMode = null;
+    this.iframe = null;
+    this.overlay = null;
+    this.contentEl.empty();
+  }
+
+  private postTheme(): void {
+    if (!this.ready || !this.iframe?.contentWindow || !this.mountedOrigin) return;
+    this.iframe.contentWindow.postMessage(
+      { type: 'thoughtdag:theme', theme: currentObsidianTheme() },
+      this.mountedOrigin,
+    );
+  }
+
+  private sendOrQueueNote(note: PendingNote): void {
+    if (!this.ready || !this.iframe?.contentWindow || !this.mountedOrigin) {
+      this.pendingNotes.push(note);
+      return;
+    }
+    this.iframe.contentWindow.postMessage({ type: 'thoughtdag:drop-note', ...note }, this.mountedOrigin);
+  }
+
+  private flushQueuedNotes(): void {
+    if (!this.ready || !this.iframe?.contentWindow || !this.mountedOrigin) return;
+    const queued = this.pendingNotes.splice(0, this.pendingNotes.length);
+    for (const note of queued) {
+      this.iframe.contentWindow.postMessage({ type: 'thoughtdag:drop-note', ...note }, this.mountedOrigin);
+    }
+  }
+}

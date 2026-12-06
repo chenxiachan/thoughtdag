@@ -1,0 +1,18 @@
+{
+  "name": "obsidian-thoughtdag",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Obsidian desktop plugin embedding ThoughtDAG via a zero-dependency loopback bridge.",
+  "scripts": {
+    "build": "node scripts/build.mjs ..",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "verify": "node scripts/verify-bridge.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "obsidian": "^1.6.0",
+    "typescript": "~5.9.3"
+  },
+  "license": "MIT"
+}

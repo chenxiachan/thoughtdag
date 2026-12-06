@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { useUiStore } from '../lib/ui-store';
 import { useT, useI18n } from '../i18n';
 import { COLORS } from '../lib/constants';
+import { IN_OBSIDIAN } from '../lib/embedded';
 
 // Miniature diagrams for each concept — same visual language as the canvas:
 // solid accent chain, dashed warm branch, cards as rounded rects.
@@ -213,7 +214,7 @@ export default function Tutorial() {
             {slide.steps.map((n) => (
               <div key={n} className="bg-surface border border-line/70 rounded-xl p-4 flex flex-col animate-fade-in">
                 <div className="w-full aspect-[120/72] bg-card rounded-lg border border-line/60 mb-3 overflow-hidden">
-                  {GIF_STEPS[n]
+                  {!IN_OBSIDIAN && GIF_STEPS[n]
                     ? <img src={`${import.meta.env.BASE_URL}tutorial/${GIF_STEPS[n]}-${lang}.gif`} loading="lazy" alt="" className="w-full h-full object-cover" />
                     : DIAGRAMS[n]}
                 </div>

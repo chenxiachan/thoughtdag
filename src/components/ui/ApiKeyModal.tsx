@@ -15,7 +15,7 @@ import { judgeConfigured } from '../../lib/judge';
 import { apiVisionModels } from '../../lib/background-model';
 import { thinkingSpec, defaultThinkingChoice, type ThinkingMode } from '../../lib/thinking';
 import { thinkingTone } from '../../lib/thinking-tone';
-import { IN_HARNESS } from '../../lib/embedded';
+import { IN_HARNESS, IN_OBSIDIAN } from '../../lib/embedded';
 
 // The model-interface manager: one door for every way in. Presets carry a
 // baseURL and a key page; the model list is always fetched live from the
@@ -350,7 +350,7 @@ export default function ApiKeyModal() {
               </div>
             </>)}
 
-            {preset.id === 'openrouter' && !probed && (
+            {!IN_OBSIDIAN && preset.id === 'openrouter' && !probed && (
               <div className="border border-accent/30 bg-accent/5 rounded-xl px-3 py-2.5 flex items-center gap-2.5" data-provider-oauth-row>
                 <p className="text-2xs text-ink-muted leading-relaxed flex-1 min-w-0">{t('provider.oauthHint')}</p>
                 <button onClick={() => void startOpenRouterOAuth()} data-provider-oauth
@@ -431,8 +431,8 @@ export default function ApiKeyModal() {
                           <Camera size={11} strokeWidth={1.75} />
                         </button>
                       )}
-                      {/* the Harness plugin's model lane does not carry the choice yet */}
-                      {!IN_HARNESS && (
+                      {/* the Harness and Obsidian plugins' model lanes do not carry the choice yet */}
+                      {!IN_HARNESS && !IN_OBSIDIAN && (
                         <button
                           onClick={(e) => { e.preventDefault(); e.stopPropagation(); openThinkingSettings(m.id); }}
                           title={`${t('thinking.pickerRow')} · ${thinkingLabel(m.id)}`}

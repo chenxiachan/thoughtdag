@@ -1,0 +1,62 @@
+.thoughtdag-view-content {
+  padding: 0 !important;
+  overflow: hidden !important;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: var(--background-primary);
+}
+
+.thoughtdag-iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  transition: opacity 120ms ease;
+}
+
+.thoughtdag-iframe.is-loading {
+  opacity: 0;
+}
+
+.thoughtdag-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: none;
+  pointer-events: none;
+}
+
+.thoughtdag-drop-overlay.is-active {
+  display: block;
+  pointer-events: auto;
+}
+
+.thoughtdag-drop-overlay.is-active[data-mode="md"] {
+  background: rgba(107, 92, 231, 0.08);
+  border: 2px dashed rgba(107, 92, 231, 0.55);
+  box-sizing: border-box;
+}
+
+.thoughtdag-drop-overlay.is-active[data-mode="unsupported"] {
+  background: rgba(220, 38, 38, 0.06);
+  border: 2px dashed rgba(220, 38, 38, 0.45);
+  box-sizing: border-box;
+}
+
+.thoughtdag-bridge-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-normal);
+}
+
+.thoughtdag-bridge-error p {
+  color: var(--text-muted);
+  max-width: 460px;
+}

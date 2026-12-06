@@ -1,0 +1,447 @@
+// Self-contained loopback HTTP bridge for the Obsidian plugin.
+// Security invariants:
+//   1. Binds strictly to 127.0.0.1.
+//   2. Rejects any Host != 127.0.0.1:<exactPort>.
+//   3. Rejects any Origin != http://127.0.0.1:<exactPort>; never sends Access-Control-Allow-Origin: *.
+//   4. Requires timing-safe X-ThoughtDAG-Token on every /api/* request.
+//   5. Serves only static bundled SPA assets + the 5 core model routes + GET /api/tools.
+
+import http from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
+import {
+  HttpError,
+  buildModelsPayload,
+  callChatCompletion,
+  probeUpstreamModels,
+  resolveTarget,
+  sanitizeProviders,
+  streamChatCompletion,
+  type SanitizedProvider,
+} from './providers';
+
+export interface BundledAssetInput {
+  mime: string;
+  data: string; // base64 of gzipped bytes
+}
+
+export interface BridgeHandle {
+  port: number;
+  url: string;
+  origin: string;
+  stop: () => void;
+}
+
+const MAX_BODY_BYTES = 50 * 1024 * 1024; // 50 MiB
+const STATIC_EXTENSION_RE = /\.[a-z0-9]{1,10}$/i;
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown, originHeader?: string): void {
+  const body = JSON.stringify(payload);
+  const headers: Record<string, string | number> = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  };
+  if (status === 413) {
+    headers['Connection'] = 'close';
+  }
+  if (originHeader) {
+    headers['Access-Control-Allow-Origin'] = originHeader;
+    headers['Vary'] = 'Origin';
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const rawLen = req.headers['content-length'];
+  if (typeof rawLen === 'string') {
+    const parsedLen = Number(rawLen);
+    if (Number.isFinite(parsedLen) && parsedLen > MAX_BODY_BYTES) {
+      req.on('error', () => { /* ignore post-413 socket reset */ });
+      req.resume();
+      return Promise.reject(new HttpError(413, 'Request body exceeds 50 MiB limit'));
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        // Keep a silent error sink and drain incoming bytes so Windows TCP does not RST before 413 is read.
+        req.on('error', () => { /* ignore post-413 socket reset */ });
+        req.resume();
+        reject(new HttpError(413, 'Request body exceeds 50 MiB limit'));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (total === 0) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        resolve(parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {});
+      } catch {
+        reject(new HttpError(400, 'Invalid JSON body'));
+      }
+    };
+
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(err);
+    };
+
+    const onAborted = () => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(new HttpError(400, 'Request aborted'));
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
+}
+
+export async function startBridgeServer(opts: {
+  port: number;
+  sessionToken: string;
+  assets: Record<string, BundledAssetInput>;
+}): Promise<BridgeHandle> {
+  const { port, sessionToken } = opts;
+  const expectedHost = `127.0.0.1:${port}`;
+  const expectedOrigin = `http://127.0.0.1:${port}`;
+  const expectedTokenDigest = createHash('sha256').update(sessionToken, 'utf8').digest();
+
+  const decodedAssets = new Map<string, { mime: string; gz: Buffer }>();
+  for (const [assetPath, entry] of Object.entries(opts.assets)) {
+    const mime = assetPath.endsWith('.mjs') ? 'text/javascript; charset=utf-8' : entry.mime;
+    decodedAssets.set(assetPath, { mime, gz: Buffer.from(entry.data, 'base64') });
+  }
+
+  let registeredProviders: SanitizedProvider[] = [];
+  const activeControllers = new Set<AbortController>();
+
+  const verifyToken = (req: http.IncomingMessage): boolean => {
+    const header = req.headers['x-thoughtdag-token'];
+    const token = Array.isArray(header) ? header[0] : header;
+    if (typeof token !== 'string' || !token) return false;
+    const actualDigest = createHash('sha256').update(token, 'utf8').digest();
+    return timingSafeEqual(actualDigest, expectedTokenDigest);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const hostHeader = req.headers.host;
+    if (hostHeader !== expectedHost) {
+      sendJson(res, 403, { error: 'Forbidden host' });
+      return;
+    }
+
+    const rawOrigin = req.headers.origin;
+    if (typeof rawOrigin === 'string' && rawOrigin !== expectedOrigin) {
+      sendJson(res, 403, { error: 'Forbidden origin' });
+      return;
+    }
+    const safeOrigin = rawOrigin === expectedOrigin ? expectedOrigin : undefined;
+
+    if (req.method === 'OPTIONS') {
+      const headers: Record<string, string> = {
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-ThoughtDAG-Token',
+        'Vary': 'Origin',
+      };
+      if (safeOrigin) headers['Access-Control-Allow-Origin'] = safeOrigin;
+      res.writeHead(204, headers);
+      res.end();
+      return;
+    }
+
+    let pathname: string;
+    try {
+      const url = new URL(req.url || '/', expectedOrigin);
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      sendJson(res, 400, { error: 'Malformed URL' }, safeOrigin);
+      return;
+    }
+
+    if (pathname.startsWith('/api/')) {
+      if (!verifyToken(req)) {
+        sendJson(res, 401, { error: 'Unauthorized' }, safeOrigin);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/tools') {
+        sendJson(res, 200, { mcpServers: [] }, safeOrigin);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/models') {
+        sendJson(res, 200, buildModelsPayload(registeredProviders), safeOrigin);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/runtime-providers') {
+        try {
+          const body = await readJsonBody(req);
+          registeredProviders = sanitizeProviders(body.providers);
+          sendJson(res, 200, buildModelsPayload(registeredProviders), safeOrigin);
+        } catch (err) {
+          const status = err instanceof HttpError ? err.status : 400;
+          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/probe-models') {
+        const ac = new AbortController();
+        activeControllers.add(ac);
+        const onClose = () => { if (!res.writableFinished) ac.abort(); };
+        res.on('close', onClose);
+        req.on('aborted', () => ac.abort());
+        try {
+          const body = await readJsonBody(req);
+          const models = await probeUpstreamModels(body.baseURL, body.apiKey, ac.signal);
+          sendJson(res, 200, { models }, safeOrigin);
+        } catch (err) {
+          if (ac.signal.aborted) return;
+          const status = err instanceof HttpError ? err.status : 502;
+          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
+        } finally {
+          res.off('close', onClose);
+          activeControllers.delete(ac);
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/claude') {
+        const ac = new AbortController();
+        activeControllers.add(ac);
+        const onClose = () => { if (!res.writableFinished) ac.abort(); };
+        res.on('close', onClose);
+        req.on('aborted', () => ac.abort());
+        try {
+          const body = await readJsonBody(req);
+          const reqProviders = sanitizeProviders(body.providers);
+          const hasImages = Array.isArray(body.images) && body.images.length > 0;
+          const target = resolveTarget(body.model, hasImages, reqProviders, registeredProviders);
+          if (!target) {
+            sendJson(res, 503, { error: 'No model configured. Add an API key first.' }, safeOrigin);
+            return;
+          }
+          const result = await callChatCompletion({
+            target,
+            messages: body.messages,
+            images: body.images,
+            fast: Boolean(body.fast),
+            signal: ac.signal,
+          });
+          sendJson(res, 200, result, safeOrigin);
+        } catch (err) {
+          if (ac.signal.aborted) return;
+          const status = err instanceof HttpError ? err.status : 500;
+          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
+        } finally {
+          res.off('close', onClose);
+          activeControllers.delete(ac);
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/stream') {
+        const ac = new AbortController();
+        activeControllers.add(ac);
+        const onClose = () => { if (!res.writableFinished) ac.abort(); };
+        res.on('close', onClose);
+        req.on('aborted', () => ac.abort());
+        let sseStarted = false;
+        const writeEvent = (payload: unknown) => {
+          if (ac.signal.aborted || res.writableEnded) return;
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        };
+        try {
+          const body = await readJsonBody(req);
+          const reqProviders = sanitizeProviders(body.providers);
+          const hasImages = Array.isArray(body.images) && body.images.length > 0;
+          const target = resolveTarget(body.model, hasImages, reqProviders, registeredProviders);
+          if (!target) {
+            sendJson(res, 503, { error: 'No model configured. Add an API key first.' }, safeOrigin);
+            return;
+          }
+
+          const sseHeaders: Record<string, string> = {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+          };
+          if (safeOrigin) {
+            sseHeaders['Access-Control-Allow-Origin'] = safeOrigin;
+            sseHeaders['Vary'] = 'Origin';
+          }
+          res.writeHead(200, sseHeaders);
+          sseStarted = true;
+
+          await streamChatCompletion({
+            target,
+            messages: body.messages,
+            images: body.images,
+            webSearch: body.webSearch === false ? false : true,
+            signal: ac.signal,
+            writeEvent,
+          });
+
+          if (!ac.signal.aborted && !res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+        } catch (err) {
+          if (ac.signal.aborted) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (sseStarted) {
+            writeEvent({ error: msg });
+            if (!res.writableEnded) {
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
+          } else {
+            const status = err instanceof HttpError ? err.status : 500;
+            sendJson(res, status, { error: msg }, safeOrigin);
+          }
+        } finally {
+          res.off('close', onClose);
+          activeControllers.delete(ac);
+        }
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not found' }, safeOrigin);
+      return;
+    }
+
+    if (pathname === '/oauth' || pathname.startsWith('/oauth/')) {
+      sendJson(res, 404, { error: 'Not found' }, safeOrigin);
+      return;
+    }
+
+    // Static hosting (GET / HEAD only)
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(res, 405, { error: 'Method not allowed' }, safeOrigin);
+      return;
+    }
+
+    const assetKey = pathname === '/' ? '/index.html' : pathname;
+    let entry = decodedAssets.get(assetKey);
+    let isHtml = assetKey === '/index.html' || assetKey.endsWith('.html');
+
+    if (!entry) {
+      // Missing static asset paths with extensions must return 404 rather than SPA fallback.
+      if (STATIC_EXTENSION_RE.test(pathname)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      entry = decodedAssets.get('/index.html');
+      isHtml = true;
+    }
+
+    if (!entry) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+
+    const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+    const supportsGzip = /\bgzip\b/i.test(acceptEncoding);
+    const body = supportsGzip ? entry.gz : gunzipSync(entry.gz);
+
+    const headers: Record<string, string | number> = {
+      'Content-Type': entry.mime,
+      'Content-Length': body.length,
+      'Vary': 'Accept-Encoding',
+      'Cache-Control': isHtml
+        ? 'no-cache'
+        : pathname.startsWith('/assets/')
+          ? 'public, max-age=31536000, immutable'
+          : 'public, max-age=3600',
+    };
+    if (supportsGzip) {
+      headers['Content-Encoding'] = 'gzip';
+    }
+    if (isHtml) {
+      headers['Content-Security-Policy'] = 'frame-ancestors app://obsidian.md';
+    }
+
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.end(body);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  });
+
+  let stopped = false;
+  return {
+    port,
+    url: expectedOrigin,
+    origin: expectedOrigin,
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      for (const ac of activeControllers) {
+        try {
+          ac.abort(new Error('Bridge stopped'));
+        } catch {
+          /* ignore */
+        }
+      }
+      activeControllers.clear();
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      server.close();
+    },
+  };
+}

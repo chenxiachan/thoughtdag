@@ -5,6 +5,7 @@ import { toast, useUiStore } from './ui-store';
 import { t } from '../i18n';
 import { EXPORT_FORMAT_VERSION, activeProjectName } from './export';
 import { isViewerMode } from './viewer';
+import { IN_OBSIDIAN } from './embedded';
 import { inlineVaultedContent } from './attachment-vault';
 
 // Automatic local backup via the File System Access API (Chromium): the user
@@ -49,6 +50,7 @@ function hostWrite(): ((dir: string, name: string, json: string) => Promise<{ fi
  *  Both call sites are user-triggered (a menu renders, a dialog opens), so
  *  evaluating late is safe and always sees the truth. */
 export function backupCapable(): boolean {
+  if (IN_OBSIDIAN) return false;
   return typeof window !== 'undefined'
     && ('showDirectoryPicker' in window || hostWrite() !== null);
 }

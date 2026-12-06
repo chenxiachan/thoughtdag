@@ -6,7 +6,7 @@ import { useStore } from '../../store';
 import { useModels } from '../../lib/use-models';
 import { isAgentModel } from '../../lib/agents/agent-runtime';
 import { isHarnessAgentModel } from '../../lib/atlas/dsh-bridge';
-import { IN_HARNESS } from '../../lib/embedded';
+import { IN_HARNESS, IN_OBSIDIAN } from '../../lib/embedded';
 import {
   thinkingSpec, resolveThinking, canDisableThinking, defaultThinkingChoice,
   type ThinkingChoice, type ThinkingTransport,
@@ -48,8 +48,9 @@ export default function ThinkingChip({ nodeId, modelHint, iconOnly, size = 13 }:
   // An agent runtime has its own effort step; every plain model shows the
   // chip. An unknown id (no levels, no off switch, nothing declared) opens
   // the declaration dialog instead of a menu of invented levels. The Harness
-  // plugin's own model lane does not carry the choice yet, so it shows none.
-  const nothingToChoose = IN_HARNESS || !modelId || isAgentModel(modelId) || isHarnessAgentModel(modelId) || transport === 'anthropic';
+  // and Obsidian plugins' model lanes do not carry the choice yet, so they
+  // show none.
+  const nothingToChoose = IN_HARNESS || IN_OBSIDIAN || !modelId || isAgentModel(modelId) || isHarnessAgentModel(modelId) || transport === 'anthropic';
 
   const [open, setOpen] = useState<{ left: number; bottom: number } | null>(null);
   const root = useRef<HTMLDivElement>(null);
