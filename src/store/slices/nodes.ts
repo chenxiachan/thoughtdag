@@ -3,6 +3,7 @@ import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId, countTokens } from '../../utils';
 import { COLORS } from '../../lib/constants';
 import { healLegacyNoteEdges, autoLayout, placeNewNodes, estimateNodeHeight, nodeHeight } from '../../lib/layout';
+import { clearNodesScrollOffsets, shiftVersionScrollOffsets } from '../../lib/scroll-memory';
 import { getDescendantIds, walkUpAncestors } from '../../lib/graph';
 import { referenceBlockContent, upstreamFingerprint, buildContext } from '../context-builder';
 import { pruneHighlights } from '../../lib/highlight-match';
@@ -43,6 +44,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     const descendants = getDescendantIds(nodeId, edges);
     const removeIds = new Set([nodeId, ...descendants]);
     abortGenerations(removeIds);
+    clearNodesScrollOffsets(removeIds);
     set((state) => ({
       nodes: state.nodes.filter((n) => !removeIds.has(n.id)),
       edges: state.edges.filter((e) => !removeIds.has(e.source) && !removeIds.has(e.target)),
@@ -373,6 +375,10 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
   },
 
   deleteVersion: (nodeId: string, versionIndex: number) => {
+    const existing = get().nodes.find((n) => n.id === nodeId);
+    if (existing && existing.data.responses.length > 1) {
+      shiftVersionScrollOffsets(nodeId, versionIndex);
+    }
     get().pushHistory();
     set((state) => ({
       nodes: state.nodes.map((n) => {
@@ -487,6 +493,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     get().pushHistory();
     const removeSet = new Set(nodeIds);
     abortGenerations(removeSet);
+    clearNodesScrollOffsets(removeSet);
     set((state) => ({
       nodes: state.nodes.filter((n) => !removeSet.has(n.id)),
       edges: state.edges.filter((e) => !removeSet.has(e.source) && !removeSet.has(e.target)),

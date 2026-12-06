@@ -2,6 +2,7 @@ import type { StateCreator } from 'zustand';
 import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId } from '../../utils';
 import { placeNewNodes } from '../../lib/layout';
+import { clearNodesScrollOffsets } from '../../lib/scroll-memory';
 import { getDescendantIds, selectionSinks, walkUpAncestors } from '../../lib/graph';
 import { COLORS } from '../../lib/constants';
 import type { ContextMessage, ImageAttachment } from '../../lib/api';
@@ -608,6 +609,7 @@ ${intent.trim()}` : ''}` },
             markerEnd: { type: 'arrowclosed' as const, color: COLORS.accent, width: 18, height: 18 },
             data: {},
           }));
+          clearNodesScrollOffsets(allRemove);
           set((state) => ({
             nodes: state.nodes.filter((n) => !allRemove.has(n.id)),
             edges: [

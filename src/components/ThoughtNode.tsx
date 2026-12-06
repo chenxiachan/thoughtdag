@@ -31,6 +31,8 @@ import { estimateNodeHeight } from '../lib/layout';
 import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_V_GAP } from '../lib/constants';
 import { levelText } from '../lib/ladder-core';
 import { usePlaqueClip } from '../lib/use-plaque-clip';
+import { scrollKey } from '../lib/scroll-memory';
+import { useScrollMemory } from '../lib/use-scroll-memory';
 import { ApprovalCard } from './ui/ApprovalCard';
 import { AgentTrace } from './ui/AgentTrace';
 import { AgentRerunButton } from './ui/AgentRerunButton';
@@ -85,6 +87,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
     if (!data.question) useUiStore.getState().setDraft(askDraftKey, v);
   };
   const [editResponseValue, setEditResponseValue] = useState(data.response);
+  const questionRef = useRef<HTMLDivElement>(null);
   const responseRef = useRef<HTMLDivElement>(null);
   const nodeRef = useRef<HTMLDivElement>(null);
   const questionTaRef = useRef<HTMLTextAreaElement>(null);
@@ -432,6 +435,10 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   // "Continue last thread" hover: this node is the flight destination
   const isBeacon = useUiStore((s) => s.beaconNodeId === id);
   const showSummaryCard = !!versionSummary && data.response.length > 400 && !data.isLoading && !data.isEditingResponse;
+  const questionActive = !zoomedOut && !data.isCollapsed && !((data.isEditing && !panelOwnsEditor) || isAwaitingHuman || isAwaitingAsk);
+  const responseActive = !zoomedOut && !data.isCollapsed && !(isHuman || isAwaitingAsk) && !isWaitingUpstream && !data.isLoading && !data.isEditingResponse && !showSummaryCard;
+  useScrollMemory(questionRef, scrollKey.cardQuestion(id), { active: questionActive, restoreTrigger: data.question });
+  useScrollMemory(responseRef, data.responseIndex >= 0 ? scrollKey.cardResponse(id, data.responseIndex) : null, { active: responseActive, restoreTrigger: data.responses?.length ?? 0 });
 
   return (
     <div
@@ -793,6 +800,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
             // as the answer block — cap the height, scroll inside (nowheel
             // keeps the wheel on the text, not the canvas zoom).
             <div
+              ref={questionRef}
               onDoubleClick={handleDoubleClickQuestion}
               className="question-md markdown-body text-sm text-ink font-semibold mb-3 cursor-pointer hover:bg-wash rounded-xl px-2 py-1.5 -mx-1 transition-colors max-h-[180px] overflow-y-auto nowheel nopan"
             >
