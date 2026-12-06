@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useStore } from '../../store';
 import { useUiStore } from '../../lib/ui-store';
+import { scrollKey } from '../../lib/scroll-memory';
+import { useScrollMemory } from '../../lib/use-scroll-memory';
 import { partitionContext } from '../../lib/graph';
 import { buildContext, resolveRoleFor } from '../../store/context-builder';
 import { PANEL_WIDTH_KEY, PANEL_MIN_WIDTH, PANEL_DEFAULT_WIDTH, PANEL_INSET } from '../../lib/constants';
@@ -77,6 +79,13 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
   }
 
   const node = nodes.find((n) => n.id === selectedNodeId);
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const pauseMainScrollSave = !!(node?.data.isLoading || node?.data.isEditing || node?.data.isEditingResponse);
+  useScrollMemory(
+    mainScrollRef,
+    selectedNodeId && node ? scrollKey.panelMain(selectedNodeId) : null,
+    { active: !!node, pauseSave: pauseMainScrollSave, restoreTrigger: pauseMainScrollSave },
+  );
 
   if (!node) {
     return null;
@@ -141,7 +150,11 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
       )}
 
       {/* Scrollable content: one card per section */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5">
+      <div
+        key={`panel-main-${selectedNodeId}`}
+        ref={mainScrollRef}
+        className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5"
+      >
         <AgentSessionLine data={data} />
         <HandoffLine nodeId={selectedNodeId!} data={data} />
         <QuestionSection
