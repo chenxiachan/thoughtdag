@@ -842,6 +842,7 @@ export const zh: Record<keyof typeof en, string> = {
   'judge.stateTripped': '没有回应，暂时按规则',
   'judge.goConfigure': '去配置…',
   'model.answerGroup': '回答模型 · 慢思考',
+  'model.recentGroup': '最近使用',
   'model.interfaces': '接口',
   'judge.providerLabel': '供应商',
   'judge.provider.none': '沿用已保存的接入（有 OpenRouter 的 key 就直接用）',
