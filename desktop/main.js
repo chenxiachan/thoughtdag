@@ -795,12 +795,6 @@ ipcMain.handle('commands:remove', (_e, runner) => {
   try { fsSync.unlinkSync(asset.dest); return { ok: true }; } catch (e) { return { ok: false, error: String(e) }; }
 });
 
-// ─── Codex app-server (Tier 2, READ path) ────────────────────────
-// Lazy singleton over `codex app-server` (JSON-RPC over stdio): the
-// thread store's front door — real names, fork lineage, paged turns.
-// File mirroring (Tier 1) stays the import truth; this layer only
-// reads. No codex CLI → every call answers null, the UI stays Tier 1.
-let codexRpc = null; // null=not started, 'dead'=CLI absent, else client
 // ── agent runtimes ─────────────────────────────────────────────────────
 // Pi as an agent the canvas can hand a turn to. The runtime lives in
 // agents/pi.js; here it is created on first use, its events are relayed to
@@ -876,45 +870,10 @@ function setupAgents() {
   ipcMain.handle('why:dossier-new', async (_e, id, opts) => (await whyLib()).dossierNewTurns(String(id), opts && typeof opts === 'object' ? opts : {}));
 }
 
-function codexAppServer() {
-  if (codexRpc === 'dead') return null;
-  if (codexRpc) return codexRpc;
-  try {
-    const proc = require('child_process').spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
-    let buf = '';
-    const pending = new Map();
-    let nextId = 1;
-    proc.stdout.on('data', (d) => {
-      buf += d.toString();
-      let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i); buf = buf.slice(i + 1);
-        if (!line.trim()) continue;
-        try {
-          const m = JSON.parse(line);
-          if (m.id != null && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
-        } catch { /* notification noise */ }
-      }
-    });
-    proc.on('error', () => { codexRpc = 'dead'; });
-    proc.on('exit', () => { if (codexRpc !== 'dead') codexRpc = null; });
-    const send = (method, params) => new Promise((resolve) => {
-      const id = nextId++;
-      pending.set(id, resolve);
-      try { proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); } catch { resolve(null); }
-      setTimeout(() => { if (pending.has(id)) { pending.delete(id); resolve(null); } }, 10000);
-    });
-    codexRpc = { send, proc, ready: send('initialize', { clientInfo: { name: 'thoughtdag', title: 'ThoughtDAG', version: app.getVersion() } }) };
-    return codexRpc;
-  } catch { codexRpc = 'dead'; return null; }
-}
+// Enrich file-based sessions with thread names and fork lineage when Codex is available.
 ipcMain.handle('codex:threads', async () => {
-  const c = codexAppServer();
-  if (!c) return null;
-  await c.ready;
-  const r = await c.send('thread/list', { limit: 200 });
-  const data = r?.result?.data;
-  if (!Array.isArray(data)) return null;
+  const data = await agentsRuntime('codex').listThreads().catch(() => null);
+  if (!data) return null;
   return data.map((t) => ({
     id: t.id, sessionId: t.sessionId, name: t.name ?? null,
     preview: String(t.preview ?? '').slice(0, 200),
@@ -924,11 +883,7 @@ ipcMain.handle('codex:threads', async () => {
 });
 ipcMain.handle('codex:thread-read', async (_e, threadId) => {
   if (typeof threadId !== 'string' || !/^[A-Za-z0-9-]{8,}$/.test(threadId)) return null;
-  const c = codexAppServer();
-  if (!c) return null;
-  await c.ready;
-  const r = await c.send('thread/read', { threadId, includeTurns: true });
-  return r?.result?.thread ?? null;
+  return agentsRuntime('codex').readThread(threadId).catch(() => null);
 });
 
 const lock = app.requestSingleInstanceLock();
@@ -980,5 +935,5 @@ if (!lock) {
   app.on('activate', () => { if (win && !win.isDestroyed()) showWindow(); else if (BrowserWindow.getAllWindows().length === 0) boot(); });
   app.on('before-quit', () => { quitting = true; });
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-  app.on('will-quit', () => { serverProc?.kill(); if (codexRpc && codexRpc !== 'dead') codexRpc.proc.kill(); for (const r of runtimes.values()) r.shutdown(); });
+  app.on('will-quit', () => { serverProc?.kill(); for (const r of runtimes.values()) r.shutdown(); });
 }
