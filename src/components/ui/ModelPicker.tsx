@@ -13,7 +13,7 @@ const OPEN_RUNTIMES_KEY = 'thoughtdag.pickerOpenRuntimes';
 const runtimeLabelOf = (id: string): string => { const rt = runtimeOf(id); if (rt) return AGENT_RUNTIMES[rt].label; if (id.startsWith('harness/')) return 'Harness'; return id.split('/')[0] || 'agent'; };
 const loadOpenRuntimes = (): Set<string> => { try { const v = JSON.parse(localStorage.getItem(OPEN_RUNTIMES_KEY) ?? '[]'); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); } };
 import { refreshStoredProviders, pushProviders, storedProviders } from '../../lib/runtime-providers';
-import { IN_HARNESS } from '../../lib/embedded';
+import { IN_HARNESS, IN_OBSIDIAN } from '../../lib/embedded';
 import { apiVisionModels } from '../../lib/background-model';
 import { fmt } from '../../i18n';
 import { useT } from '../../i18n';
@@ -411,6 +411,8 @@ function GlobalCapabilities() {
               would be dead controls there (#72) */}
           {caps?.webSearch && IN_HARNESS ? (
             <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t('caps.webSearchViaInterface')}</p>
+          ) : caps?.webSearch && IN_OBSIDIAN ? (
+            <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t('caps.webSearchViaGateway')}</p>
           ) : caps?.webSearch ? (
             <select
               value={searchEnginePref}
@@ -426,21 +428,23 @@ function GlobalCapabilities() {
               {(caps.deepseekSearch || searchEnginePref === 'deepseek') && <option value="deepseek">{t('caps.engineDeepseek')}</option>}
             </select>
           ) : (
-            <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t(IN_HARNESS ? 'caps.webSearchOffHost' : 'caps.webSearchOff')}</p>
+            <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t(IN_HARNESS || IN_OBSIDIAN ? 'caps.webSearchOffHost' : 'caps.webSearchOff')}</p>
           )}
-          {!IN_HARNESS && caps?.webSearch && searchEnginePref === 'anysearch' && anysearchKeyRow('caps.anysearchHintQuota')}
-          {!IN_HARNESS && caps?.webSearch && searchEnginePref === 'deepseek' && (
+          {!IN_HARNESS && !IN_OBSIDIAN && caps?.webSearch && searchEnginePref === 'anysearch' && anysearchKeyRow('caps.anysearchHintQuota')}
+          {!IN_HARNESS && !IN_OBSIDIAN && caps?.webSearch && searchEnginePref === 'deepseek' && (
             <p className="text-2xs text-ink-faint leading-relaxed mt-0.5" data-deepseek-search-hint>{t(caps.deepseekSearch ? 'caps.deepseekHintBilled' : 'caps.deepseekHintNoKey')}</p>
           )}
-          {!IN_HARNESS && !caps?.webSearch && anysearchKeyRow('caps.anysearchHintEnable')}
+          {!IN_HARNESS && !IN_OBSIDIAN && !caps?.webSearch && anysearchKeyRow('caps.anysearchHintEnable')}
         </div>
       </div>
-      <div className="px-3 py-1 flex items-start gap-2">
-        {dot(true)}
-        <p className="text-2xs text-ink-faint leading-relaxed flex-1">
-          <span className="text-ink-muted font-medium">{t('caps.scholar')}</span>{' · '}{t('caps.scholarDesc')}
-        </p>
-      </div>
+      {!IN_OBSIDIAN && (
+        <div className="px-3 py-1 flex items-start gap-2">
+          {dot(true)}
+          <p className="text-2xs text-ink-faint leading-relaxed flex-1">
+            <span className="text-ink-muted font-medium">{t('caps.scholar')}</span>{' · '}{t('caps.scholarDesc')}
+          </p>
+        </div>
+      )}
       <div className="px-3 py-1 flex items-start gap-2">
         {dot(memoryEnabled)}
         <div className="flex-1 min-w-0 flex items-center gap-2">

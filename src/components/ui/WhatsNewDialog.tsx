@@ -4,6 +4,7 @@ import { useUiStore } from '../../lib/ui-store';
 import { appVersion } from '../../lib/app-version';
 import { REPO_URL } from '../../lib/github-stars';
 import { announcedSince, type WhatsNewEntry, type WhatsNewItem, type WhatsNewMedia } from '../../whats-new';
+import { IN_OBSIDIAN } from '../../lib/embedded';
 import type { Lang } from '../../i18n';
 
 // On the first launch after an update: what changed since the version this
@@ -43,6 +44,7 @@ function decide(): WhatsNewEntry[] {
 
 /** A bundled clip or picture: a clip plays muted in a loop, a still shows as is; the box keeps its ratio while loading. */
 export function WhatsNewMediaView({ media, lang }: { media: WhatsNewMedia; lang: Lang }) {
+  if (IN_OBSIDIAN) return null;
   const src = media.src[lang];
   const isClip = /\.(mp4|webm)$/i.test(src);
   return (

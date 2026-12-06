@@ -1,5 +1,5 @@
 import { toast } from './ui-store';
-import { IN_HARNESS } from './embedded';
+import { IN_HARNESS, IN_OBSIDIAN } from './embedded';
 import { t, fmt } from '../i18n';
 
 // New-version nudge for a long-lived SPA tab: deploys land on push, but an
@@ -32,7 +32,7 @@ let lastDesktopCheck = 0;
 async function checkDesktop(): Promise<void> {
   // inside the harness the canvas is the plugin's bundle (dv names the plugin): a newer
   // desktop app is no news there; the plugin's own check (plugin-update.ts) speaks instead
-  if (IN_HARNESS || !desktopVersion || shellSelfUpdates || notifiedDesktop) return;
+  if (IN_HARNESS || IN_OBSIDIAN || !desktopVersion || shellSelfUpdates || notifiedDesktop) return;
   if (Date.now() - lastDesktopCheck < DESKTOP_THROTTLE_MS) return;
   lastDesktopCheck = Date.now();
   try {
@@ -85,7 +85,7 @@ async function check(): Promise<void> {
 }
 
 export function bootUpdateCheck(): void {
-  if (import.meta.env.DEV) return;
+  if (import.meta.env.DEV || IN_OBSIDIAN) return;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') { void check(); void checkDesktop(); }
   });

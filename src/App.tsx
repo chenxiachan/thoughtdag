@@ -60,6 +60,8 @@ import { useReaderDock } from './lib/reader-dock';
 import { migrateActiveCanvasToVault, gcVaultAtBoot } from './lib/attachment-vault-boot';
 import { consumeOpenRouterCallback, handMintedKeyToModal, startOpenRouterOAuth } from './lib/openrouter-oauth';
 import { bootDesktopUpdateUI } from './lib/desktop-update-ui';
+import { IN_OBSIDIAN } from './lib/embedded';
+import { installObsidianBridge } from './lib/obsidian-bridge';
 import { confirmDialog, toast, useUiStore } from './lib/ui-store';
 import ConfirmDialog from './components/ui/ConfirmDialog';
 import Toaster from './components/ui/Toaster';
@@ -179,7 +181,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (isViewerMode) return;
+    if (isViewerMode || IN_OBSIDIAN) return;
     void consumeOpenRouterCallback().then((r) => {
       if (!r) return;
       if (r.status === 'minted') {
@@ -502,7 +504,7 @@ function Canvas() {
       }
       if (text) {
         e.preventDefault();
-        if (/^https?:\/\/\S+$/.test(text)) {
+        if (!IN_OBSIDIAN && /^https?:\/\/\S+$/.test(text)) {
           const id = spawnContentNode('link', pos, { linkUrl: text });
           void fetchLinkIntoNode(id, text);
         } else {
@@ -514,6 +516,8 @@ function Canvas() {
     window.addEventListener('paste', onPaste);
     return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('paste', onPaste); };
   }, [flowPosAt]);
+
+  useEffect(() => installObsidianBridge(flowPosAt), [flowPosAt]);
 
   const instantiate = useCallback(async () => {
     const st = useStore.getState();
@@ -1498,7 +1502,7 @@ function Canvas() {
                 <div className="flex items-center justify-center gap-2 text-sm text-ink-muted font-medium">
                   <KeyRound size={15} strokeWidth={1.75} className="text-accent shrink-0" /> {t('landing.quickTitle')}
                 </div>
-                <p className="text-2xs text-ink-faint mt-1.5">{t('landing.quickDesc')}</p>
+                <p className="text-2xs text-ink-faint mt-1.5">{t(IN_OBSIDIAN ? 'landing.quickDescObsidian' : 'landing.quickDesc')}</p>
                 <div className="mt-2.5 flex items-center justify-center flex-wrap gap-2">
                   {lang === 'zh' && (
                     <button
@@ -1509,13 +1513,15 @@ function Canvas() {
                       {t('landing.quickZhipu')}
                     </button>
                   )}
-                  <button
-                    onClick={() => void startOpenRouterOAuth()}
-                    className="text-2xs bg-accent/10 text-accent hover:bg-accent/20 font-medium px-3 py-1.5 rounded-lg transition-colors shrink-0"
-                    data-quick-primary
-                  >
-                    {t('landing.quickOpenRouter')}
-                  </button>
+                  {!IN_OBSIDIAN && (
+                    <button
+                      onClick={() => void startOpenRouterOAuth()}
+                      className="text-2xs bg-accent/10 text-accent hover:bg-accent/20 font-medium px-3 py-1.5 rounded-lg transition-colors shrink-0"
+                      data-quick-primary
+                    >
+                      {t('landing.quickOpenRouter')}
+                    </button>
+                  )}
                   <button
                     onClick={() => useUiStore.getState().setApiKeyModalOpen(true)}
                     className="text-2xs text-ink-muted hover:text-ink hover:bg-wash font-medium px-3 py-1.5 rounded-lg transition-colors shrink-0"

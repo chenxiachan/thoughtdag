@@ -8,6 +8,30 @@ import { isViewerMode, bootViewer } from './lib/viewer'
 import { initAppearance } from './lib/appearance'
 import { installDshSessionsBridge } from './lib/atlas/dsh-bridge'
 import { API_BASE } from './lib/constants'
+import { IN_OBSIDIAN, consumeObsidianToken } from './lib/embedded'
+
+// In the Obsidian plugin, capture the per-session bridge token from the URL
+// hash before anything mounts (or fetches /api/models), wipe it from the URL,
+// and attach it exclusively to same-origin /api/* calls.
+if (IN_OBSIDIAN) {
+  const obsToken = consumeObsidianToken()
+  if (obsToken) {
+    const origFetch = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      try {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        const url = new URL(rawUrl, window.location.href)
+        if (url.origin === window.location.origin && url.pathname.startsWith('/api/')) {
+          const headers = new Headers(input instanceof Request ? input.headers : undefined)
+          if (init?.headers) new Headers(init.headers).forEach((v, k) => headers.set(k, v))
+          headers.set('X-ThoughtDAG-Token', obsToken)
+          return origFetch(input, { ...init, headers })
+        }
+      } catch { /* pass non-URL inputs through untouched */ }
+      return origFetch(input, init)
+    }
+  }
+}
 
 // Theme attributes land on <html> before first paint — no wrong-theme flash
 initAppearance()
@@ -21,7 +45,7 @@ if (dshApi) void import('./lib/plugin-update').then((mod) => mod.bootPluginUpdat
 // Agent runtimes over HTTP: the harness host serves them; a local server on
 // this machine does too. The probe answers 404 everywhere else and nothing
 // is installed — the picker simply has no agent group.
-if (!window.desktopAgents) {
+if (!IN_OBSIDIAN && !window.desktopAgents) {
   const agentsApi = dshApi ?? `${API_BASE}/api`
   void import('./lib/agents/http-bridge').then(async (m) => {
     const ok = await m.installAgentsHttpBridge(agentsApi)
@@ -42,7 +66,7 @@ else {
   // IndexedDB canvases from best-effort eviction under disk pressure.
   // Browsers grant it silently based on engagement; a refusal is harmless.
   if (navigator.storage?.persist) void navigator.storage.persist()
-  void import('./lib/local-backup').then((m) => m.bootAutoBackup())
+  if (!IN_OBSIDIAN) void import('./lib/local-backup').then((m) => m.bootAutoBackup())
 }
 
 // A long-lived tab keeps running the bundle it loaded; nudge when a newer

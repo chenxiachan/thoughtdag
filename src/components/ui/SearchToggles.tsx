@@ -5,6 +5,7 @@ import { useStore } from '../../store';
 import RecallChip from './RecallChip';
 import { useModels } from '../../lib/use-models';
 import { directWithoutSearch } from '../../lib/direct-llm';
+import { IN_OBSIDIAN } from '../../lib/embedded';
 import { useT } from '../../i18n';
 
 // Per-ask search permissions, shown next to every input that asks. The two
@@ -32,7 +33,7 @@ export default function SearchToggles({ size = 16, nodeId }: { size?: number; no
   const t = useT();
   // no key, no button: search that cannot run must not be offerable
   // (the capabilities panel is the one place that says why)
-  const webAvailable = useModels()?.capabilities?.webSearch ?? true;
+  const webAvailable = useModels()?.capabilities?.webSearch ?? !IN_OBSIDIAN;
   // Models on a searchless direct lane (hosted app, e.g. DeepSeek browser-
   // direct) show DISABLED toggles with the reason — a control that vanishes
   // reads as a missing feature, a disabled one explains itself. Offering a
@@ -64,16 +65,18 @@ export default function SearchToggles({ size = 16, nodeId }: { size?: number; no
           <Globe size={size} strokeWidth={1.75} />
         </button>
       )}
-      <button
-        type="button"
-        onClick={() => { if (!noSearchLane) setScholar(!scholar); }}
-        disabled={noSearchLane}
-        title={noSearchLane ? t('toolbar.searchUnavailableLane') : scholar ? t('toolbar.scholarSearch') : t('toolbar.scholarSearchOff')}
-        className={cls(scholar)}
-        data-scholar-toggle
-      >
-        <GraduationCap size={size} strokeWidth={1.75} />
-      </button>
+      {!IN_OBSIDIAN && (
+        <button
+          type="button"
+          onClick={() => { if (!noSearchLane) setScholar(!scholar); }}
+          disabled={noSearchLane}
+          title={noSearchLane ? t('toolbar.searchUnavailableLane') : scholar ? t('toolbar.scholarSearch') : t('toolbar.scholarSearchOff')}
+          className={cls(scholar)}
+          data-scholar-toggle
+        >
+          <GraduationCap size={size} strokeWidth={1.75} />
+        </button>
+      )}
       {recallAvailable && (
         // recall is a quiet chip after a hairline, not a third search icon: it
         // names itself and its reach, and opens the menu (switch, reach, amount)

@@ -1,0 +1,10 @@
+{
+  "id": "thoughtdag",
+  "name": "ThoughtDAG",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Open the ThoughtDAG infinite canvas inside Obsidian and drop vault notes onto it as material cards.",
+  "author": "Xia Chen",
+  "authorUrl": "https://github.com/chenxiachan/thoughtdag",
+  "isDesktopOnly": true
+}

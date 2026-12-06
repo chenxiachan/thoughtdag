@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { IN_OBSIDIAN, OBSIDIAN_INITIAL_THEME } from './embedded';
 
 // Appearance: two independent axes, four quadrants.
 //   lighting — light / dark / system  → swaps the whole token set (data-theme)
@@ -54,7 +55,8 @@ export const useAppearance = create<AppearanceState>((set, get) => ({
 /** Called once before first render — no flash of the wrong theme. */
 export function initAppearance(): void {
   const s = useAppearance.getState();
-  useAppearance.setState({ resolved: apply(s.lighting, s.paper) });
+  const initial = IN_OBSIDIAN && OBSIDIAN_INITIAL_THEME ? OBSIDIAN_INITIAL_THEME : s.lighting;
+  useAppearance.setState({ lighting: initial, resolved: apply(initial, s.paper) });
   media?.addEventListener('change', () => {
     const st = useAppearance.getState();
     if (st.lighting === 'system') {

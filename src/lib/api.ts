@@ -7,7 +7,7 @@ import { storedProviders, storedVision, learnVision, pushProviders } from './run
 import { setModelsCache } from './use-models';
 import { directProvider, directLlmStream, directLlmCall } from './direct-llm';
 import { errorText } from './error-text';
-import { IN_HARNESS } from './embedded';
+import { IN_HARNESS, IN_OBSIDIAN } from './embedded';
 import type { FormAnswer } from '../types';
 
 const API_URL = `${API_BASE}/api/claude`;
@@ -87,6 +87,9 @@ export interface LinkSnapshot { title: string; text: string; fetchedAt: string; 
 // Server-side URL fetch for link nodes (browsers can't: CORS). Returns a
 // stamped text snapshot — see /api/fetch-url in server.mjs.
 export async function fetchUrlSnapshot(url: string): Promise<LinkSnapshot> {
+  if (IN_OBSIDIAN) {
+    throw new Error('Link snapshots are not supported in the Obsidian plugin.');
+  }
   try {
     const res = await fetch(`${API_BASE}/api/fetch-url`, {
       method: 'POST',
@@ -117,7 +120,7 @@ function wrapError(err: unknown): Error {
   const message = err instanceof Error ? err.message : 'Unknown error';
   return new Error(
     /fetch|network|Failed to fetch/i.test(message)
-      ? `${message} — is the proxy running? (npm run server)`
+      ? `${message} — ${IN_OBSIDIAN ? 'local Obsidian bridge unreachable' : 'is the proxy running? (npm run server)'}`
       : message
   );
 }
@@ -258,6 +261,7 @@ export interface ToolPrefs {
  *  OpenRouter interface searches as `:online`, without tools); browser-direct
  *  lanes carry none; the proxy declares a tool group whenever it is on. */
 export function declaresTools(modelId: string | undefined, prefs: ToolPrefs): boolean {
+  if (IN_OBSIDIAN) return false;
   if (IN_HARNESS) return !!prefs.web && !storedProviders().some((p) => p.models.some((m) => m.id === modelId));
   if (directProvider(modelId)) return false;
   return !!(prefs.web || prefs.scholar || prefs.mcp);
