@@ -50,6 +50,7 @@ import { recapToNote, recapCamera } from './lib/recap';
 import type { Attachment, ThoughtNode as ThoughtNodeType, ThoughtEdge } from './types';
 import { processFile, FILE_INPUT_ACCEPT } from './lib/attachments';
 import { walkUpAncestors, partitionContext } from './lib/graph';
+import { resolveDagArrowNav, type DagArrowDirection } from './lib/graph';
 import { buildContext } from './store/context-builder';
 import { exportActiveParadigm, exportActiveProjectJson, exportEventLogCsv } from './lib/export';
 import { countTokens } from './utils';
@@ -756,8 +757,27 @@ function Canvas() {
       {
         const target = e.target as HTMLElement;
         const inField = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
-        if (!inField && selectedNodeId && !isParadigm && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const isArrow = e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+        // DAG navigation:
+        // - Outside text fields: plain arrows or Alt/Option + arrows
+        // - Inside text fields (e.g. Focus Panel follow-up input): Cmd/Ctrl + Alt + arrows
+        //   (keeps macOS Option+Arrow word/paragraph jump and Cmd+Arrow line jump intact)
+        const allowDagNav = selectedNodeId && !isParadigm && isArrow && (
+          (!inField && !e.metaKey && !e.ctrlKey)
+          || (e.altKey && (e.metaKey || e.ctrlKey))
+        );
+        if (allowDagNav) {
           const { nodes: ns, edges: es } = useStore.getState();
+          const nextId = resolveDagArrowNav(selectedNodeId, e.key as DagArrowDirection, ns, es);
+          if (nextId) {
+            e.preventDefault();
+            setSelectedNodeId(nextId);
+            const target2 = ns.find((n) => n.id === nextId);
+            if (target2) centerNode(target2, { zoom: 1, duration: 300 });
+          }
+          return;
+        }
+        if (!inField && selectedNodeId && !isParadigm && !e.metaKey && !e.ctrlKey && !e.altKey) {
           // Space: collapse/expand the selected node
           if (e.key === ' ') {
             e.preventDefault();
@@ -768,32 +788,6 @@ function Canvas() {
           if (e.key === 'r' || e.key === 'R') {
             e.preventDefault();
             void useStore.getState().rerunNode(selectedNodeId, {});
-            return;
-          }
-          // Arrow keys: walk the DAG (structural edges only)
-          if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-            const structural = es.filter((ed) => !ed.data?.isCrossLink);
-            let nextId: string | undefined;
-            if (e.key === 'ArrowUp') {
-              nextId = structural.find((ed) => ed.target === selectedNodeId)?.source;
-            } else if (e.key === 'ArrowDown') {
-              nextId = structural.find((ed) => ed.source === selectedNodeId)?.target;
-            } else {
-              const parentEdge = structural.find((ed) => ed.target === selectedNodeId);
-              const siblings = parentEdge
-                ? structural.filter((ed) => ed.source === parentEdge.source).map((ed) => ed.target)
-                : ns.filter((n) => !structural.some((ed) => ed.target === n.id)).map((n) => n.id);
-              const idx = siblings.indexOf(selectedNodeId);
-              if (idx !== -1 && siblings.length > 1) {
-                nextId = siblings[(idx + (e.key === 'ArrowRight' ? 1 : siblings.length - 1)) % siblings.length];
-              }
-            }
-            if (nextId) {
-              e.preventDefault();
-              setSelectedNodeId(nextId);
-              const target2 = ns.find((n) => n.id === nextId);
-              if (target2) centerNode(target2, { zoom: 1, duration: 300 });
-            }
             return;
           }
         }
