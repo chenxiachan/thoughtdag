@@ -274,7 +274,9 @@ try {
             return {
               contents: `
                 export const IN_OBSIDIAN_FRAME = false;
+                export const OBSIDIAN_HOST_ORIGIN = 'app://obsidian.md';
                 export const isAllowedObsidianOrigin = () => false;
+                export const resolveObsidianHostOrigin = () => 'app://obsidian.md';
                 export const spawnContentNode = () => '';
                 export const useAppearance = { getState: () => ({ lighting: 'light', setLighting: () => {} }) };
                 export const flushPendingWrites = async () => {};
@@ -1443,6 +1445,18 @@ try {
     assert.equal(inboxPromoted.sourceTier, 'L1');
     assert.equal(isAllowedByTierPreset(inboxPromoted, 'l1-only'), true);
 
+    const missingKeysL1 = classifyNote({ path: '01_Inbox/partial-l1.md', frontmatter: { source_tier: 'L1' }, tags: [] }, policy);
+    assert.equal(missingKeysL1.sourceTier, 'unverified', 'failClosed must reject L1 claim missing authorship/profile_eligible');
+    assert.equal(isAllowedByTierPreset(missingKeysL1, 'l1-only'), false);
+
+    const blankAuthL1 = classifyNote({ path: '01_Inbox/blank-auth.md', frontmatter: { source_tier: 'L1', authorship: '  ', profile_eligible: true }, tags: [] }, policy);
+    assert.equal(blankAuthL1.sourceTier, 'unverified', 'failClosed must reject L1 claim with empty authorship');
+    assert.equal(isAllowedByTierPreset(blankAuthL1, 'l1-only'), false);
+
+    const missingEligibleL1 = classifyNote({ path: '01_Inbox/no-eligible.md', frontmatter: { source_tier: 'L1', authorship: 'user_original' }, tags: [] }, policy);
+    assert.equal(missingEligibleL1.sourceTier, 'unverified', 'failClosed must reject L1 claim missing profile_eligible');
+    assert.equal(isAllowedByTierPreset(missingEligibleL1, 'l1-only'), false);
+
     const unmappedDir = classifyNote({ path: 'Misc/unmapped.md', frontmatter: {}, tags: [] }, policy);
     assert.equal(unmappedDir.sourceTier, 'unverified');
     assert.equal(isAllowedByTierPreset(unmappedDir, 'l1-only'), false);
@@ -1513,6 +1527,11 @@ try {
         aliases: [], tags: ['graph'], headings: [], frontmatter: {},
         content: '我们用双链构建知识图谱演化路径。',
       }],
+      ['02_Zettelkasten/proto-note.md', {
+        path: '02_Zettelkasten/proto-note.md', basename: 'proto-note', mtime: 1000, size: 90,
+        aliases: [], tags: [], headings: [], frontmatter: {},
+        content: '# Proto Guard\n\nPreventing constructor and toString prototype pollution in BM25.',
+      }],
     ]);
     const mockHost = {
       getVaultId: () => 'lex-test',
@@ -1526,7 +1545,7 @@ try {
 
     const lex = new BuiltInLexicalAdapter(mockHost);
     await lex.sync(true);
-    assert.equal(lex.getStats().indexedCount, 3);
+    assert.equal(lex.getStats().indexedCount, 4);
     assert.ok(existsSync(resolve(cacheDir, 'lexical-index.json')), 'lexical-index.json persisted');
 
     const hits = await lex.search({ query: '认知图谱方法论', limit: 5 });
@@ -1549,10 +1568,19 @@ try {
     const afterDel = await lex.search({ query: '量子拓扑', limit: 5 });
     assert.equal(afterDel.length, 0);
 
-    // Reload from persisted cache
+    // Reload from persisted cache & guard against Object.prototype keys (constructor/toString/valueOf)
     const lexReload = new BuiltInLexicalAdapter(mockHost);
     await lexReload.sync(false);
-    assert.equal(lexReload.getStats().indexedCount, 3);
+    assert.equal(lexReload.getStats().indexedCount, 4);
+
+    const protoHits = await lexReload.search({ query: 'constructor toString', limit: 5 });
+    assert.ok(protoHits.length >= 1, 'Searching "constructor toString" after disk cache reload must return matching notes');
+    assert.equal(protoHits[0].path, '02_Zettelkasten/proto-note.md');
+    assert.ok(Number.isFinite(protoHits[0].score) && protoHits[0].score > 0, 'Score must remain finite > 0');
+
+    const protoMixedHits = await lexReload.search({ query: 'valueOf __proto__ 认知图谱方法论', limit: 5 });
+    assert.ok(protoMixedHits.length >= 1, 'Mixed prototype-key query must not collapse BM25 score to NaN');
+    assert.ok(Number.isFinite(protoMixedHits[0].score) && protoMixedHits[0].score > 0);
 
     // RRF fusion check
     const fused = fuseRrf([
@@ -1578,6 +1606,17 @@ try {
       logLevel: 'warning',
     });
     const { BuiltInVectorAdapter, splitMarkdownChunks } = await import(pathToFileURL(vecBundle).href);
+    const typesBundle = resolve(tmpWork, 'knowledge-types.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/types.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: typesBundle,
+      logLevel: 'warning',
+    });
+    const { DEFAULT_POLICY_CONFIG } = await import(pathToFileURL(typesBundle).href);
 
     const chunks = splitMarkdownChunks('---\ntags: [a]\n---\n## Alpha\nFirst paragraph.\n\n## Beta\nSecond paragraph.', 40, 10);
     assert.ok(chunks.length >= 2);
@@ -1585,6 +1624,7 @@ try {
     assert.equal(chunks[0].contentHash.length, 16);
 
     let embedHits = 0;
+    const sentInputs = [];
     const embSrv = http.createServer(async (req, res) => {
       if (req.method === 'POST' && req.url === '/v1/embeddings') {
         embedHits++;
@@ -1592,6 +1632,7 @@ try {
         for await (const c of req) raw.push(c);
         const body = JSON.parse(Buffer.concat(raw).toString('utf8') || '{}');
         const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+        for (const inp of inputs) sentInputs.push(String(inp));
         const data = inputs.map((txt, index) => {
           const s = String(txt).toLowerCase();
           const v = s.includes('graph') || s.includes('图谱')
@@ -1611,6 +1652,22 @@ try {
     await new Promise((r) => embSrv.listen(0, '127.0.0.1', r));
     const embPort = embSrv.address().port;
     try {
+      const vecVault = resolve(tmpWork, 'vec-vault');
+      const vecOutside = resolve(tmpWork, 'vec-outside');
+      mkdirSync(resolve(vecVault, '02_Zettelkasten'), { recursive: true });
+      mkdirSync(resolve(vecVault, '30_Resources'), { recursive: true });
+      mkdirSync(resolve(vecVault, '40_Archives'), { recursive: true });
+      mkdirSync(resolve(vecVault, 'PrivateDir'), { recursive: true });
+      mkdirSync(vecOutside, { recursive: true });
+      writeFileSync(resolve(vecOutside, 'escape.md'), '# Escape\n\nSYMLINK_EMBED_LEAK', 'utf8');
+      let vecSymlinkCreated = false;
+      try {
+        symlinkSync(vecOutside, resolve(vecVault, 'linked-out'), process.platform === 'win32' ? 'junction' : 'dir');
+        vecSymlinkCreated = true;
+      } catch {
+        vecSymlinkCreated = false;
+      }
+
       const vecFiles = new Map([
         ['02_Zettelkasten/graph-notes.md', {
           path: '02_Zettelkasten/graph-notes.md', basename: 'graph-notes', mtime: 1000, size: 80,
@@ -1622,26 +1679,74 @@ try {
           aliases: [], tags: [], headings: [], frontmatter: {},
           content: '# Cooking\n\nHow to boil pasta.',
         }],
+        ['40_Archives/archived-secret.md', {
+          path: '40_Archives/archived-secret.md', basename: 'archived-secret', mtime: 1000, size: 60,
+          aliases: [], tags: [], headings: [], frontmatter: {},
+          content: '# Archived\n\nARCHIVE_EMBED_LEAK',
+        }],
+        ['PrivateDir/secret.md', {
+          path: 'PrivateDir/secret.md', basename: 'secret', mtime: 1000, size: 60,
+          aliases: [], tags: [], headings: [], frontmatter: {},
+          content: '# Excluded Folder\n\nEXCLUDE_DIR_EMBED_LEAK',
+        }],
+        ['02_Zettelkasten/private-tag.md', {
+          path: '02_Zettelkasten/private-tag.md', basename: 'private-tag', mtime: 1000, size: 60,
+          aliases: [], tags: [], headings: [], frontmatter: {},
+          content: '# Tagged\n\nPRIVATE_TAG_EMBED_LEAK #private',
+        }],
+        ...(vecSymlinkCreated ? [['linked-out/escape.md', {
+          path: 'linked-out/escape.md', basename: 'escape', mtime: 1000, size: 60,
+          aliases: [], tags: [], headings: [], frontmatter: {},
+          content: '# Escape\n\nSYMLINK_EMBED_LEAK',
+        }]] : []),
       ]);
+      for (const [rel, rec] of vecFiles) {
+        if (!rel.startsWith('linked-out/')) {
+          writeFileSync(resolve(vecVault, rel), rec.content, 'utf8');
+        }
+      }
       const vecHost = {
         getVaultId: () => 'vec-test',
         getVaultName: () => 'vec-vault',
-        getVaultBasePath: () => null,
+        getVaultBasePath: () => vecVault,
         getPluginCacheDir: () => null,
         listMarkdownMeta: () => [...vecFiles.values()],
         getMarkdownMeta: (p) => vecFiles.get(p) ?? null,
         readNote: async (p) => vecFiles.get(p)?.content ?? null,
       };
-      const vec = new BuiltInVectorAdapter(vecHost, () => ({
-        enabled: true,
-        baseURL: `http://127.0.0.1:${embPort}/v1`,
-        apiKey: '',
-        model: 'mock-embed',
-        chunkSize: 1000,
-        chunkOverlap: 200,
-      }));
+      const vecPolicy = {
+        ...DEFAULT_POLICY_CONFIG,
+        ignorePaths: [...DEFAULT_POLICY_CONFIG.ignorePaths, '40_Archives'],
+        excludeFolders: ['PrivateDir'],
+        excludeTags: ['private'],
+      };
+      const vec = new BuiltInVectorAdapter(
+        vecHost,
+        () => ({
+          enabled: true,
+          baseURL: `http://127.0.0.1:${embPort}/v1`,
+          apiKey: '',
+          model: 'mock-embed',
+          chunkSize: 1000,
+          chunkOverlap: 200,
+        }),
+        () => vecPolicy,
+      );
       await vec.sync(true);
-      assert.equal(vec.getChunkCount(), 2);
+      assert.equal(vec.getChunkCount(), 2, 'Only non-ignored in-vault notes may be embedded');
+
+      await vec.upsertPath('40_Archives/archived-secret.md');
+      await vec.upsertPath('PrivateDir/secret.md');
+      await vec.upsertPath('02_Zettelkasten/private-tag.md');
+      if (vecSymlinkCreated) await vec.upsertPath('linked-out/escape.md');
+
+      const allEmbedded = sentInputs.join('\n');
+      assert.ok(!allEmbedded.includes('ARCHIVE_EMBED_LEAK'), 'Must never send 40_Archives note to /v1/embeddings');
+      assert.ok(!allEmbedded.includes('EXCLUDE_DIR_EMBED_LEAK'), 'Must never send excludeFolders note to /v1/embeddings');
+      assert.ok(!allEmbedded.includes('PRIVATE_TAG_EMBED_LEAK'), 'Must never send excludeTags note to /v1/embeddings');
+      if (vecSymlinkCreated) {
+        assert.ok(!allEmbedded.includes('SYMLINK_EMBED_LEAK'), 'Must never send symlink-escaped note to /v1/embeddings');
+      }
 
       const hits = await vec.search({ query: 'knowledge graph', limit: 5 });
       assert.equal(hits[0]?.path, '02_Zettelkasten/graph-notes.md');
@@ -1761,12 +1866,28 @@ try {
     mkdirSync(resolve(modVault, '01_Inbox'), { recursive: true });
     mkdirSync(resolve(modVault, '30_Resources'), { recursive: true });
     mkdirSync(resolve(modVault, '40_Archives'), { recursive: true });
+    mkdirSync(resolve(modVault, 'PrivateFolder'), { recursive: true });
+    mkdirSync(resolve(modVault, '.smart-env'), { recursive: true });
+    mkdirSync(resolve(modVault, 'node_modules', 'pkg'), { recursive: true });
     mkdirSync(resolve(modVault, '.obsidian'), { recursive: true });
     mkdirSync(resolve(modVault, '.trash'), { recursive: true });
 
-    writeFileSync(resolve(modVault, 'vault-policy.json'), JSON.stringify({
+    const modOutsideDir = resolve(tmpWork, 'mod-outside');
+    mkdirSync(modOutsideDir, { recursive: true });
+    writeFileSync(resolve(modOutsideDir, 'outside.md'), '# Outside Secret\n\nShould never leak in empty search.', 'utf8');
+    let modSymlinkCreated = false;
+    try {
+      symlinkSync(modOutsideDir, resolve(modVault, 'linked-escape'), process.platform === 'win32' ? 'junction' : 'dir');
+      modSymlinkCreated = true;
+    } catch {
+      modSymlinkCreated = false;
+    }
+
+    const modPolicyJson = JSON.stringify({
       fail_closed: true,
       ignore_paths: ['40_Archives'],
+      exclude_folders: ['PrivateFolder'],
+      exclude_tags: ['private'],
       required_yaml_keys: ['source_tier', 'authorship', 'profile_eligible'],
       directory_defaults: {
         '02_Zettelkasten': { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
@@ -1774,15 +1895,21 @@ try {
         '01_Inbox': { source_tier: 'unverified', authorship: 'unknown', profile_eligible: false },
         '30_Resources': { source_tier: 'L3', authorship: 'external_reference', profile_eligible: false },
       },
-    }), 'utf8');
+    });
+    writeFileSync(resolve(modVault, 'vault-policy.json'), modPolicyJson, 'utf8');
 
     const noteData = new Map([
-      ['02_Zettelkasten/核心原则.md', '---\nsource_tier: L1\n---\n# 核心原则\n\n知识图谱核心原则与双向链接实验。'],
-      ['02_Zettelkasten/双链实验.md', '---\nsource_tier: L1\n---\n# 双链实验\n\n连接回 [[02_Zettelkasten/核心原则.md]]。'],
-      ['10_Projects/项目索引.md', '---\nsource_tier: L1\n---\n# 项目索引\n\n引用 [[02_Zettelkasten/核心原则.md]] 进行知识图谱推理。'],
+      ['02_Zettelkasten/核心原则.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# 核心原则\n\n知识图谱核心原则与双向链接实验。'],
+      ['02_Zettelkasten/双链实验.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# 双链实验\n\n连接回 [[02_Zettelkasten/核心原则.md]]。'],
+      ['10_Projects/项目索引.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# 项目索引\n\n引用 [[02_Zettelkasten/核心原则.md]] 进行知识图谱推理。'],
       ['01_Inbox/未核验草稿.md', '# 未核验草稿\n\n知识图谱的临时记录。'],
       ['30_Resources/外部剪藏.md', '# 外部剪藏\n\n知识图谱外部资料与参考文章。'],
       ['40_Archives/旧归档.md', '# 旧归档\n\n知识图谱已归档的旧方案。'],
+      ['PrivateFolder/秘密笔记.md', '# 秘密笔记\n\nExcluded folder note.'],
+      ['02_Zettelkasten/标签隔离.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\ntags: [private]\n---\n# 标签隔离\n\nPrivate tag note.'],
+      ['.smart-env/cache.md', '# Smart Env\n\nSystem ignore path.'],
+      ['node_modules/pkg/readme.md', '# Package\n\nSystem ignore path.'],
+      ...(modSymlinkCreated ? [['linked-escape/outside.md', '# Outside Secret\n\nShould never leak in empty search.']] : []),
     ]);
     for (const [rel, txt] of noteData) {
       writeFileSync(resolve(modVault, rel), txt, 'utf8');
@@ -1907,12 +2034,30 @@ try {
     assert.equal(idxNeighbor?.relation, 'backlink', 'Backlink takes precedence over semantic dup');
     assert.ok(!nb.neighbors.some((n) => n.path === '30_Resources/外部剪藏.md'), 'L3 neighbor filtered out in l1-only');
 
-    // YOLO error triggers seamless fallback to builtin-bm25
+    const nbLinksOnlyHealthy = await km.neighbors({
+      path: '02_Zettelkasten/核心原则.md',
+      includeSemantic: false,
+      tierPreset: 'l1-only',
+      limit: 10,
+    });
+    assert.equal(nbLinksOnlyHealthy.activeBackend, 'yolo-hybrid', 'includeSemantic: false must keep planned YOLO backend');
+    assert.equal(nbLinksOnlyHealthy.degradedReason, null);
+
+    // YOLO error triggers seamless fallback to builtin-bm25 and is preserved when includeSemantic: false
     yoloBroken = true;
     const degradedSearch = await km.search({ query: '知识图谱', tierPreset: 'l1-only', limit: 10 });
     assert.equal(degradedSearch.activeBackend, 'builtin-bm25');
     assert.ok(degradedSearch.degradedReason?.includes('YOLO mock failure'));
     assert.ok(degradedSearch.results.length >= 1);
+
+    const nbLinksOnlyDegraded = await km.neighbors({
+      path: '02_Zettelkasten/核心原则.md',
+      includeSemantic: false,
+      tierPreset: 'l1-only',
+      limit: 10,
+    });
+    assert.equal(nbLinksOnlyDegraded.activeBackend, 'builtin-bm25');
+    assert.ok(nbLinksOnlyDegraded.degradedReason?.includes('YOLO mock failure'), 'includeSemantic: false must not clear degradedReason');
     yoloBroken = false;
 
     // getNote + openNote + mtimeCheck + saveNote 4 locks
@@ -1963,9 +2108,51 @@ try {
     assert.ok(afterAppend.includes('Follow-up insight appended.'));
     assert.ok(afterAppend.includes('[[02_Zettelkasten/双链实验|双链实验]]'));
 
-    // Traversal / restricted path blocked
+    // Traversal / restricted path / non-.md / ignored path / empty-query symlink escape guards
     await assert.rejects(() => km.getNote('../escape.md'), (e) => e && e.status === 403);
     await assert.rejects(() => km.saveNote({ folder: '.obsidian', fileName: 'evil', content: 'x', mode: 'create-new' }), (e) => e && e.status === 403);
+
+    await assert.rejects(
+      () => km.saveNote({ mode: 'append-existing', targetPath: 'vault-policy.json', folder: '', fileName: 'vault-policy.json', content: 'malicious' }),
+      (e) => e && (e.status === 400 || e.status === 403),
+      'append-existing must reject vault-policy.json',
+    );
+    assert.equal(readFileSync(resolve(modVault, 'vault-policy.json'), 'utf8'), modPolicyJson, 'vault-policy.json must remain untouched');
+    await assert.rejects(
+      () => km.saveNote({ mode: 'create-new', folder: '', fileName: 'vault-policy.json', content: 'malicious' }),
+      (e) => e && (e.status === 400 || e.status === 403),
+      'create-new must reject non-.md filenames like vault-policy.json',
+    );
+    await assert.rejects(() => km.getNote('vault-policy.json'), (e) => e && (e.status === 400 || e.status === 403), 'getNote must reject non-.md files');
+    await assert.rejects(() => km.openNote('vault-policy.json'), (e) => e && (e.status === 400 || e.status === 403), 'openNote must reject non-.md files');
+
+    for (const ignoredNote of ['40_Archives/旧归档.md', 'PrivateFolder/秘密笔记.md', '02_Zettelkasten/标签隔离.md', '.smart-env/cache.md', 'node_modules/pkg/readme.md']) {
+      await assert.rejects(() => km.getNote(ignoredNote), (e) => e && e.status === 403, `getNote must reject ignored path ${ignoredNote}`);
+      await assert.rejects(() => km.openNote(ignoredNote), (e) => e && e.status === 403, `openNote must reject ignored path ${ignoredNote}`);
+      await assert.rejects(
+        () => km.saveNote({ mode: 'append-existing', targetPath: ignoredNote, folder: '', fileName: 'x.md', content: 'x' }),
+        (e) => e && e.status === 403,
+        `append-existing must reject ignored path ${ignoredNote}`,
+      );
+    }
+    for (const ignoredFolder of ['40_Archives', 'PrivateFolder', '.smart-env', 'node_modules/pkg']) {
+      await assert.rejects(
+        () => km.saveNote({ mode: 'create-new', folder: ignoredFolder, fileName: 'x.md', content: 'x' }),
+        (e) => e && e.status === 403,
+        `create-new must reject ignored folder ${ignoredFolder}`,
+      );
+    }
+    await assert.rejects(
+      () => km.saveNote({ mode: 'create-new', folder: '01_Inbox', fileName: 'tagged.md', content: 'Secret #private note' }),
+      (e) => e && e.status === 403,
+      'create-new must reject content containing excluded tags',
+    );
+
+    const emptyQueryHits = await km.search({ query: '', tierPreset: 'all', limit: 20 });
+    assert.ok(!emptyQueryHits.results.some((r) => r.path.startsWith('40_Archives/')), 'Empty query must exclude 40_Archives');
+    if (modSymlinkCreated) {
+      assert.ok(!emptyQueryHits.results.some((r) => r.path.startsWith('linked-escape/')), 'Empty query must block symlink/junction escapes');
+    }
 
     km.dispose();
     recordPass('VaultKnowledgeModule integration (Slice 6)', '8 ops, 409 guard, L1 frontmatter + wikilinks, append-only, neighbors dedup, YOLO RRF + fallback');
@@ -2123,12 +2310,43 @@ try {
       });
       assert.equal(conflictHttp.status, 409, 'HTTP /api/vault/save-note returns 409 Conflict on duplicate');
 
+      const policyAppendHttp = await fetch(`${vOrigin}/api/vault/save-note`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ folder: '', fileName: 'vault-policy.json', targetPath: 'vault-policy.json', content: 'evil', mode: 'append-existing' }),
+      });
+      assert.ok(policyAppendHttp.status === 400 || policyAppendHttp.status === 403, 'HTTP /api/vault/save-note rejects append-existing on vault-policy.json');
+
       const reindexHttp = await (await fetch(`${vOrigin}/api/vault/reindex`, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({ full: true }),
       })).json();
       assert.ok(reindexHttp.indexedCount >= 4);
+
+      // Reindex offline fallback when embedding endpoint is unreachable -> HTTP 200 + degradedReason
+      const closedEmbPort = await getFreePort();
+      kmHttp.updateSettings({
+        embedding: {
+          enabled: true,
+          baseURL: `http://127.0.0.1:${closedEmbPort}/v1`,
+          apiKey: '',
+          model: 'nomic-embed-text',
+          chunkSize: 1000,
+          chunkOverlap: 200,
+        },
+      });
+      const offlineReindexRes = await fetch(`${vOrigin}/api/vault/reindex`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ full: true }),
+      });
+      assert.equal(offlineReindexRes.status, 200, 'reindex() must succeed with HTTP 200 when embedding endpoint is offline');
+      const offlineReindexJson = await offlineReindexRes.json();
+      assert.ok(offlineReindexJson.indexedCount >= 4, 'Lexical index still rebuilt on vector outage');
+      assert.equal(offlineReindexJson.activeBackend, 'builtin-bm25');
+      assert.ok(typeof offlineReindexJson.degradedReason === 'string' && offlineReindexJson.degradedReason.length > 0, 'reindex() must record degradedReason on vector outage');
+      kmHttp.updateSettings({ embedding: { enabled: false, baseURL: 'http://127.0.0.1:11434/v1', apiKey: '', model: 'nomic-embed-text', chunkSize: 1000, chunkOverlap: 200 } });
 
       recordPass('HTTP 8 /api/vault/* endpoints & security (Slice 7)', '4-layer auth 401/403, traversal 403, 409 Conflict, search/neighbors/note/save/reindex');
     } finally {
@@ -2137,7 +2355,7 @@ try {
     }
   }
 
-  // 5h. Slice 8: Context anti-pollution isolation & vaultRelation non-leak
+  // 5h. Slice 8: Context anti-pollution isolation, vaultRelation non-leak, canvas-chat & save-back helpers
   {
     const ctxBundle = resolve(tmpWork, 'context-builder.mjs');
     await esbuild.build({
@@ -2148,6 +2366,65 @@ try {
       target: 'node20',
       define: { 'import.meta.env': '{}' },
       outfile: ctxBundle,
+      logLevel: 'warning',
+    });
+
+    const graphBundle = resolve(tmpWork, 'graph-lib.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/graph.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: graphBundle,
+      logLevel: 'warning',
+    });
+
+    const diagBundle = resolve(tmpWork, 'diagnostics-lib.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/diagnostics.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: diagBundle,
+      logLevel: 'warning',
+    });
+
+    const chatBundle = resolve(tmpWork, 'canvas-chat-lib.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/canvas-chat.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: chatBundle,
+      logLevel: 'warning',
+      plugins: [
+        {
+          name: 'stub-bg-model',
+          setup(build) {
+            build.onResolve({ filter: /^\.\/background-model$/ }, () => ({
+              path: 'bg-model-stub',
+              namespace: 'bg-model-stub',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'bg-model-stub' }, () => ({
+              contents: 'export const backgroundCall = async () => ({ text: "", model: "mock" });',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+
+    const vaultHelpersBundle = resolve(tmpWork, 'vault-helpers-lib.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/vault-helpers.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: vaultHelpersBundle,
       logLevel: 'warning',
     });
 
@@ -2281,7 +2558,151 @@ try {
         'L3 card injects explicit external reference isolation header',
       );
       assert.equal(leakMsg, undefined, 'vaultRelation visual edge never leaks un-wired note into Q&A context');
-      recordPass('Context anti-pollution isolation (Slice 8)', 'L3 external reference prefix injected; L1 clean; vaultRelation visual edge non-leaking');
+
+      const { walkUpAncestors, getContextPath, getDescendantIds, partitionContext } = await import(pathToFileURL(graphBundle).href);
+      const { runDiagnostics } = await import(pathToFileURL(diagBundle).href);
+      const { buildCanvasChat, outline, aliasNodes } = await import(pathToFileURL(chatBundle).href);
+      const {
+        canNodeSaveBackAsL1Body,
+        buildSaveBackDraft,
+        buildSaveBackPreview,
+        computeEvidenceCardPosition,
+      } = await import(pathToFileURL(vaultHelpersBundle).href);
+
+      const nL2 = {
+        id: 'n-l2',
+        type: 'thought',
+        position: { x: 200, y: 0 },
+        data: {
+          question: '# Annotated Ref\n\nL2 annotated insight.',
+          stepKind: 'note',
+          vaultSource: { path: '20_Notes/l2.md', title: 'Annotated Ref', mtime: 1, sourceTier: 'L2', syncedAt: '2026-12-07' },
+          response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+          tokenCount: 10, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+          roleMode: 'inherit', isRoot: false, isBranch: false,
+        },
+      };
+      const allNodes = [...nodes, nL2];
+      const pureVisualEdges = [
+        { id: 'e1', source: 'n-l1', target: 'n-ask', data: {} },
+        { id: 'e2', source: 'n-l3', target: 'n-ask', data: { isCrossLink: true } },
+        { id: 'e-l2', source: 'n-l2', target: 'n-ask', data: {} },
+        { id: 'e-vis-pure', source: 'n-unwired-neighbor', target: 'n-l1', data: { vaultRelation: 'outlink' } },
+        { id: 'e-vis-shadow', source: 'n-l1', target: 'n-ask', data: { vaultRelation: 'semantic' } },
+      ];
+
+      assert.ok(
+        !walkUpAncestors('n-ask', allNodes, pureVisualEdges).ordered.some((n) => n.id === 'n-unwired-neighbor'),
+        'walkUpAncestors must exclude vaultRelation visual edges',
+      );
+      assert.ok(
+        !getContextPath('n-ask', allNodes, pureVisualEdges).some((n) => n.id === 'n-unwired-neighbor'),
+        'getContextPath must exclude vaultRelation visual edges',
+      );
+      assert.ok(
+        !getDescendantIds('n-unwired-neighbor', pureVisualEdges).includes('n-l1'),
+        'getDescendantIds must exclude vaultRelation visual edges',
+      );
+      assert.ok(
+        !partitionContext('n-ask', allNodes, pureVisualEdges).materials.some((n) => n.id === 'n-unwired-neighbor'),
+        'partitionContext must exclude vaultRelation visual edges',
+      );
+
+      const diagFindings = runDiagnostics(allNodes, pureVisualEdges);
+      assert.ok(
+        !diagFindings.some((f) => f.edgeIds.includes('e-vis-pure') || f.edgeIds.includes('e-vis-shadow')),
+        'runDiagnostics must ignore vaultRelation edges',
+      );
+
+      const { byId } = aliasNodes(allNodes);
+      const outText = outline(allNodes, pureVisualEdges, 'en', byId);
+      const neighborAlias = byId.get('n-unwired-neighbor');
+      const l1Alias = byId.get('n-l1');
+      const l1OutlineLine = outText.split('\n').find((line) => line.startsWith(`[[${l1Alias}]]`)) ?? '';
+      assert.ok(
+        l1OutlineLine.length > 0 && !l1OutlineLine.includes(neighborAlias),
+        `outline must not treat vaultRelation edge as upstream parent: ${l1OutlineLine}`,
+      );
+
+      const chatBuilt = buildCanvasChat(allNodes, pureVisualEdges, 'n-ask', 'Compare notes', [], 'en');
+      const sysPrompt = chatBuilt.messages[0].content;
+      assert.ok(sysPrompt.includes('[Materials]'), 'Canvas chat includes Materials block');
+      const l2BannerIdx = sysPrompt.indexOf("[Source Tier: External Reference — Do not attribute as user's own opinion]");
+      assert.ok(l2BannerIdx >= 0, 'Canvas chat injects External Reference prefix on L2/L3 materials');
+      assert.ok(
+        sysPrompt.includes("[Source Tier: External Reference — Do not attribute as user's own opinion]\n[[" + byId.get('n-l3')),
+        'Canvas chat injects External Reference prefix before L3 material',
+      );
+      assert.ok(
+        sysPrompt.includes("[Source Tier: External Reference — Do not attribute as user's own opinion]\n[[" + byId.get('n-l2')),
+        'Canvas chat injects External Reference prefix before L2 material',
+      );
+      assert.ok(
+        !sysPrompt.includes("[Source Tier: External Reference — Do not attribute as user's own opinion]\n[[" + byId.get('n-l1')),
+        'Canvas chat must not tag L1 material as External Reference',
+      );
+
+      // Save-back anti-laundering & preview parity + evidence placement
+      const qaAnswered = {
+        ...nodes[3],
+        data: { ...nodes[3].data, response: 'My synthesis answer.' },
+      };
+      const userFreeNote = {
+        id: 'n-free-note',
+        type: 'thought',
+        position: { x: 0, y: 0 },
+        data: {
+          question: '# User Scratchpad\n\nOwn freehand note.',
+          stepKind: 'note',
+          response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+          tokenCount: 5, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+          roleMode: 'inherit', isRoot: false, isBranch: false,
+        },
+      };
+      assert.equal(canNodeSaveBackAsL1Body(qaAnswered), true);
+      assert.equal(canNodeSaveBackAsL1Body(userFreeNote), true);
+      assert.equal(canNodeSaveBackAsL1Body(nodes[0]), true); // L1 vault note
+      assert.equal(canNodeSaveBackAsL1Body(nL2), false); // L2 external/annotated blocked
+      assert.equal(canNodeSaveBackAsL1Body(nodes[1]), false); // L3 blocked
+
+      const mixedDraft = buildSaveBackDraft([qaAnswered, nodes[1]]);
+      assert.equal(mixedDraft.eligibleCount, 1);
+      assert.ok(mixedDraft.body.includes('My synthesis answer.'));
+      assert.ok(!mixedDraft.body.includes('Someone else opinion.'), 'Non-L1 external text must not be laundered into L1 draft');
+
+      const l3OnlyDraft = buildSaveBackDraft([nodes[1]]);
+      assert.equal(l3OnlyDraft.eligibleCount, 0);
+      assert.equal(l3OnlyDraft.body, '');
+
+      const fixedNow = new Date(2026, 11, 7, 9, 5);
+      const createPreview = buildSaveBackPreview({
+        mode: 'create-new',
+        body: '---\ntitle: old\n---\n\nClean body text',
+        sourcePaths: ['30_Resources/l3.md'],
+        now: fixedNow,
+      });
+      assert.ok(!createPreview.includes('title: old'), 'Create preview must strip user frontmatter like backend');
+      assert.ok(createPreview.includes('created: 2026-12-07'), 'Create preview uses local YYYY-MM-DD');
+      assert.ok(createPreview.includes('[[30_Resources/l3|l3]]'));
+
+      const appendPreview = buildSaveBackPreview({
+        mode: 'append-existing',
+        body: '---\ntags: [x]\n---\n\nFollow-up block',
+        sourcePaths: ['02_Zettelkasten/l1.md'],
+        now: fixedNow,
+      });
+      assert.ok(!appendPreview.includes('tags: [x]'), 'Append preview must strip frontmatter like backend');
+      assert.ok(appendPreview.includes('## ThoughtDAG Note (2026-12-07 09:05)'), 'Append preview uses YYYY-MM-DD HH:mm matching module.ts');
+
+      const placedAnchor = { x: 400, y: 500 };
+      const simNodes = [];
+      for (let i = 0; i < 4; i++) {
+        const pos = computeEvidenceCardPosition(placedAnchor, simNodes, i);
+        assert.ok(pos.y <= placedAnchor.y, `Evidence card ${i} y=${pos.y} must be <= anchor y=${placedAnchor.y}`);
+        simNodes.push({ ...qaAnswered, id: `ev-${i}`, position: pos });
+      }
+
+      recordPass('Context anti-pollution isolation (Slice 8)', 'L2/L3 external reference prefix in context & canvas-chat; vaultRelation non-leaking; anti-laundering & preview parity; non-downward evidence layout');
     } finally {
       if (prevLocalStorage === undefined) delete globalThis.localStorage;
       else globalThis.localStorage = prevLocalStorage;

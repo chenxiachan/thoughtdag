@@ -1,4 +1,5 @@
 import type { ThoughtNode, ThoughtEdge } from '../types';
+import { isCrossLinkEdge, isStructuralEdge, isVaultRelationEdge } from './graph';
 import { countTokens } from '../utils';
 
 // Topology diagnostics: the whole-graph mirror (see TOPOLOGY_DIAGNOSTICS.md).
@@ -54,10 +55,11 @@ function adjacency(edges: ThoughtEdge[]): Map<string, string[]> {
 export function runDiagnostics(nodes: ThoughtNode[], edges: ThoughtEdge[]): Finding[] {
   const findings: Finding[] = [];
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const structural = edges.filter((e) => !e.data?.isCrossLink);
-  const references = edges.filter((e) => e.data?.isCrossLink);
+  const contextEdges = edges.filter((e) => !isVaultRelationEdge(e));
+  const structural = contextEdges.filter(isStructuralEdge);
+  const references = contextEdges.filter(isCrossLinkEdge);
   const structAdj = adjacency(structural);
-  const allAdj = adjacency(edges);
+  const allAdj = adjacency(contextEdges);
 
   // ── Tier 1.1 residual solid edges: u→v shadowed by a longer solid path ──
   for (const e of structural) {
@@ -104,7 +106,7 @@ export function runDiagnostics(nodes: ThoughtNode[], edges: ThoughtEdge[]): Find
       for (const b of pool) {
         if (a === b) continue;
         if (reachable(a, b, allAdj)) {
-          const direct = edges.find((e) => e.source === a && e.target === b);
+          const direct = contextEdges.find((e) => e.source === a && e.target === b);
           findings.push({
             tier: 1, kind: 'blind-pool-breach', fixable: !!direct,
             params: { a: title(byId.get(b)), b: title(byId.get(a)) },
@@ -118,7 +120,7 @@ export function runDiagnostics(nodes: ThoughtNode[], edges: ThoughtEdge[]): Find
   // ── Tier 1.4 pool asymmetry: a candidate has private inputs its siblings
   //    lack (someone fed one juror extra evidence) ──
   for (const pool of pools) {
-    const inSources = pool.map((id) => new Set(edges.filter((e) => e.target === id).map((e) => e.source)));
+    const inSources = pool.map((id) => new Set(contextEdges.filter((e) => e.target === id).map((e) => e.source)));
     const shared = new Set([...inSources[0]].filter((s) => inSources.every((set) => set.has(s))));
     pool.forEach((id, i) => {
       const extra = [...inSources[i]].filter((s) => !shared.has(s) && !pool.includes(s));
@@ -197,7 +199,7 @@ export function runDiagnostics(nodes: ThoughtNode[], edges: ThoughtEdge[]): Find
   }
 
   // ── Tier 2: orphan materials (aggregate of the per-node badge) ──
-  const orphans = nodes.filter((n) => CONTENT_KINDS.has(n.data.stepKind ?? '') && !edges.some((e) => e.source === n.id));
+  const orphans = nodes.filter((n) => CONTENT_KINDS.has(n.data.stepKind ?? '') && !contextEdges.some((e) => e.source === n.id));
   if (orphans.length > 0) {
     findings.push({
       tier: 2, kind: 'orphan-materials', fixable: false,

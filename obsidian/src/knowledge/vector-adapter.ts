@@ -2,7 +2,16 @@ import { createHash } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import { stripFrontmatter } from './lexical-adapter';
-import type { EmbeddingConfig, RawSearchCandidate, RetrievalAdapter, VaultHostPort } from './types';
+import { assertWithinVaultRoot } from './path-guard';
+import { classifyNoteWithContent, isPathIgnoredByPolicy } from './policy-filter';
+import {
+  DEFAULT_POLICY_CONFIG,
+  type EmbeddingConfig,
+  type RawSearchCandidate,
+  type RetrievalAdapter,
+  type VaultHostPort,
+  type VaultPolicyConfig,
+} from './types';
 
 export interface MarkdownChunk {
   chunkIndex: number;
@@ -359,14 +368,20 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
 
   private host: VaultHostPort;
   private getConfig: () => EmbeddingConfig;
+  private getPolicy: () => VaultPolicyConfig;
   private store: VectorStorePort;
   private chunksById = new Map<string, StoredVectorChunk>();
   private quantized: QuantizedEntry[] = [];
   private loadedModel = '';
 
-  constructor(host: VaultHostPort, getConfig: () => EmbeddingConfig) {
+  constructor(
+    host: VaultHostPort,
+    getConfig: () => EmbeddingConfig,
+    getPolicy: () => VaultPolicyConfig = () => DEFAULT_POLICY_CONFIG,
+  ) {
     this.host = host;
     this.getConfig = getConfig;
+    this.getPolicy = getPolicy;
     this.store =
       typeof indexedDB !== 'undefined'
         ? new IndexedDbVectorStore(host.getVaultId())
@@ -415,16 +430,46 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       existingByPath.set(chunk.path, list);
     }
 
+    const policy = this.getPolicy();
     const metas = this.host.listMarkdownMeta();
     const livePaths = new Set<string>();
     for (const meta of metas) {
-      livePaths.add(meta.path);
-      const prev = existingByPath.get(meta.path);
-      if (!full && prev && prev.length > 0 && prev.every((c) => c.mtime === meta.mtime)) {
+      let normPath: string;
+      try {
+        normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), meta.path);
+      } catch {
         continue;
       }
-      const raw = await this.host.readNote(meta.path);
+      if (!normPath.toLowerCase().endsWith('.md')) continue;
+      if (isPathIgnoredByPolicy(normPath, policy)) continue;
+
+      const prev = existingByPath.get(normPath);
+      if (!full && prev && prev.length > 0 && prev.every((c) => c.mtime === meta.mtime)) {
+        const needRaw =
+          !meta.frontmatter ||
+          Object.keys(meta.frontmatter).length === 0 ||
+          (meta.tags.length === 0 && (policy.excludeTags.length > 0 || policy.includeTags.length > 0));
+        const cachedRaw = needRaw ? await this.host.readNote(normPath) : undefined;
+        if (cachedRaw === null) continue;
+        const cachedCls = classifyNoteWithContent(
+          { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
+          cachedRaw,
+          policy,
+        );
+        if (cachedCls.ignored || cachedCls.sourceTier === 'ignore') continue;
+        livePaths.add(normPath);
+        continue;
+      }
+      const raw = await this.host.readNote(normPath);
       if (!raw) continue;
+      const cls = classifyNoteWithContent(
+        { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
+        raw,
+        policy,
+      );
+      if (cls.ignored || cls.sourceTier === 'ignore') continue;
+
+      livePaths.add(normPath);
       const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
       if (split.length === 0) continue;
 
@@ -433,8 +478,8 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
         split.map((s) => `${meta.basename}\n${s.text}`),
       );
       const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
-        id: `${cfg.model}::${meta.path}#${s.chunkIndex}`,
-        path: meta.path,
+        id: `${cfg.model}::${normPath}#${s.chunkIndex}`,
+        path: normPath,
         model: cfg.model,
         mtime: meta.mtime,
         chunkIndex: s.chunkIndex,
@@ -444,7 +489,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
         snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
         vector: vectors[idx] ?? new Float32Array(0),
       }));
-      await this.store.replaceForPath(meta.path, cfg.model, nextChunks);
+      await this.store.replaceForPath(normPath, cfg.model, nextChunks);
       for (const old of prev ?? []) this.chunksById.delete(old.id);
       for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
     }
@@ -464,13 +509,38 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.baseURL || !cfg.model) return;
     await this.ensureLoaded(cfg.model);
-    const meta = this.host.getMarkdownMeta(relPath);
-    if (!meta) {
+    let normPath: string;
+    try {
+      normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), relPath);
+    } catch {
       await this.removePath(relPath);
       return;
     }
-    const raw = await this.host.readNote(relPath);
+    if (!normPath.toLowerCase().endsWith('.md')) {
+      await this.removePath(normPath);
+      return;
+    }
+    const policy = this.getPolicy();
+    if (isPathIgnoredByPolicy(normPath, policy)) {
+      await this.removePath(normPath);
+      return;
+    }
+    const meta = this.host.getMarkdownMeta(normPath);
+    if (!meta) {
+      await this.removePath(normPath);
+      return;
+    }
+    const raw = await this.host.readNote(normPath);
     if (!raw) return;
+    const cls = classifyNoteWithContent(
+      { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
+      raw,
+      policy,
+    );
+    if (cls.ignored || cls.sourceTier === 'ignore') {
+      await this.removePath(normPath);
+      return;
+    }
     const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
     if (split.length === 0) return;
     const vectors = await fetchEmbeddingsBatch(
@@ -478,8 +548,8 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       split.map((s) => `${meta.basename}\n${s.text}`),
     );
     const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
-      id: `${cfg.model}::${meta.path}#${s.chunkIndex}`,
-      path: meta.path,
+      id: `${cfg.model}::${normPath}#${s.chunkIndex}`,
+      path: normPath,
       model: cfg.model,
       mtime: meta.mtime,
       chunkIndex: s.chunkIndex,
@@ -489,9 +559,9 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
       vector: vectors[idx] ?? new Float32Array(0),
     }));
-    await this.store.replaceForPath(relPath, cfg.model, nextChunks);
+    await this.store.replaceForPath(normPath, cfg.model, nextChunks);
     for (const [id, c] of [...this.chunksById.entries()]) {
-      if (c.path === relPath) this.chunksById.delete(id);
+      if (c.path === normPath) this.chunksById.delete(id);
     }
     for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
     this.rebuildQuantized();

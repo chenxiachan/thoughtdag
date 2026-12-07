@@ -2,7 +2,7 @@ import type { StateCreator } from 'zustand';
 import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId } from '../../utils';
 import { placeNewNodes } from '../../lib/layout';
-import { getDescendantIds, selectionSinks, walkUpAncestors } from '../../lib/graph';
+import { getDescendantIds, isCrossLinkEdge, isStructuralEdge, isVaultRelationEdge, selectionSinks, walkUpAncestors } from '../../lib/graph';
 import { COLORS } from '../../lib/constants';
 import type { ContextMessage, ImageAttachment } from '../../lib/api';
 import { buildContext, resolveExplicitRole, applyRoleOverride, type MessageSource } from '../context-builder';
@@ -98,11 +98,11 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
     // designators (their content is in the walk; nothing double-feeds).
     const mentionIds = (mentions ?? []).filter((mid) => mid !== id && mid !== parentId && get().nodes.some((n) => n.id === mid));
     if (mentionIds.length > 0) {
-      const structural = newEdges.filter((e) => !e.data?.isCrossLink);
+      const structural = newEdges.filter(isStructuralEdge);
       const upstream = parentId
         ? new Set(walkUpAncestors(parentId, get().nodes, structural).ordered.map((n) => n.id))
         : new Set<string>();
-      const refSources = new Set(newEdges.filter((e) => e.data?.isCrossLink && e.target === id).map((e) => e.source));
+      const refSources = new Set(newEdges.filter((e) => isCrossLinkEdge(e) && e.target === id).map((e) => e.source));
       let wired = 0;
       for (const mid of mentionIds) {
         if (upstream.has(mid) || refSources.has(mid)) continue;
@@ -397,6 +397,7 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
     // Staleness seed: descendants keep answers written against the OLD
     // content — surface the blast radius now, replay stays manual.
     const prevQuestion = get().nodes.find((n) => n.id === nodeId)?.data.question;
+    const isFirstAsk = !prevQuestion?.trim();
     if (prevQuestion && prevQuestion !== question) {
       const staleCount = getDescendantIds(nodeId, get().edges)
         .filter((id) => get().nodes.find((n) => n.id === id)?.data.response).length;
@@ -424,6 +425,9 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
         } } : n
       ),
     }));
+    if (isFirstAsk && IN_OBSIDIAN && useVaultStore.getState().autoRetrieveBeforeAsk) {
+      await autoRetrieveVaultCardsForQuestion(nodeId, question);
+    }
     // Rebuild context with this node's own Q&A blanked out
     const editNode = get().nodes.find((n) => n.id === nodeId);
     const editCtx = buildContext(nodeId, get().nodes.map(n =>
@@ -445,8 +449,8 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
     if (!node) return;
     get().pushHistory();
 
-    // Find a structural parent (any incoming edge) for creating sibling
-    const parentEdge = get().edges.find((e) => e.target === nodeId);
+    // Find a structural parent (any incoming non-visual edge) for creating sibling
+    const parentEdge = get().edges.find((e) => e.target === nodeId && !isVaultRelationEdge(e));
     const parentId = parentEdge?.source;
 
     // Create a new sibling node with the same question
@@ -611,7 +615,7 @@ ${intent.trim()}` : ''}` },
           allRemove.delete(id);
           const boundaryParents = [...new Set(
             get().edges
-              .filter((e) => allRemove.has(e.target) && !allRemove.has(e.source) && e.source !== id && !e.data?.isCrossLink)
+              .filter((e) => allRemove.has(e.target) && !allRemove.has(e.source) && e.source !== id && isStructuralEdge(e))
               .map((e) => e.source)
           )];
           const rewired: ThoughtEdge[] = boundaryParents.map((pid) => ({

@@ -1,3 +1,4 @@
+import { isCrossLinkEdge, isVaultRelationEdge } from '../graph';
 import type { CanvasEvent, ThoughtEdge, ThoughtNode } from '../../types';
 import type {
   ArtifactAttached, ArtifactRef, CanonicalEvent, ContextCommitted, EdgeRecorded, MessageRecorded, RecordEdited,
@@ -204,10 +205,11 @@ export function canvasToEvents(backup: CanvasBackup, opts: { file: string; sourc
 
   // the wires: the only edges that compile
   for (const e of backup.edges) {
+    if (isVaultRelationEdge(e)) continue;
     if (!index.has(e.source) || !index.has(e.target)) continue;
     const ev: EdgeRecorded = {
       id: `${sid}/edge:${e.id}`, kind: 'edge.recorded', sessionId: sid, source: src(e.id), ...OBS_FULL,
-      edgeType: 'context', via: e.data?.isCrossLink ? 'reference' : 'mainline', fromTurnId: turnIdOf(e.source), toTurnId: turnIdOf(e.target),
+      edgeType: 'context', via: isCrossLinkEdge(e) ? 'reference' : 'mainline', fromTurnId: turnIdOf(e.source), toTurnId: turnIdOf(e.target),
     };
     out.push(ev);
   }

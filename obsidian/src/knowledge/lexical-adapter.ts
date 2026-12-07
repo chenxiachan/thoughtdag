@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { assertWithinVaultRoot } from './path-guard';
 import type { RawSearchCandidate, RetrievalAdapter, VaultFileMeta, VaultHostPort } from './types';
 
 const TOKEN_SEGMENT_RE = /[a-z0-9_]+|[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+|[\u3040-\u30ff\uac00-\ud7af]+/gi;
@@ -74,7 +75,8 @@ export function tokenizeText(text: string): string[] {
 function addWeightedTokens(tf: Record<string, number>, text: string, weight: number): number {
   const tokens = tokenizeText(text);
   for (const tok of tokens) {
-    tf[tok] = (tf[tok] ?? 0) + weight;
+    const prev = Object.hasOwn(tf, tok) && typeof tf[tok] === 'number' ? tf[tok] : 0;
+    tf[tok] = prev + weight;
   }
   return tokens.length * weight;
 }
@@ -223,7 +225,13 @@ export class BuiltInLexicalAdapter implements RetrievalAdapter {
       this.docs.clear();
       for (const d of parsed.docs) {
         if (d && typeof d.path === 'string' && d.tf && typeof d.tf === 'object') {
-          this.docs.set(d.path, d);
+          const cleanTf: Record<string, number> = Object.create(null) as Record<string, number>;
+          for (const [term, val] of Object.entries(d.tf)) {
+            if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+              cleanTf[term] = val;
+            }
+          }
+          this.docs.set(d.path, { ...d, tf: cleanTf });
         }
       }
       this.rebuildPostings();
@@ -279,14 +287,21 @@ export class BuiltInLexicalAdapter implements RetrievalAdapter {
     let changed = false;
 
     for (const meta of metas) {
-      livePaths.add(meta.path);
-      const prev = this.docs.get(meta.path);
+      let normPath: string;
+      try {
+        normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), meta.path);
+      } catch {
+        continue;
+      }
+      if (!normPath.toLowerCase().endsWith('.md')) continue;
+      livePaths.add(normPath);
+      const prev = this.docs.get(normPath);
       if (!full && prev && prev.mtime === meta.mtime && prev.size === meta.size) {
         continue;
       }
-      const content = await this.host.readNote(meta.path);
+      const content = await this.host.readNote(normPath);
       if (content === null) continue;
-      this.docs.set(meta.path, buildDocRecord(meta, content));
+      this.docs.set(normPath, buildDocRecord({ ...meta, path: normPath }, content));
       changed = true;
     }
 
@@ -304,14 +319,25 @@ export class BuiltInLexicalAdapter implements RetrievalAdapter {
   }
 
   async upsertPath(relPath: string): Promise<void> {
-    const meta = this.host.getMarkdownMeta(relPath);
-    if (!meta) {
+    let normPath: string;
+    try {
+      normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), relPath);
+    } catch {
       this.removePath(relPath);
       return;
     }
-    const content = await this.host.readNote(relPath);
+    if (!normPath.toLowerCase().endsWith('.md')) {
+      this.removePath(normPath);
+      return;
+    }
+    const meta = this.host.getMarkdownMeta(normPath);
+    if (!meta) {
+      this.removePath(normPath);
+      return;
+    }
+    const content = await this.host.readNote(normPath);
     if (content === null) return;
-    this.docs.set(relPath, buildDocRecord(meta, content));
+    this.docs.set(normPath, buildDocRecord({ ...meta, path: normPath }, content));
     this.rebuildPostings();
     this.schedulePersist();
   }
@@ -363,8 +389,9 @@ export class BuiltInLexicalAdapter implements RetrievalAdapter {
 
       let score = 0;
       for (const term of qTerms) {
-        const tf = doc.tf[term] ?? 0;
-        if (tf <= 0) continue;
+        if (!Object.hasOwn(doc.tf, term)) continue;
+        const tf = doc.tf[term];
+        if (typeof tf !== 'number' || !Number.isFinite(tf) || tf <= 0) continue;
         const df = this.postings.get(term)?.size ?? 0;
         const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
         const norm = tf + BM25_K1 * (1 - BM25_B + BM25_B * (doc.totalWeightLen / this.avgDocLen));

@@ -1,10 +1,20 @@
 import { stripFrontmatter } from './lexical-adapter';
 import { BuiltInLexicalAdapter } from './lexical-adapter';
-import { assertWithinVaultRoot, normalizeVaultFolderPath, normalizeVaultRelPath, sanitizeNoteFileName } from './path-guard';
+import {
+  assertMarkdownPath,
+  assertNoExplicitNonMdExtension,
+  assertWithinVaultRoot,
+  normalizeVaultFolderPath,
+  normalizeVaultRelPath,
+  sanitizeNoteFileName,
+} from './path-guard';
 import {
   buildScopeForPreset,
   classifyNote,
+  classifyNoteWithContent,
+  extractTagsFromContent,
   isAllowedByTierPreset,
+  isPathIgnoredByPolicy,
   matchesRequestFilters,
   parseVaultPolicyJson,
 } from './policy-filter';
@@ -33,26 +43,6 @@ import { BuiltInVectorAdapter } from './vector-adapter';
 import { YoloPluginAdapter, type YoloDetectionResult } from './yolo-adapter';
 
 const MAX_NOTE_BYTES = 200 * 1024;
-const FRONTMATTER_BLOCK_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
-
-function parseSimpleFrontmatter(rawContent: string): Record<string, unknown> {
-  const m = rawContent.match(FRONTMATTER_BLOCK_RE);
-  if (!m) return {};
-  const out: Record<string, unknown> = {};
-  for (const line of m[1].split(/\r?\n/)) {
-    const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$/);
-    if (!kv) continue;
-    const key = kv[1];
-    let val = kv[2].trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    if (val === 'true') out[key] = true;
-    else if (val === 'false') out[key] = false;
-    else out[key] = val;
-  }
-  return out;
-}
 
 function truncateUtf8Safe(input: string, maxBytes: number): { text: string; truncated: boolean } {
   const encoder = new TextEncoder();
@@ -124,7 +114,7 @@ export class VaultKnowledgeModule {
     this.host = host;
     this.settings = mergeKnowledgeSettings(initialSettings ?? DEFAULT_KNOWLEDGE_SETTINGS);
     this.lexical = new BuiltInLexicalAdapter(host);
-    this.vector = new BuiltInVectorAdapter(host, () => this.settings.embedding);
+    this.vector = new BuiltInVectorAdapter(host, () => this.settings.embedding, () => this.settings.policy);
     this.yolo = new YoloPluginAdapter(() => this.host.getYoloPlugin());
   }
 
@@ -227,17 +217,15 @@ export class VaultKnowledgeModule {
   }
 
   private async classifyWithRawFallback(meta: VaultFileMeta, rawContent?: string | null) {
-    let frontmatter = meta.frontmatter;
-    if (!frontmatter || Object.keys(frontmatter).length === 0) {
-      const text = rawContent !== undefined ? rawContent : await this.host.readNote(meta.path);
-      if (text) {
-        const parsed = parseSimpleFrontmatter(text);
-        if (Object.keys(parsed).length > 0) {
-          frontmatter = parsed;
-        }
-      }
+    let text = rawContent;
+    const needFm = !meta.frontmatter || Object.keys(meta.frontmatter).length === 0;
+    const needTags =
+      meta.tags.length === 0 &&
+      (this.settings.policy.excludeTags.length > 0 || this.settings.policy.includeTags.length > 0);
+    if (text === undefined && (needFm || needTags)) {
+      text = await this.host.readNote(meta.path);
     }
-    return classifyNote({ path: meta.path, frontmatter, tags: meta.tags }, this.settings.policy);
+    return classifyNoteWithContent({ path: meta.path, frontmatter: meta.frontmatter, tags: meta.tags }, text, this.settings.policy);
   }
 
   private resolvePlannedBackend(): ActiveBackend {
@@ -247,7 +235,7 @@ export class VaultKnowledgeModule {
       this.lastYoloDetection.present &&
       !this.lastDegradedReason;
     if (yoloReady) return 'yolo-hybrid';
-    if (this.settings.embedding.enabled) return 'builtin-hybrid';
+    if (this.settings.embedding.enabled && !this.lastDegradedReason) return 'builtin-hybrid';
     return 'builtin-bm25';
   }
 
@@ -302,18 +290,25 @@ export class VaultKnowledgeModule {
     const query = (req.query ?? '').trim();
     const mode = req.mode ?? 'hybrid';
 
-    // Empty query (quick `[[` browse): list top recent notes passing PolicyFilter
+    // Empty query (quick `[[` browse): list top recent notes passing PolicyFilter & path guard
     if (!query) {
       const metas = [...this.host.listMarkdownMeta()].sort((a, b) => b.mtime - a.mtime);
       const hits: SearchHit[] = [];
       for (const meta of metas) {
-        const cls = await this.classifyWithRawFallback(meta);
+        let normPath: string;
+        try {
+          normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), meta.path);
+        } catch {
+          continue;
+        }
+        if (!normPath.toLowerCase().endsWith('.md')) continue;
+        const content = await this.host.readNote(normPath);
+        const cls = await this.classifyWithRawFallback({ ...meta, path: normPath }, content);
         if (!isAllowedByTierPreset(cls, tierPreset)) continue;
-        if (!matchesRequestFilters(meta.path, cls.tags, req)) continue;
-        const content = await this.host.readNote(meta.path);
+        if (!matchesRequestFilters(normPath, cls.tags, req)) continue;
         const body = content ? stripFrontmatter(content).body.replace(/\s+/g, ' ').trim() : '';
         hits.push({
-          path: meta.path,
+          path: normPath,
           title: meta.basename,
           lineRange: [1, 1],
           snippet: body.slice(0, 180),
@@ -379,6 +374,7 @@ export class VaultKnowledgeModule {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         degradedReason = degradedReason ?? msg;
+        this.lastDegradedReason = degradedReason;
       }
     }
 
@@ -434,7 +430,10 @@ export class VaultKnowledgeModule {
     degradedReason: string | null;
   }> {
     await this.ensureLexicalReady();
-    const srcPath = assertWithinVaultRoot(this.host.getVaultBasePath(), req.path);
+    const srcPath = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), req.path));
+    if (isPathIgnoredByPolicy(srcPath, this.settings.policy)) {
+      throw new VaultSecurityError(403, `Note is excluded by vault policy: ${srcPath}`);
+    }
     const srcMeta = this.host.getMarkdownMeta(srcPath);
     if (!srcMeta) {
       throw new VaultSecurityError(404, `Note not found: ${srcPath}`);
@@ -467,10 +466,12 @@ export class VaultKnowledgeModule {
     }
 
     const semanticCandidates = new Map<string, RawSearchCandidate>();
-    let degradedReason: string | null = null;
-    let activeBackend: ActiveBackend = 'builtin-bm25';
+    let degradedReason: string | null = this.lastDegradedReason;
+    let activeBackend: ActiveBackend = this.resolvePlannedBackend();
 
     if (includeSemantic) {
+      degradedReason = null;
+      activeBackend = 'builtin-bm25';
       let simDone = false;
       if (this.settings.yoloEnabled && this.settings.backendPreference !== 'builtin') {
         await this.refreshYoloDetection();
@@ -502,6 +503,7 @@ export class VaultKnowledgeModule {
           }
         } catch (err) {
           degradedReason = degradedReason ?? (err instanceof Error ? err.message : String(err));
+          this.lastDegradedReason = degradedReason;
         }
       }
 
@@ -509,6 +511,7 @@ export class VaultKnowledgeModule {
         const lexSim = await this.lexical.findSimilar({ path: srcPath, limit: limit * 3 });
         for (const h of lexSim) semanticCandidates.set(h.path, h);
       }
+      this.lastActiveBackend = activeBackend;
     }
 
     const candidatePaths = new Set<string>([...relationMap.keys(), ...semanticCandidates.keys()]);
@@ -560,7 +563,10 @@ export class VaultKnowledgeModule {
   }
 
   async getNote(rawPath: string): Promise<VaultNotePayload> {
-    const normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath);
+    const normPath = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath));
+    if (isPathIgnoredByPolicy(normPath, this.settings.policy)) {
+      throw new VaultSecurityError(403, `Note is excluded by vault policy: ${normPath}`);
+    }
     const meta = this.host.getMarkdownMeta(normPath);
     const content = await this.host.readNote(normPath);
     if (content === null) {
@@ -578,6 +584,9 @@ export class VaultKnowledgeModule {
       frontmatter: {},
     };
     const cls = await this.classifyWithRawFallback(effectiveMeta, content);
+    if (cls.ignored || cls.sourceTier === 'ignore') {
+      throw new VaultSecurityError(403, `Note is excluded by vault policy: ${normPath}`);
+    }
     const { body } = stripFrontmatter(content);
     const { text: cleanMarkdown, truncated } = truncateUtf8Safe(body.trim(), MAX_NOTE_BYTES);
 
@@ -608,10 +617,29 @@ export class VaultKnowledgeModule {
   }
 
   async openNote(rawPath: string, line?: number): Promise<{ ok: true; path: string }> {
-    const norm = assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath);
+    const norm = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath));
+    if (isPathIgnoredByPolicy(norm, this.settings.policy)) {
+      throw new VaultSecurityError(403, `Note is excluded by vault policy: ${norm}`);
+    }
     const exists = await this.host.fileExists(norm);
     if (!exists) {
       throw new VaultSecurityError(404, `Note not found: ${norm}`);
+    }
+    const meta = this.host.getMarkdownMeta(norm);
+    const content = await this.host.readNote(norm);
+    const effectiveMeta: VaultFileMeta = meta ?? {
+      path: norm,
+      basename: norm.split('/').pop()?.replace(/\.md$/i, '') ?? norm,
+      mtime: 0,
+      size: 0,
+      aliases: [],
+      tags: [],
+      headings: [],
+      frontmatter: {},
+    };
+    const cls = await this.classifyWithRawFallback(effectiveMeta, content);
+    if (cls.ignored || cls.sourceTier === 'ignore') {
+      throw new VaultSecurityError(403, `Note is excluded by vault policy: ${norm}`);
     }
     const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 1 ? Math.floor(line) : undefined;
     await this.host.openNote(norm, safeLine);
@@ -645,6 +673,7 @@ export class VaultKnowledgeModule {
     const refs = buildReferencesSection(req.sourcePaths);
 
     if (req.mode === 'create-new') {
+      assertNoExplicitNonMdExtension(req.fileName ?? '');
       const folderNorm = normalizeVaultFolderPath(req.folder ?? this.settings.defaultWriteFolder);
       if (folderNorm) {
         assertWithinVaultRoot(basePath, folderNorm);
@@ -653,7 +682,18 @@ export class VaultKnowledgeModule {
 
       const safeFile = sanitizeNoteFileName(req.fileName ?? 'thoughtdag-note');
       const targetRel = folderNorm ? `${folderNorm}/${safeFile}` : safeFile;
-      assertWithinVaultRoot(basePath, targetRel);
+      assertMarkdownPath(assertWithinVaultRoot(basePath, targetRel));
+
+      if (isPathIgnoredByPolicy(targetRel, this.settings.policy, { ignoreIncludeRules: true })) {
+        throw new VaultSecurityError(403, `Target path is excluded by vault policy: ${targetRel}`);
+      }
+      const writeCls = classifyNote(
+        { path: targetRel, frontmatter: {}, tags: extractTagsFromContent(rawBody) },
+        { ...this.settings.policy, includeFolders: [], includeTags: [] },
+      );
+      if (writeCls.ignored || writeCls.sourceTier === 'ignore') {
+        throw new VaultSecurityError(403, `Target note is excluded by vault policy: ${targetRel}`);
+      }
 
       if (await this.host.fileExists(targetRel)) {
         throw new VaultSecurityError(409, `File already exists: ${targetRel}`);
@@ -683,20 +723,50 @@ export class VaultKnowledgeModule {
     }
 
     // append-existing: append-only timestamped block; never alters existing body
-    const rawTarget =
-      typeof req.targetPath === 'string' && req.targetPath.trim()
-        ? req.targetPath.trim()
-        : (() => {
-            const folderNorm = normalizeVaultFolderPath(req.folder ?? '');
-            const safeFile = sanitizeNoteFileName(req.fileName ?? 'thoughtdag-note');
-            return folderNorm ? `${folderNorm}/${safeFile}` : safeFile;
-          })();
-    const targetRel = assertWithinVaultRoot(basePath, rawTarget);
+    const hasExplicitTarget = typeof req.targetPath === 'string' && req.targetPath.trim().length > 0;
+    if (!hasExplicitTarget) {
+      assertNoExplicitNonMdExtension(req.fileName ?? '');
+    }
+    const rawTarget = hasExplicitTarget
+      ? req.targetPath!.trim()
+      : (() => {
+          const folderNorm = normalizeVaultFolderPath(req.folder ?? '');
+          const safeFile = sanitizeNoteFileName(req.fileName ?? 'thoughtdag-note');
+          return folderNorm ? `${folderNorm}/${safeFile}` : safeFile;
+        })();
+    const targetRel = assertMarkdownPath(assertWithinVaultRoot(basePath, rawTarget));
     const parentFolder = targetRel.includes('/') ? targetRel.slice(0, targetRel.lastIndexOf('/')) : '';
     this.assertWriteFolderAllowed(parentFolder);
 
+    if (isPathIgnoredByPolicy(targetRel, this.settings.policy)) {
+      throw new VaultSecurityError(403, `Target path is excluded by vault policy: ${targetRel}`);
+    }
+
     if (!(await this.host.fileExists(targetRel))) {
       throw new VaultSecurityError(404, `Target note not found: ${targetRel}`);
+    }
+
+    const existingMeta = this.host.getMarkdownMeta(targetRel) ?? {
+      path: targetRel,
+      basename: targetRel.split('/').pop()?.replace(/\.md$/i, '') ?? targetRel,
+      mtime: 0,
+      size: 0,
+      aliases: [],
+      tags: [],
+      headings: [],
+      frontmatter: {},
+    };
+    const existingContent = await this.host.readNote(targetRel);
+    const existingCls = await this.classifyWithRawFallback(existingMeta, existingContent);
+    if (existingCls.ignored || existingCls.sourceTier === 'ignore') {
+      throw new VaultSecurityError(403, `Target note is excluded by vault policy: ${targetRel}`);
+    }
+    if (this.settings.policy.excludeTags.length > 0) {
+      const appendTags = extractTagsFromContent(rawBody);
+      const excludedSet = new Set(this.settings.policy.excludeTags.map((tg) => tg.trim().replace(/^#/, '').toLowerCase()));
+      if (appendTags.some((tg) => excludedSet.has(tg))) {
+        throw new VaultSecurityError(403, `Appended content contains excluded tag`);
+      }
     }
 
     const bodyWithoutFm = stripFrontmatter(rawBody).body.trim();
@@ -721,7 +791,11 @@ export class VaultKnowledgeModule {
     await this.lexical.sync(Boolean(opts?.full));
     this.initialized = true;
     if (this.settings.embedding.enabled) {
-      await this.vector.sync(Boolean(opts?.full));
+      try {
+        await this.vector.sync(Boolean(opts?.full));
+      } catch (err) {
+        this.lastDegradedReason = `Embedding sync unavailable: ${err instanceof Error ? err.message : String(err)}`;
+      }
     }
     return this.getStatus();
   }

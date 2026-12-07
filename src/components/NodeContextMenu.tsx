@@ -7,6 +7,7 @@ import { recapToNote } from '../lib/recap';
 import { updateSummaries } from '../lib/ladder-reselect';
 import { IN_OBSIDIAN } from '../lib/embedded';
 import { openVaultNote, refreshVaultNoteCard, useVaultStore } from '../lib/obsidian-vault';
+import { canNodeSaveBackAsL1Body } from '../lib/vault-helpers';
 import { useT, fmt, t as ti } from '../i18n';
 
 // Right-click on a node: the app's own context menu (same visual language
@@ -101,7 +102,7 @@ export default function NodeContextMenu({ x, y, nodeId, onClose }: {
           <Compass size={14} strokeWidth={1.75} className={icon} /> {t('vault.findEvidence')}
         </button>
       )}
-      {IN_OBSIDIAN && (hasResponse || kind === 'note') && (
+      {IN_OBSIDIAN && canNodeSaveBackAsL1Body(node) && (
         <button className={item} onClick={run(() => useVaultStore.getState().setSaveBackNodeIds([nodeId]))}>
           <BookmarkPlus size={14} strokeWidth={1.75} className={icon} /> {t('vault.saveBack')}
         </button>

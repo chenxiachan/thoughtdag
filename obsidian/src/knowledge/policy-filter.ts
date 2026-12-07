@@ -19,6 +19,151 @@ function cleanTag(raw: string): string {
   return raw.trim().replace(/^#/, '').toLowerCase();
 }
 
+const FRONTMATTER_BLOCK_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const INLINE_TAG_RE = /(?:^|[\s(])#([A-Za-z0-9_/\-\u4e00-\u9fff]+)/g;
+
+function stripQuotes(val: string): string {
+  const t = val.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+/**
+ * Parse simple YAML frontmatter key/value pairs and list properties from raw Markdown.
+ */
+export function parseSimpleFrontmatter(rawContent: string): Record<string, unknown> {
+  const m = rawContent.match(FRONTMATTER_BLOCK_RE);
+  if (!m) return {};
+  const out: Record<string, unknown> = {};
+  const lines = m[1].split(/\r?\n/);
+  let activeListKey: string | null = null;
+  let activeList: string[] = [];
+
+  const flushList = () => {
+    if (activeListKey && activeList.length > 0) {
+      out[activeListKey] = activeList;
+    }
+    activeListKey = null;
+    activeList = [];
+  };
+
+  for (const line of lines) {
+    const listItem = line.match(/^\s+-\s+(.+?)\s*$/);
+    if (listItem && activeListKey) {
+      const item = stripQuotes(listItem[1]);
+      if (item) activeList.push(item);
+      continue;
+    }
+    const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (!kv) {
+      flushList();
+      continue;
+    }
+    flushList();
+    const key = kv[1];
+    const rawVal = kv[2].trim();
+    if (!rawVal) {
+      activeListKey = key;
+      activeList = [];
+      continue;
+    }
+    if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+      const items = rawVal
+        .slice(1, -1)
+        .split(',')
+        .map((s) => stripQuotes(s))
+        .filter(Boolean);
+      out[key] = items;
+      continue;
+    }
+    const val = stripQuotes(rawVal);
+    if (val === 'true') out[key] = true;
+    else if (val === 'false') out[key] = false;
+    else out[key] = val;
+  }
+  flushList();
+  return out;
+}
+
+/**
+ * Extract normalized tags from frontmatter properties and Markdown body inline #tags.
+ */
+export function extractTagsFromContent(rawContent: string, frontmatter?: Record<string, unknown>): string[] {
+  const tags = new Set<string>();
+  const fm = frontmatter ?? parseSimpleFrontmatter(rawContent);
+  for (const field of [fm.tags, fm.tag]) {
+    if (Array.isArray(field)) {
+      for (const item of field) {
+        if (typeof item === 'string' && cleanTag(item)) tags.add(cleanTag(item));
+      }
+    } else if (typeof field === 'string' && field.trim()) {
+      const stripped = field.trim().replace(/^\[|\]$/g, '');
+      for (const part of stripped.split(/[\s,]+/)) {
+        if (cleanTag(part)) tags.add(cleanTag(part));
+      }
+    }
+  }
+
+  const bodyOnly = rawContent
+    .replace(FRONTMATTER_BLOCK_RE, '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\r\n]+`/g, ' ');
+  for (const match of bodyOnly.matchAll(INLINE_TAG_RE)) {
+    const cleaned = cleanTag(match[1] ?? '');
+    if (cleaned) tags.add(cleaned);
+  }
+  return [...tags];
+}
+
+/**
+ * Check whether a vault-relative path is excluded by system ignores, policy ignore/exclude rules,
+ * optional include folders, or directory-level ignore defaults.
+ */
+export function isPathIgnoredByPolicy(
+  relPath: string,
+  policy: VaultPolicyConfig,
+  opts?: { ignoreIncludeRules?: boolean },
+): boolean {
+  const normalized = relPath.replace(/\\/g, '/');
+  const ignoreList = [...new Set([...DEFAULT_SYSTEM_IGNORE_PATHS, ...policy.ignorePaths, ...policy.excludeFolders])];
+  if (matchesIgnore(normalized, ignoreList)) return true;
+  if (!opts?.ignoreIncludeRules && policy.includeFolders.length > 0 && !policy.includeFolders.some((f) => pathMatchesPrefix(normalized, f))) {
+    return true;
+  }
+  let bestFolder = '';
+  let bestTier: SourceTier | null = null;
+  for (const [folder, rule] of Object.entries(policy.directoryDefaults)) {
+    const cleaned = cleanFolder(folder);
+    if (!cleaned) continue;
+    if (pathMatchesPrefix(normalized, cleaned) && cleaned.length > bestFolder.length) {
+      bestFolder = cleaned;
+      bestTier = rule.sourceTier;
+    }
+  }
+  return bestTier === 'ignore';
+}
+
+/**
+ * Classify a note using existing metadata enriched with frontmatter and inline tags parsed from raw Markdown.
+ */
+export function classifyNoteWithContent(
+  note: Pick<VaultFileMeta, 'path' | 'frontmatter' | 'tags'>,
+  rawContent: string | null | undefined,
+  policy: VaultPolicyConfig,
+): NoteClassification {
+  let frontmatter = note.frontmatter;
+  const parsedFm = rawContent ? parseSimpleFrontmatter(rawContent) : {};
+  if ((!frontmatter || Object.keys(frontmatter).length === 0) && Object.keys(parsedFm).length > 0) {
+    frontmatter = parsedFm;
+  }
+  const mergedTags = rawContent
+    ? [...new Set([...(note.tags ?? []).map(cleanTag).filter(Boolean), ...extractTagsFromContent(rawContent, frontmatter)])]
+    : note.tags;
+  return classifyNote({ path: note.path, frontmatter, tags: mergedTags }, policy);
+}
+
 export function parseSourceTier(value: unknown): SourceTier | null {
   if (typeof value !== 'string') return null;
   const v = value.trim().toLowerCase();
@@ -173,6 +318,30 @@ export function parseVaultPolicyJson(raw: string): VaultPolicyConfig {
   };
 }
 
+function snakeToCamel(key: string): string {
+  return key.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase());
+}
+
+function isNonEmptyYamlValue(val: unknown): boolean {
+  if (val === null || val === undefined) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (typeof val === 'boolean') return true;
+  if (typeof val === 'number') return Number.isFinite(val);
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  return false;
+}
+
+function hasRequiredYamlKeys(fm: Record<string, unknown>, requiredKeys: string[]): boolean {
+  for (const key of requiredKeys) {
+    if (Object.hasOwn(fm, key) && isNonEmptyYamlValue(fm[key])) continue;
+    const camel = snakeToCamel(key);
+    if (camel !== key && Object.hasOwn(fm, camel) && isNonEmptyYamlValue(fm[camel])) continue;
+    return false;
+  }
+  return true;
+}
+
 /**
  * Classify a note's source tier, authorship, and ignore state under PolicyFilter.
  */
@@ -244,6 +413,20 @@ export function classifyNote(
         tags,
       };
     }
+    if (
+      explicitTier === 'L1' &&
+      policy.failClosed &&
+      policy.requiredYamlKeys.length > 0 &&
+      !hasRequiredYamlKeys(fm, policy.requiredYamlKeys)
+    ) {
+      return {
+        sourceTier: 'unverified',
+        authorship: 'unverified',
+        profileEligible: false,
+        ignored: false,
+        tags,
+      };
+    }
     const authorship =
       typeof fm.authorship === 'string' && fm.authorship.trim()
         ? fm.authorship.trim()
@@ -273,6 +456,20 @@ export function classifyNote(
         authorship: 'ignored',
         profileEligible: false,
         ignored: true,
+        tags,
+      };
+    }
+    if (
+      rule.tier === 'L1' &&
+      policy.failClosed &&
+      policy.requiredYamlKeys.length > 0 &&
+      !hasRequiredYamlKeys(fm, policy.requiredYamlKeys)
+    ) {
+      return {
+        sourceTier: 'unverified',
+        authorship: 'unverified',
+        profileEligible: false,
+        ignored: false,
         tags,
       };
     }

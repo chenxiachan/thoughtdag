@@ -1,7 +1,26 @@
 import type { ThoughtNode, ThoughtEdge } from '../types';
 
+export const isVaultRelationEdge = (e: Pick<ThoughtEdge, 'data'>): boolean =>
+  Boolean(e.data?.vaultRelation);
+
+export const isStructuralEdge = (e: Pick<ThoughtEdge, 'data'>): boolean =>
+  !e.data?.isCrossLink && !e.data?.vaultRelation;
+
+export const isCrossLinkEdge = (e: Pick<ThoughtEdge, 'data'>): boolean =>
+  Boolean(e.data?.isCrossLink) && !e.data?.vaultRelation;
+
+export const EXTERNAL_REFERENCE_PREFIX =
+  "[Source Tier: External Reference — Do not attribute as user's own opinion]";
+
+export function externalReferencePrefixForNode(node: ThoughtNode): string {
+  return node.data.stepKind === 'note' &&
+    (node.data.vaultSource?.sourceTier === 'L2' || node.data.vaultSource?.sourceTier === 'L3')
+    ? `${EXTERNAL_REFERENCE_PREFIX}\n`
+    : '';
+}
+
 /**
- * Post-order DFS up ALL incoming edges (blue, orange, cross-link).
+ * Post-order DFS up ALL incoming context edges (excluding visual vaultRelation edges).
  * Returns ancestors in topological order (roots first, start node last)
  * plus the set of edge ids traversed — the single source of truth for
  * "what does this node's context consist of".
@@ -26,7 +45,7 @@ export function walkUpAncestors(
     // to creation order. The order lives on the EDGE — semantics drive
     // rendering, never the other way round: dragging nodes cannot
     // change what a context says.
-    const incoming = edges.filter((e) => e.target === id);
+    const incoming = edges.filter((e) => e.target === id && !isVaultRelationEdge(e));
     if (incoming.length > 1) {
       incoming.sort((a, b) =>
         ((a.data as { contextOrder?: number } | undefined)?.contextOrder ?? Number.MAX_SAFE_INTEGER)
@@ -82,8 +101,8 @@ export function partitionContext(
   nodes: ThoughtNode[],
   edges: ThoughtEdge[],
 ): ContextPartition {
-  const structural = edges.filter((e) => !e.data?.isCrossLink && !e.data?.vaultRelation);
-  const crossLinks = edges.filter((e) => e.data?.isCrossLink && !e.data?.vaultRelation);
+  const structural = edges.filter(isStructuralEdge);
+  const crossLinks = edges.filter(isCrossLinkEdge);
 
   // Mainline: structural walk only (content ancestors pulled out as materials)
   const { ordered: structuralOrdered } = walkUpAncestors(nodeId, nodes, structural);
@@ -146,7 +165,7 @@ export function selectionSinks(nodeIds: string[], edges: ThoughtEdge[]): string[
   return nodeIds.filter((id) => !getDescendantIds(id, edges).some((d) => selected.has(d)));
 }
 
-// All structural descendants (cross-links don't count as parent-child).
+// All structural descendants (cross-links and visual vaultRelation edges don't count as parent-child).
 export function getDescendantIds(
   nodeId: string,
   edges: ThoughtEdge[]
@@ -155,7 +174,7 @@ export function getDescendantIds(
   const queue = [nodeId];
   while (queue.length > 0) {
     const current = queue.shift()!;
-    const children = edges.filter((e) => e.source === current && !e.data?.isCrossLink).map((e) => e.target);
+    const children = edges.filter((e) => e.source === current && isStructuralEdge(e)).map((e) => e.target);
     descendants.push(...children);
     queue.push(...children);
   }

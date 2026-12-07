@@ -3,7 +3,7 @@ import { BaseEdge, EdgeLabelRenderer, type EdgeProps } from '@xyflow/react';
 import { X } from 'lucide-react';
 import { useStore } from '../store';
 import { routeEdge } from '../lib/edge-path';
-import { walkUpAncestors } from '../lib/graph';
+import { isStructuralEdge, walkUpAncestors } from '../lib/graph';
 import { referenceBlockContent } from '../store/context-builder';
 import { countTokens } from '../utils';
 import { useT, fmt } from '../i18n';
@@ -33,7 +33,7 @@ export default function ThoughtEdgeView({
   // = full wiring (files included). Selected, the edge wears a chip that
   // prices and performs the conversion. Explore and watch edges keep their
   // own semantics and don't convert.
-  const isRef = !!data?.isCrossLink;
+  const isRef = !!data?.isCrossLink && !data?.vaultRelation;
   const vaultRelation = data?.vaultRelation;
   const depth = data?.contextDepth === 'full' ? 'full' : 'quote';
   const src = nodes.find((n) => n.id === source);
@@ -47,13 +47,13 @@ export default function ThoughtEdgeView({
     if (!selected || !convertible) return 0;
     if (!src) return 0;
     if (isRef) {
-      const structural = edges.filter((e) => !e.data?.isCrossLink);
+      const structural = edges.filter(isStructuralEdge);
       const chain = walkUpAncestors(source, nodes, structural).ordered
         .filter((n) => n.id !== source && !['note', 'file', 'link'].includes(n.data.stepKind ?? ''));
       return countTokens(referenceBlockContent({ source: src, edge: { id, source, target, data } as ThoughtEdge, depth, chain }));
     }
     // solid: price what the SUMMARY would be after demotion
-    const structural = edges.filter((e) => !e.data?.isCrossLink && e.id !== id);
+    const structural = edges.filter((e) => isStructuralEdge(e) && e.id !== id);
     const chain = walkUpAncestors(source, nodes, structural).ordered
       .filter((n) => n.id !== source && !['note', 'file', 'link'].includes(n.data.stepKind ?? ''));
     return countTokens(referenceBlockContent({ source: src, edge: { id, source, target, data } as ThoughtEdge, depth: 'quote', chain }));
@@ -71,12 +71,12 @@ export default function ThoughtEdgeView({
   // where the question "which reads first?" is asked. Only merges wear
   // numbers; a single-parent edge needs none.
   const mergeIndex = useMemo(() => {
-    if (isRef) return -1;
-    const siblings = edges.filter((e) => e.target === target && !e.data?.isCrossLink);
+    if (isRef || vaultRelation) return -1;
+    const siblings = edges.filter((e) => e.target === target && isStructuralEdge(e));
     if (siblings.length < 2) return -1;
     siblings.sort((a, b) => (a.data?.contextOrder ?? Number.MAX_SAFE_INTEGER) - (b.data?.contextOrder ?? Number.MAX_SAFE_INTEGER));
     return siblings.findIndex((e) => e.id === id);
-  }, [edges, target, id, isRef]);
+  }, [edges, target, id, isRef, vaultRelation]);
 
   return (
     <>

@@ -7,6 +7,7 @@ import { toast, updateToast, useUiStore } from '../../lib/ui-store';
 import { t, fmt } from '../../i18n';
 import type { StoreState, EvaluatorSlice } from '../types';
 import { condenseGuard } from '../../lib/condense-guard';
+import { isStructuralEdge } from '../../lib/graph';
 
 // Batch-replay cancellation flag — one replay at a time, module-scoped.
 let replayAborted = false;
@@ -112,7 +113,7 @@ export const createEvaluatorSlice: StateCreator<StoreState, [], [], EvaluatorSli
     const snapshot = shownStaleIds(get());
     if (snapshot.length === 0) return;
     autoRunCounts.clear(); // one user action = one auto-rerun wave
-    const structural = () => get().edges.filter((e) => !e.data?.isCrossLink);
+    const structural = () => get().edges.filter(isStructuralEdge);
     const remaining = new Set(snapshot);
     let done = 0;
     const progress = toast('info', fmt(t('replay.progress'), { done, total: snapshot.length }), 0, {

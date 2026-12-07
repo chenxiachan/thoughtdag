@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { useStore } from '../../store';
+import { isStructuralEdge } from '../../lib/graph';
 import { useT } from '../../i18n';
 
 // The order of a merge's incoming BLOCKS — visible and adjustable only
@@ -13,7 +14,7 @@ export default function ContextOrderSection({ nodeId }: { nodeId: string }) {
   const edges = useStore((s) => s.edges);
   const nodes = useStore((s) => s.nodes);
   const incoming = edges
-    .filter((e) => e.target === nodeId && !e.data?.isCrossLink)
+    .filter((e) => e.target === nodeId && isStructuralEdge(e))
     .sort((a, b) => (a.data?.contextOrder ?? Number.MAX_SAFE_INTEGER) - (b.data?.contextOrder ?? Number.MAX_SAFE_INTEGER));
   if (incoming.length < 2) return null;
 

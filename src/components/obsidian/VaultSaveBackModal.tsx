@@ -8,42 +8,9 @@ import {
   saveVaultNote,
   useVaultStore,
 } from '../../lib/obsidian-vault';
+import { buildSaveBackDraft, buildSaveBackPreview } from '../../lib/vault-helpers';
 import { toast } from '../../lib/ui-store';
 import { useT, fmt } from '../../i18n';
-
-function sanitizeDisplayFileName(raw: string): string {
-  const clean = raw
-    .replace(/[<>:"/\\|?*]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 64)
-    .trim();
-  if (!clean) return 'ThoughtDAG Note.md';
-  return clean.toLowerCase().endsWith('.md') ? clean : `${clean}.md`;
-}
-
-function defaultDraftFromNodes(nodeIds: string[]) {
-  const nodes = useStore.getState().nodes.filter((n) => nodeIds.includes(n.id));
-  if (nodes.length === 0) return { fileName: 'ThoughtDAG Note.md', body: '' };
-  if (nodes.length === 1) {
-    const n = nodes[0];
-    const titleSeed = (n.data.question || 'ThoughtDAG Note').split('\n')[0].replace(/^#+\s*/, '');
-    const fileName = sanitizeDisplayFileName(titleSeed);
-    const body = n.data.stepKind === 'note'
-      ? n.data.question
-      : `## ${n.data.question || 'ThoughtDAG Synthesis'}\n\n${n.data.response || ''}`;
-    return { fileName, body: body.trim() };
-  }
-  const firstSeed = (nodes[0].data.question || 'ThoughtDAG Synthesis').split('\n')[0].replace(/^#+\s*/, '');
-  const sections = nodes.map((n) => {
-    if (n.data.stepKind === 'note') return n.data.question.trim();
-    return `## ${n.data.question || 'Note'}\n\n${(n.data.response || '').trim()}`;
-  });
-  return {
-    fileName: sanitizeDisplayFileName(`${firstSeed} Summary`),
-    body: sections.filter(Boolean).join('\n\n---\n\n'),
-  };
-}
 
 function VaultSaveBackForm({
   nodeIds,
@@ -54,7 +21,10 @@ function VaultSaveBackForm({
 }) {
   const t = useT();
   const status = useVaultStore((s) => s.status);
-  const initial = useMemo(() => defaultDraftFromNodes(nodeIds), [nodeIds]);
+  const initial = useMemo(() => {
+    const selected = useStore.getState().nodes.filter((n) => nodeIds.includes(n.id));
+    return buildSaveBackDraft(selected);
+  }, [nodeIds]);
   const upstreamRefs = useMemo(() => collectUpstreamVaultPaths(nodeIds), [nodeIds]);
 
   const defaultFolder = status?.defaultWriteFolder || '01_Inbox';
@@ -83,28 +53,12 @@ function VaultSaveBackForm({
     [upstreamRefs, selectedRefs],
   );
 
-  const previewText = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
-    const refLines = chosenRefs.map((p) => {
-      const noExt = p.replace(/\.md$/i, '');
-      const base = noExt.split('/').pop() ?? noExt;
-      return `- ${noExt.includes('/') ? `[[${noExt}|${base}]]` : `[[${base}]]`}`;
-    });
-    const refsBlock = refLines.length > 0 ? `\n\n## References\n\n${refLines.join('\n')}` : '';
-    if (mode === 'create-new') {
-      const fm = [
-        '---',
-        'source_tier: L1',
-        'authorship: user_original',
-        'profile_eligible: true',
-        `created: ${today}`,
-        'origin: thoughtdag-canvas',
-        '---',
-      ].join('\n');
-      return `${fm}\n\n${body.trim()}${refsBlock}`;
-    }
-    return `---\n\n## ThoughtDAG Note (${today})\n\n${body.trim()}${refsBlock}`;
-  }, [mode, body, chosenRefs]);
+  const previewText = useMemo(
+    () => buildSaveBackPreview({ mode, body, sourcePaths: chosenRefs }),
+    [mode, body, chosenRefs],
+  );
+
+  if (initial.eligibleCount === 0) return null;
 
   const handleConfirm = async () => {
     if (!body.trim()) {
@@ -299,7 +253,7 @@ function VaultSaveBackForm({
               <label className="block text-2xs text-ink-muted mb-1">{t('vault.savePreview')}</label>
               <pre
                 data-vault-save-preview
-                className="w-full h-[222px] overflow-y-auto text-2xs font-mono bg-surface border border-line rounded-xl p-3 text-ink-muted whitespace-pre-wrap break-words"
+                className="w-full min-h-[222px] max-h-[460px] overflow-y-auto text-2xs font-mono bg-surface border border-line rounded-xl p-3 text-ink-muted whitespace-pre-wrap break-words"
               >
                 {previewText}
               </pre>

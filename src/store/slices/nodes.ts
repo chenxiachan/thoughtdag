@@ -3,7 +3,7 @@ import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId, countTokens } from '../../utils';
 import { COLORS } from '../../lib/constants';
 import { healLegacyNoteEdges, autoLayout, placeNewNodes, estimateNodeHeight, nodeHeight } from '../../lib/layout';
-import { getDescendantIds, walkUpAncestors } from '../../lib/graph';
+import { getDescendantIds, isCrossLinkEdge, isStructuralEdge, isVaultRelationEdge, walkUpAncestors } from '../../lib/graph';
 import { referenceBlockContent, upstreamFingerprint, buildContext } from '../context-builder';
 import { pruneHighlights } from '../../lib/highlight-match';
 import { toast } from '../../lib/ui-store';
@@ -163,7 +163,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
       },
     };
     // Find parent edge and create same type of edge
-    const parentEdge = get().edges.find((e) => e.target === nodeId);
+    const parentEdge = get().edges.find((e) => e.target === nodeId && !isVaultRelationEdge(e));
     const newEdge = parentEdge ? {
       ...parentEdge,
       id: `edge-${parentEdge.source}-${id}`,
@@ -180,7 +180,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     // Block only an identical edge. The REVERSE direction is allowed on
     // purpose: writer->critic->writer loops are how auto-refresh iterates
     // (context walks are visited-guarded, and auto-chains are budgeted).
-    const exists = edges.some((e) => e.source === sourceId && e.target === targetId);
+    const exists = edges.some((e) => e.source === sourceId && e.target === targetId && !isVaultRelationEdge(e));
     if (exists) return;
     // MATERIAL sources wire SOLID by default. A dashed reference carries a
     // node's Q/A transcript — a material has none, so a dashed wire from a
@@ -244,7 +244,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     // decision, not a nudge. When the source has no upstream chain the two
     // depths are the same thing; asking would be noise, so we don't.
     if (src && !['note', 'file', 'link'].includes(src.data.stepKind ?? '')) {
-      const { ordered } = walkUpAncestors(sourceId, nodes, edges.filter((e) => !e.data?.isCrossLink));
+      const { ordered } = walkUpAncestors(sourceId, nodes, edges.filter(isStructuralEdge));
       const chain = ordered.filter((n) => n.id !== sourceId && !['note', 'file', 'link'].includes(n.data.stepKind ?? ''));
       if (chain.length > 0) {
         const quoteTok = countTokens(referenceBlockContent({ source: src, edge: newEdge, depth: 'quote', chain }));
@@ -294,12 +294,12 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
   setEdgeStructural: (edgeId: string, structural: boolean) => {
     const { nodes, edges } = get();
     const edge = edges.find((e) => e.id === edgeId);
-    if (!edge) return;
+    if (!edge || isVaultRelationEdge(edge)) return;
     if (structural) {
       // Dashed → solid: the target will read the source's whole upstream.
       // Guard the DAG: if the source already sits downstream of the target
       // along structural edges, going solid would close a cycle.
-      const structuralEdges = edges.filter((e) => !e.data?.isCrossLink);
+      const structuralEdges = edges.filter(isStructuralEdge);
       const { ordered } = walkUpAncestors(edge.source, nodes, structuralEdges);
       if (ordered.some((n) => n.id === edge.target)) {
         toast('error', t('edge.cycleBlocked'));
@@ -339,7 +339,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     get().pushHistory();
     set((state) => ({
       edges: state.edges.map((e) => {
-        if (e.id !== edgeId || !e.data?.isCrossLink) return e;
+        if (e.id !== edgeId || !isCrossLinkEdge(e)) return e;
         return {
           ...e,
           // full = denser dash + heavier stroke; the depth is readable off the line
@@ -447,7 +447,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
     // Conversation order: within the selection, an arrow-ancestor comes
     // before its descendants (structural + adopted links); ties break by y.
     const depth = new Map<string, number>();
-    const structural = edges.filter((e) => !e.data?.isWatch);
+    const structural = edges.filter((e) => !e.data?.isWatch && !isVaultRelationEdge(e));
     const depthOf = (id: string, seen: Set<string>): number => {
       if (depth.has(id)) return depth.get(id)!;
       if (seen.has(id)) return 0;

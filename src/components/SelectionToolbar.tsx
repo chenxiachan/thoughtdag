@@ -6,6 +6,7 @@ import { updateSummaries } from '../lib/ladder-reselect';
 import { selectionMarkdown, downloadMarkdown } from '../lib/export';
 import { IN_OBSIDIAN } from '../lib/embedded';
 import { useVaultStore } from '../lib/obsidian-vault';
+import { canNodeSaveBackAsL1Body } from '../lib/vault-helpers';
 import { isImeComposing } from '../utils';
 import { useT, t as ti, fmt } from '../i18n';
 
@@ -44,6 +45,7 @@ export default function SelectionToolbar() {
 
   // Collect all highlights from selected nodes
   const allHighlights = selectedNodes.flatMap((n) => n?.data.highlights || []);
+  const canSaveSelection = selectedNodes.some((n) => Boolean(n && canNodeSaveBackAsL1Body(n)));
 
   const run = () => {
     const text = input.trim();
@@ -167,7 +169,7 @@ export default function SelectionToolbar() {
             <FileDown size={14} strokeWidth={1.75} />
           </button>
 
-          {IN_OBSIDIAN && (
+          {IN_OBSIDIAN && canSaveSelection && (
             <button
               onClick={() => useVaultStore.getState().setSaveBackNodeIds(selectedNodeIds)}
               className="bg-accent/10 hover:bg-accent/20 text-accent px-2.5 h-7 rounded-lg transition-colors flex items-center gap-1 text-xs font-medium"

@@ -43,7 +43,18 @@ export function consumeObsidianToken(): string | null {
   return token;
 }
 
+export const OBSIDIAN_HOST_ORIGIN = 'app://obsidian.md';
+
 /** Whitelist check for the Obsidian host origin driving the embedded iframe. */
 export function isAllowedObsidianOrigin(origin: string): boolean {
-  return origin === 'app://obsidian.md';
+  return origin === OBSIDIAN_HOST_ORIGIN;
+}
+
+/** Resolve the verified parent Obsidian host origin when embedded inside an iframe. */
+export function resolveObsidianHostOrigin(): string {
+  if (typeof window === 'undefined') return OBSIDIAN_HOST_ORIGIN;
+  const ancestorOrigin = (window.location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins?.[0];
+  return ancestorOrigin && isAllowedObsidianOrigin(ancestorOrigin)
+    ? ancestorOrigin
+    : OBSIDIAN_HOST_ORIGIN;
 }

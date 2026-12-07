@@ -2,6 +2,7 @@ import { llmCallStream } from './api';
 import { backgroundModels } from './background-model';
 import { useStore } from '../store';
 import { autoLayout } from './layout';
+import { isStructuralEdge } from './graph';
 import { activeSummary, countTokens, generateId } from '../utils';
 import type { ThoughtNode, ThoughtEdge, ThoughtData, Highlight } from '../types';
 
@@ -59,7 +60,7 @@ function turnSaving(n: ThoughtNode): number {
     turns, ≥3 long. Instant — no model call. */
 export function findCandidateSegments(nodes: ThoughtNode[], edges: ThoughtEdge[]): CondenseSegment[] {
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const structural = edges.filter((e) => !e.data?.isCrossLink);
+  const structural = edges.filter(isStructuralEdge);
   const out = new Map<string, string[]>();
   const inn = new Map<string, string[]>();
   for (const e of structural) {

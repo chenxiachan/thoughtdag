@@ -1,5 +1,5 @@
 import type { ThoughtNode, ThoughtEdge } from '../types';
-import { getDescendantIds } from './graph';
+import { getDescendantIds, isCrossLinkEdge, isStructuralEdge } from './graph';
 import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_COL_WIDTH, LAYOUT_H_GAP, LAYOUT_V_GAP } from './constants';
 
 // Estimated rendered height of a node — fallback when React Flow hasn't
@@ -100,10 +100,10 @@ export function autoLayout(allNodes: ThoughtNode[], allEdges: ThoughtEdge[]): Th
   // original edge and re-wired by dragging), that link IS its parent chain:
   // adopt it so the node still stacks below its arrow-parent instead of
   // being treated as a detached root. Watch edges are never adopted.
-  const structuralEdges = edges.filter((e) => !e.data?.isCrossLink);
+  const structuralEdges = edges.filter(isStructuralEdge);
   const hasStructuralParent = new Set(structuralEdges.map((e) => e.target));
   for (const e of edges) {
-    if (e.data?.isCrossLink && !e.data?.isWatch && !hasStructuralParent.has(e.target)) {
+    if (isCrossLinkEdge(e) && !e.data?.isWatch && !hasStructuralParent.has(e.target)) {
       structuralEdges.push(e);
       hasStructuralParent.add(e.target);
     }
@@ -127,7 +127,7 @@ export function autoLayout(allNodes: ThoughtNode[], allEdges: ThoughtEdge[]): Th
   const perMaterialCount = new Map<string, number>();
   for (const root of roots) {
     const mats = allEdges
-      .filter((e) => e.target === root.id && !e.data?.isCrossLink && contentIds.has(e.source))
+      .filter((e) => e.target === root.id && isStructuralEdge(e) && contentIds.has(e.source))
       .map((e) => allNodes.find((n) => n.id === e.source))
       .filter((m): m is ThoughtNode => !!m);
     if (mats.length === 0) continue;
@@ -602,8 +602,8 @@ export function placeNewNodes(allNodes: ThoughtNode[], allEdges: ThoughtEdge[], 
   // Same parent rule as autoLayout: structural edges, or the one reference
   // a re-wired node hangs from; watch edges never place anything.
   const parentEdges = (id: string) => {
-    const solid = allEdges.filter((e) => e.target === id && !e.data?.isCrossLink);
-    return solid.length ? solid : allEdges.filter((e) => e.target === id && e.data?.isCrossLink && !e.data?.isWatch).slice(0, 1);
+    const solid = allEdges.filter((e) => e.target === id && isStructuralEdge(e));
+    return solid.length ? solid : allEdges.filter((e) => e.target === id && isCrossLinkEdge(e) && !e.data?.isWatch).slice(0, 1);
   };
   const claimantOf = (id: string) => {
     const ps = parentEdges(id).filter((e) => byId.has(e.source) && !isContent(byId.get(e.source)!));
@@ -628,7 +628,7 @@ export function placeNewNodes(allNodes: ThoughtNode[], allEdges: ThoughtEdge[], 
         at = { x: op.x + STEP, y: op.y + footprint(owner) * 0.25 };
       } else {
         const hasContinuation = allEdges.some((e) => e.source === owner.id && e.target !== id && !isExplore(e)
-          && !e.data?.isCrossLink && !pending.has(e.target) && claimantOf(e.target) === owner.id);
+          && isStructuralEdge(e) && !pending.has(e.target) && claimantOf(e.target) === owner.id);
         if (hasContinuation) {
           at = { x: op.x + STEP, y: below };
         } else {

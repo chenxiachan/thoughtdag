@@ -7,7 +7,7 @@
 // After the trajectory visualizer's dialog (Visualizer/trajactory_visualizer),
 // whose outline + citation + red-unknown grammar this keeps.
 import type { ThoughtNode, ThoughtEdge, ThoughtData } from '../types';
-import { partitionContext } from './graph';
+import { externalReferencePrefixForNode, isCrossLinkEdge, isVaultRelationEdge, partitionContext } from './graph';
 import { levelText, sentencesOf } from './ladder-core';
 import type { ContextMessage } from './api';
 import { backgroundCall } from './background-model';
@@ -72,10 +72,11 @@ export function outline(nodes: ThoughtNode[], edges: ThoughtEdge[], lang: 'zh' |
   const live = nodes.filter((n) => byId.has(n.id));
   const parents = new Map<string, { alias: string; ref: boolean }[]>();
   for (const e of edges) {
+    if (isVaultRelationEdge(e)) continue;
     const s = byId.get(e.source), t = byId.get(e.target);
     if (!s || !t) continue;
     if (!parents.has(e.target)) parents.set(e.target, []);
-    parents.get(e.target)!.push({ alias: s, ref: !!e.data?.isCrossLink });
+    parents.get(e.target)!.push({ alias: s, ref: isCrossLinkEdge(e) });
   }
   const lines: string[] = [];
   for (const n of live) {
@@ -110,7 +111,7 @@ export function buildCanvasChat(nodes: ThoughtNode[], edges: ThoughtEdge[], focu
   if (focus) {
     const p = partitionContext(focus.id, nodes, edges);
     const label = (n: ThoughtNode) => `[[${byId.get(n.id)}]] ${nodeLabel(n.data, lang)}`;
-    const own = `${lang === 'zh' ? '【当前关注】' : '[Focused node]'}${label(focus)}\nQ: ${clip(focus.data.question ?? '', 1200)}\nA: ${clip(focus.data.response ?? '', 2400)}`;
+    const own = `${lang === 'zh' ? '【当前关注】' : '[Focused node]'}${externalReferencePrefixForNode(focus)}${label(focus)}\nQ: ${clip(focus.data.question ?? '', 1200)}\nA: ${clip(focus.data.response ?? '', 2400)}`;
     parts.push(own); used += own.length; context.push({ layer: 'chain', node: focus.id, chars: own.length });
     const chain = p.mainline.filter((n) => n.id !== focus.id && byId.has(n.id));
     if (chain.length) {
@@ -119,7 +120,7 @@ export function buildCanvasChat(nodes: ThoughtNode[], edges: ThoughtEdge[], focu
     }
     const mats = p.materials.filter((n) => byId.has(n.id));
     if (mats.length) {
-      const block = mats.map((n) => { const text = (n.data.attachments ?? []).map((a) => a.extractedText ?? '').join('\n') || n.data.question || ''; const s = `${label(n)}\n${clip(text, 900)}`; context.push({ layer: 'material', node: n.id, chars: s.length }); return s; }).join('\n');
+      const block = mats.map((n) => { const text = (n.data.attachments ?? []).map((a) => a.extractedText ?? '').join('\n') || n.data.question || ''; const s = `${externalReferencePrefixForNode(n)}${label(n)}\n${clip(text, 900)}`; context.push({ layer: 'material', node: n.id, chars: s.length }); return s; }).join('\n');
       if (used + block.length <= budget) { parts.push(`${lang === 'zh' ? '【材料】' : '[Materials]'}\n${block}`); used += block.length; }
     }
     const refs = p.references.map((r) => r.source).filter((n) => byId.has(n.id) && n.id !== focus.id);

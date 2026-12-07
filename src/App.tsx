@@ -49,7 +49,7 @@ import { generateId, isImeComposing } from './utils';
 import { recapToNote, recapCamera } from './lib/recap';
 import type { Attachment, ThoughtNode as ThoughtNodeType, ThoughtEdge } from './types';
 import { processFile, FILE_INPUT_ACCEPT } from './lib/attachments';
-import { walkUpAncestors, partitionContext } from './lib/graph';
+import { isStructuralEdge, isVaultRelationEdge, walkUpAncestors, partitionContext } from './lib/graph';
 import { buildContext } from './store/context-builder';
 import { exportActiveParadigm, exportActiveProjectJson, exportEventLogCsv } from './lib/export';
 import { countTokens } from './utils';
@@ -824,7 +824,7 @@ function Canvas() {
           }
           // Arrow keys: walk the DAG (structural edges only)
           if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-            const structural = es.filter((ed) => !ed.data?.isCrossLink);
+            const structural = es.filter(isStructuralEdge);
             let nextId: string | undefined;
             if (e.key === 'ArrowUp') {
               nextId = structural.find((ed) => ed.target === selectedNodeId)?.source;
@@ -970,7 +970,7 @@ function Canvas() {
     for (const n of part.mainline) if (n.id !== selectedNodeId) ctx.add(n.id);
     for (const n of part.materials) ctx.add(n.id);
     for (const r of part.references) ctx.add(r.source.id);
-    const structural = edges.filter((e) => !e.data?.isCrossLink);
+    const structural = edges.filter(isStructuralEdge);
     const pathEdgeIds = walkUpAncestors(selectedNodeId, nodes, structural).visitedEdgeIds;
     const refEdgeIds = new Set(part.references.map((r) => r.edge.id));
     const downOut = structural.filter((e) => e.source === selectedNodeId);
@@ -1001,7 +1001,7 @@ function Canvas() {
     if (annotationsHidden) {
       out = out.map((n) => {
         const k = n.data.stepKind;
-        const unlinkedContent = isContentKind(k) && !edges.some((e) => e.source === n.id || e.target === n.id);
+        const unlinkedContent = isContentKind(k) && !edges.some((e) => !isVaultRelationEdge(e) && (e.source === n.id || e.target === n.id));
         return (k === 'frame' || unlinkedContent) ? { ...n, hidden: true } : n;
       });
     }
@@ -1150,7 +1150,7 @@ function Canvas() {
     const anchor = n.data.anchor;
     if (!anchor?.page) return;
     const grownFrom = st.edges.find((e) =>
-      e.target === n.id && !e.data?.isCrossLink
+      e.target === n.id && isStructuralEdge(e)
       && st.nodes.some((m) => m.id === e.source && (m.data.stepKind === 'file' || m.data.stepKind === 'link' || m.data.stepKind === 'note')))?.source;
     const clippedFrom = anchor.attId ? st.nodes.find((m) => m.data.attachments?.some((a) => a.id === anchor.attId))?.id : undefined;
     const material = grownFrom ?? clippedFrom;

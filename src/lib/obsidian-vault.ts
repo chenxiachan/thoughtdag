@@ -1,9 +1,10 @@
 import { create } from 'zustand';
 import type { ThoughtEdge, ThoughtNode } from '../types';
-import { IN_OBSIDIAN, IN_OBSIDIAN_FRAME, isAllowedObsidianOrigin } from './embedded';
+import { IN_OBSIDIAN } from './embedded';
 import { buildContentNode } from './content';
-import { formatObsidianNote } from './obsidian-bridge';
-import { walkUpAncestors } from './graph';
+import { formatObsidianNote, postToObsidianHost } from './obsidian-bridge';
+import { isVaultRelationEdge, walkUpAncestors } from './graph';
+import { computeEvidenceCardPosition, findNonOverlappingPos } from './vault-helpers';
 import { COLORS } from './constants';
 import { countTokens } from '../utils';
 import { toast } from './ui-store';
@@ -198,12 +199,7 @@ export function reindexVault(opts: { full?: boolean; importPolicy?: boolean }): 
 }
 
 export function postVaultPrefsToHost(prefs: { tierPreset?: VaultTierPreset; backendPreference?: VaultBackendPref }): void {
-  if (!IN_OBSIDIAN_FRAME || typeof window === 'undefined') return;
-  const ancestorOrigin = (window.location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins?.[0];
-  const targetOrigin = ancestorOrigin && isAllowedObsidianOrigin(ancestorOrigin)
-    ? ancestorOrigin
-    : 'app://obsidian.md';
-  window.parent.postMessage({ type: 'thoughtdag:vault-prefs', ...prefs }, targetOrigin);
+  postToObsidianHost({ type: 'thoughtdag:vault-prefs', ...prefs });
 }
 
 interface VaultUiState {
@@ -365,29 +361,6 @@ export function tierBadgeClasses(tier: VaultSourceTier): { badgeCls: string; lab
     case 'ignore':
       return { badgeCls: 'bg-red-500/10 text-red-600 border-red-500/20', labelKey: 'vault.tier.ignore' };
   }
-}
-
-function findNonOverlappingPos(
-  anchor: { x: number; y: number },
-  nodes: ThoughtNode[],
-  offsets: Array<{ dx: number; dy: number }>,
-): { x: number; y: number } {
-  const CARD_W = 420;
-  const CARD_H = 300;
-  const overlaps = (x: number, y: number) =>
-    nodes.some((n) => {
-      const nw = n.measured?.width ?? n.width ?? 440;
-      const nh = n.measured?.height ?? n.height ?? 280;
-      return x < n.position.x + nw + 24 && x + CARD_W + 24 > n.position.x && y < n.position.y + nh + 24 && y + CARD_H + 24 > n.position.y;
-    });
-
-  for (const off of offsets) {
-    const cx = anchor.x + off.dx;
-    const cy = anchor.y + off.dy;
-    if (!overlaps(cx, cy)) return { x: cx, y: cy };
-  }
-  const fallbackIdx = offsets.length;
-  return { x: anchor.x + 480, y: anchor.y + fallbackIdx * 240 };
 }
 
 export function findCanvasNodeByVaultPath(notePath: string): ThoughtNode | undefined {
@@ -573,7 +546,6 @@ export async function expandVaultNeighborsOnCanvas(
         markerEnd: { type: 'arrowclosed' as const, color, width: 16, height: 16 },
         ...(nb.relation === 'both' ? { markerStart: { type: 'arrowclosed' as const, color, width: 16, height: 16 } } : {}),
         data: {
-          isCrossLink: true,
           vaultRelation: nb.relation,
           createdAt: new Date().toISOString(),
         },
@@ -610,16 +582,7 @@ export async function placeEvidenceCardsOnCanvas(
       cardId = existing.id;
     } else {
       const note = await fetchVaultNote(hit.path).catch(() => null);
-      const pos = findNonOverlappingPos(
-        basePos,
-        useStore.getState().nodes,
-        [
-          { dx: -480, dy: i * 300 },
-          { dx: 560, dy: i * 300 },
-          { dx: -480, dy: -320 },
-          { dx: 560, dy: -320 },
-        ],
-      );
+      const pos = computeEvidenceCardPosition(basePos, useStore.getState().nodes, i);
       const res = upsertVaultNoteCard(
         {
           path: hit.path,
@@ -682,7 +645,7 @@ export function collectUpstreamVaultPaths(nodeIds: string[]): string[] {
   const { ordered } = walkUpAncestors(
     nodeIds,
     nodes,
-    edges.filter((e) => !e.data?.vaultRelation),
+    edges.filter((e) => !isVaultRelationEdge(e)),
   );
   const paths = new Set<string>();
   for (const n of ordered) {

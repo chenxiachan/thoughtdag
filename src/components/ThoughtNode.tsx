@@ -28,6 +28,7 @@ import ReasoningDisclosure from './ui/ReasoningDisclosure';
 import ZoomText from './ZoomText';
 import { useLocalLadder } from '../lib/local-ladder-cache';
 import { estimateNodeHeight } from '../lib/layout';
+import { isStructuralEdge } from '../lib/graph';
 import { COLLAPSED_LAYOUT_HEIGHT, LAYOUT_V_GAP } from '../lib/constants';
 import { levelText } from '../lib/ladder-core';
 import { usePlaqueClip } from '../lib/use-plaque-clip';
@@ -146,7 +147,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   const anchorMaterialId = useStore((s) => {
     if (!data.anchor) return null;
     const e = s.edges.find((e) =>
-      e.target === id && !e.data?.isCrossLink &&
+      e.target === id && isStructuralEdge(e) &&
       s.nodes.some((n) => n.id === e.source && (n.data.stepKind === 'file' || n.data.stepKind === 'link' || n.data.stepKind === 'note')));
     return e?.source ?? null;
   });

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { TFile, TFolder, type App } from 'obsidian';
 import { normalizeVaultRelPath } from './path-guard';
-import type { VaultFileMeta, VaultHostPort, YoloPluginLike } from './types';
+import { VaultSecurityError, type VaultFileMeta, type VaultHostPort, type YoloPluginLike } from './types';
 
 function extractTagsFromCache(cache: ReturnType<App['metadataCache']['getFileCache']>): string[] {
   const tags = new Set<string>();
@@ -101,13 +101,13 @@ export class ObsidianVaultHost implements VaultHostPort {
 
   getMarkdownMeta(relPath: string): VaultFileMeta | null {
     const af = this.app.vault?.getAbstractFileByPath?.(relPath);
-    if (!af || !(af instanceof TFile)) return null;
+    if (!af || !(af instanceof TFile) || af.extension.toLowerCase() !== 'md') return null;
     return fileToMeta(this.app, af);
   }
 
   async readNote(relPath: string): Promise<string | null> {
     const af = this.app.vault?.getAbstractFileByPath?.(relPath);
-    if (!af || !(af instanceof TFile)) return null;
+    if (!af || !(af instanceof TFile) || af.extension.toLowerCase() !== 'md') return null;
     return this.app.vault.cachedRead(af);
   }
 
@@ -171,6 +171,9 @@ export class ObsidianVaultHost implements VaultHostPort {
   }
 
   async createFile(relPath: string, content: string): Promise<{ mtime: number }> {
+    if (!relPath.toLowerCase().endsWith('.md')) {
+      throw new VaultSecurityError(403, `Only Markdown (.md) notes can be created: ${relPath}`);
+    }
     const idx = relPath.lastIndexOf('/');
     if (idx > 0) {
       await this.ensureFolderExists(relPath.slice(0, idx));
@@ -182,7 +185,10 @@ export class ObsidianVaultHost implements VaultHostPort {
   async appendFile(relPath: string, suffix: string): Promise<{ mtime: number }> {
     const af = this.app.vault.getAbstractFileByPath(relPath);
     if (!af || !(af instanceof TFile)) {
-      throw new Error(`Target note not found: ${relPath}`);
+      throw new VaultSecurityError(404, `Target note not found: ${relPath}`);
+    }
+    if (af.extension.toLowerCase() !== 'md') {
+      throw new VaultSecurityError(403, `Only Markdown (.md) notes can be appended: ${relPath}`);
     }
     await this.app.vault.append(af, suffix);
     const updated = this.app.vault.getAbstractFileByPath(relPath);

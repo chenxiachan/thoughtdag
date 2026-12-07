@@ -141,6 +141,29 @@ export function assertWithinVaultRoot(
 }
 
 /**
+ * Assert that a normalized vault path targets a Markdown (.md) note.
+ */
+export function assertMarkdownPath(normPath: string): string {
+  if (!normPath.toLowerCase().endsWith('.md')) {
+    throw new VaultSecurityError(403, `Only Markdown (.md) notes are allowed: ${normPath}`);
+  }
+  return normPath;
+}
+
+const EXPLICIT_NON_MD_EXT_RE =
+  /\.(json|js|mjs|cjs|ts|tsx|jsx|css|html|htm|xml|yaml|yml|toml|ini|env|sh|bat|cmd|ps1|exe|dll|py|rb|php|svg|png|jpg|jpeg|gif|pdf|txt|csv)$/i;
+
+/**
+ * Reject filenames that explicitly carry a non-Markdown file extension (e.g. vault-policy.json).
+ */
+export function assertNoExplicitNonMdExtension(rawFileName: string): void {
+  const trimmed = (rawFileName ?? '').trim();
+  if (EXPLICIT_NON_MD_EXT_RE.test(trimmed)) {
+    throw new VaultSecurityError(400, `Only Markdown (.md) filenames are allowed: ${trimmed}`);
+  }
+}
+
+/**
  * Sanitize a note filename into a safe single Markdown filename without path separators.
  */
 export function sanitizeNoteFileName(raw: string): string {

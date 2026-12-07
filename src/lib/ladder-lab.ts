@@ -2,6 +2,7 @@
 // (which context a selection sees). Loaded from App in DEV builds; never
 // part of a release bundle.
 import { useStore } from '../store';
+import { isStructuralEdge } from './graph';
 import { buildContext } from '../store/context-builder';
 import { buildLadder, type LadderOptions } from './ladder';
 import { ladderContextFor } from './ladder-context';
@@ -12,7 +13,7 @@ import type { ContextMessage } from './api';
 function compileFor(nodeId: string): ContextMessage[] {
   const st = useStore.getState();
   const node = st.nodes.find((n) => n.id === nodeId);
-  const parent = st.edges.find((e) => e.target === nodeId && !e.data?.isCrossLink)?.source;
+  const parent = st.edges.find((e) => e.target === nodeId && isStructuralEdge(e))?.source;
   const upstream = parent ? buildContext(parent, st.nodes, st.edges).messages : [];
   return [...upstream, { role: 'user', content: node?.data.question ?? '' }];
 }

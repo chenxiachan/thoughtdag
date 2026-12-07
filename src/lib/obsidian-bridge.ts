@@ -3,7 +3,7 @@
 // becomes a material card at the drop point, and the canvas follows the
 // host's light/dark theme. Only the Obsidian build installs it; everywhere
 // else installObsidianBridge is a no-op.
-import { IN_OBSIDIAN_FRAME, isAllowedObsidianOrigin } from './embedded';
+import { IN_OBSIDIAN_FRAME, isAllowedObsidianOrigin, resolveObsidianHostOrigin } from './embedded';
 import { spawnContentNode } from './content';
 import { useAppearance } from './appearance';
 import { flushPendingWrites } from './persistence';
@@ -106,6 +106,17 @@ export function formatObsidianNote(
   };
 }
 
+let activeHostOrigin: string | null = null;
+
+/**
+ * Post a structured message to the verified Obsidian parent host frame.
+ */
+export function postToObsidianHost(payload: Record<string, unknown>): void {
+  if (!IN_OBSIDIAN_FRAME || typeof window === 'undefined') return;
+  const targetOrigin = activeHostOrigin ?? resolveObsidianHostOrigin();
+  window.parent.postMessage(payload, targetOrigin);
+}
+
 /**
  * Install the message listener. Returns the uninstall function so the React
  * effect can clean up on unmount. `flowPosAt` converts iframe viewport
@@ -114,15 +125,14 @@ export function formatObsidianNote(
 export function installObsidianBridge(flowPosAt: FlowPosAt): () => void {
   if (!IN_OBSIDIAN_FRAME) return () => {};
 
-  const ancestorOrigin = (window.location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins?.[0];
-  let hostOrigin = ancestorOrigin && isAllowedObsidianOrigin(ancestorOrigin)
-    ? ancestorOrigin
-    : 'app://obsidian.md';
+  let hostOrigin = resolveObsidianHostOrigin();
+  activeHostOrigin = hostOrigin;
 
   const onMessage = (event: MessageEvent) => {
     // Only the whitelisted Obsidian host frame may steer the canvas.
     if (event.source !== window.parent || !isAllowedObsidianOrigin(event.origin)) return;
     hostOrigin = event.origin;
+    activeHostOrigin = hostOrigin;
 
     const data = event.data as
       | DropNoteMessage

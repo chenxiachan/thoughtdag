@@ -2,6 +2,7 @@ import type { ThoughtNode, ThoughtEdge } from '../types';
 import { buildContext, type MessageSource } from '../store/context-builder';
 import { attachmentFingerprint } from './attachments';
 import { countTokens } from '../utils';
+import { isCrossLinkEdge, isVaultRelationEdge } from './graph';
 import { isNotebook } from './notebook';
 
 // Context Bundle v0 — the compiler's portable output: what the target model
@@ -142,11 +143,12 @@ export function semanticSnapshot(nodes: ThoughtNode[], edges: ThoughtEdge[]): un
       })),
     }));
   const edgePart = [...edges]
+    .filter((e) => !isVaultRelationEdge(e))
     .sort((a, b) => (a.id < b.id ? -1 : 1))
     .map((e) => ({
       source: e.source,
       target: e.target,
-      isCrossLink: e.data?.isCrossLink || undefined,
+      isCrossLink: isCrossLinkEdge(e) || undefined,
       isWatch: e.data?.isWatch || undefined,
       contextDepth: (e.data as { contextDepth?: string } | undefined)?.contextDepth,
     }));

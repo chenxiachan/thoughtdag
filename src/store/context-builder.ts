@@ -1,6 +1,6 @@
 import type { Attachment, ThoughtNode } from '../types';
 import type { ThoughtEdge } from '../types';
-import { partitionContext, type ContextReference } from '../lib/graph';
+import { externalReferencePrefixForNode, partitionContext, type ContextReference } from '../lib/graph';
 import { attachmentFingerprint } from '../lib/attachments';
 import { isNotebook, notebookContext, notebookForAgent } from '../lib/notebook';
 import { countTokens } from '../utils';
@@ -417,11 +417,7 @@ function compileContext(
     if (node.data.archived) continue;
     pushAttachments(node, 'material');
     if (node.data.question) {
-      const extPrefix =
-        node.data.stepKind === 'note' &&
-        (node.data.vaultSource?.sourceTier === 'L2' || node.data.vaultSource?.sourceTier === 'L3')
-          ? '[Source Tier: External Reference — Do not attribute as user\'s own opinion]\n'
-          : '';
+      const extPrefix = externalReferencePrefixForNode(node);
       const content = node.data.stepKind === 'note'
         ? `${extPrefix}[Note]\n${node.data.question}`
         : node.data.stepKind === 'link'

@@ -25,13 +25,13 @@ function EvidenceDrawerBody({
   onClose: () => void;
 }) {
   const t = useT();
-  const tierPreset = useVaultStore((s) => s.tierPreset);
-  const setTierPreset = useVaultStore((s) => s.setTierPreset);
+  const globalTierPreset = useVaultStore((s) => s.tierPreset);
   const autoRetrieve = useVaultStore((s) => s.autoRetrieveBeforeAsk);
   const setAutoRetrieve = useVaultStore((s) => s.setAutoRetrieveBeforeAsk);
   const anchorNode = useStore((s) => (anchorNodeId ? s.nodes.find((n) => n.id === anchorNodeId) : undefined));
   const canWire = Boolean(anchorNode && !['note', 'file', 'link', 'frame'].includes(anchorNode.data.stepKind ?? ''));
 
+  const [localScope, setLocalScope] = useState<VaultTierPreset>(globalTierPreset);
   const [query, setQuery] = useState(initialQuery);
   const [hits, setHits] = useState<VaultSearchHit[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -44,7 +44,7 @@ function EvidenceDrawerBody({
       void searchVaultNotes({
         query: query.trim(),
         mode: 'hybrid',
-        tierPreset,
+        tierPreset: localScope,
         limit: 12,
       })
         .then((res) => {
@@ -63,7 +63,7 @@ function EvidenceDrawerBody({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, tierPreset]);
+  }, [query, localScope]);
 
   const toggle = (p: string) => {
     setSelectedPaths((prev) => {
@@ -78,6 +78,9 @@ function EvidenceDrawerBody({
     const picked = hits.filter((h) => selectedPaths.has(h.path));
     if (picked.length === 0) return;
     const placed = await placeEvidenceCardsOnCanvas(picked, anchorNodeId, wire && canWire);
+    if (placed.length > 0) {
+      useVaultStore.getState().locateNode?.(placed[0]);
+    }
     toast('success', fmt(t('vault.evidencePlaced'), { n: placed.length }));
     onClose();
   };
@@ -121,10 +124,10 @@ function EvidenceDrawerBody({
             <button
               key={sc}
               type="button"
-              onClick={() => setTierPreset(sc)}
+              onClick={() => setLocalScope(sc)}
               data-vault-evidence-tier={sc}
               className={`text-2xs px-2 py-0.5 rounded-md border transition-colors ${
-                tierPreset === sc
+                localScope === sc
                   ? 'bg-accent text-white border-accent'
                   : 'bg-card border-line text-ink-muted hover:bg-wash'
               }`}

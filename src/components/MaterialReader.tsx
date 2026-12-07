@@ -16,6 +16,7 @@ import { NotebookView } from './NotebookView';
 import { isNotebook } from '../lib/notebook';
 import SearchToggles from './ui/SearchToggles';
 import { useReaderDock, READER_MIN_WIDTH, READER_DEFAULT_WIDTH, READER_STRIP_WIDTH, DOCK_MIN_WINDOW, type ReaderDock } from '../lib/reader-dock';
+import { isStructuralEdge } from '../lib/graph';
 
 // MaterialReader: the reading overlay — a VIEW onto a material node, never a
 // container. Select a passage (in the original PDF's text layer, or in the
@@ -572,7 +573,7 @@ function ReaderOverlay({ node, onLocate, dock }: { node: ThoughtNode; onLocate: 
   const edges = useStore((s) => s.edges);
   const nodes = useStore((s) => s.nodes);
   const children = useMemo(() => {
-    const ids = edges.filter((e) => e.source === node.id && !e.data?.isCrossLink).map((e) => e.target);
+    const ids = edges.filter((e) => e.source === node.id && isStructuralEdge(e)).map((e) => e.target);
     return nodes.filter((n) => ids.includes(n.id));
   }, [edges, nodes, node.id]);
 
@@ -624,7 +625,7 @@ function ReaderOverlay({ node, onLocate, dock }: { node: ThoughtNode; onLocate: 
     while (cur) {
       chain.push(cur);
       const kids = edges
-        .filter((e) => e.source === cur!.id && !e.data?.isCrossLink)
+        .filter((e) => e.source === cur!.id && isStructuralEdge(e))
         .map((e) => byId.get(e.target))
         .filter((n): n is ThoughtNode => !!n && !n.data.isBranch);
       cur = kids.length === 1 ? kids[0] : undefined;

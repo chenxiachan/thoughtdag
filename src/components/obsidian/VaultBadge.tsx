@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { BookOpen, Compass, RefreshCw, Search, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { IN_OBSIDIAN } from '../../lib/embedded';
 import {
@@ -25,16 +26,42 @@ export default function VaultBadge() {
   const setQuickSearchOpen = useVaultStore((s) => s.setQuickSearchOpen);
   const setEvidenceTarget = useVaultStore((s) => s.setEvidenceTarget);
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  const updatePopoverPos = useCallback(() => {
+    const btn = buttonRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const width = Math.min(296, window.innerWidth - 32);
+    const left = Math.max(16, Math.min(rect.right - width, window.innerWidth - width - 16));
+    const top = Math.min(rect.bottom + 6, Math.max(16, window.innerHeight - 120));
+    setPopoverPos({ top, left });
+  }, []);
 
   useEffect(() => {
     if (!open) return;
+    updatePopoverPos();
     const onDown = (e: MouseEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (buttonRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
     };
     window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
-  }, [open]);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', updatePopoverPos);
+    window.addEventListener('scroll', updatePopoverPos, true);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', updatePopoverPos);
+      window.removeEventListener('scroll', updatePopoverPos, true);
+    };
+  }, [open, updatePopoverPos]);
 
   if (!IN_OBSIDIAN) return null;
 
@@ -49,11 +76,14 @@ export default function VaultBadge() {
       : 'bg-green-500';
 
   return (
-    <div ref={rootRef} className="relative">
+    <div className="relative">
       <button
+        ref={buttonRef}
         type="button"
         onClick={() => {
-          setOpen((v) => !v);
+          const next = !open;
+          if (next) updatePopoverPos();
+          setOpen(next);
           void useVaultStore.getState().refreshStatus();
         }}
         title={t('vault.badgeTitle')}
@@ -73,11 +103,15 @@ export default function VaultBadge() {
         </span>
       </button>
 
-      {open && (
-        <div
-          className="absolute right-0 top-full mt-1.5 w-[296px] max-w-[calc(100vw-32px)] bg-card border border-line rounded-xl shadow-lg p-3 z-40 animate-fade-in space-y-3"
-          data-vault-popover
-        >
+      {open &&
+        popoverPos &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            style={{ top: popoverPos.top, left: popoverPos.left }}
+            className="fixed w-[296px] max-w-[calc(100vw-32px)] bg-card border border-line rounded-xl shadow-2xl p-3 z-[80] space-y-3"
+            data-vault-popover
+          >
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 min-w-0">
               {degraded ? (
@@ -188,7 +222,8 @@ export default function VaultBadge() {
               <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
             </button>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
