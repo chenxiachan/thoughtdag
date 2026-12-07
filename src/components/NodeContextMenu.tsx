@@ -1,10 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArchiveRestore, BookOpen, Copy, Files, FlaskConical, GitFork, Layers, Maximize2, RefreshCw, StickyNote, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, BookmarkPlus, BookOpen, Compass, Copy, ExternalLink, Files, FlaskConical, GitFork, Layers, Maximize2, RefreshCw, StickyNote, Trash2 } from 'lucide-react';
 import { useStore } from '../store';
 import { useUiStore, confirmDialog, toast } from '../lib/ui-store';
 import { recapToNote } from '../lib/recap';
 import { updateSummaries } from '../lib/ladder-reselect';
+import { IN_OBSIDIAN } from '../lib/embedded';
+import { openVaultNote, refreshVaultNoteCard, useVaultStore } from '../lib/obsidian-vault';
 import { useT, fmt, t as ti } from '../i18n';
 
 // Right-click on a node: the app's own context menu (same visual language
@@ -79,6 +81,29 @@ export default function NodeContextMenu({ x, y, nodeId, onClose }: {
       {hasResponse && (
         <button className={item} onClick={run(() => { void recapToNote(nodeId); })}>
           <StickyNote size={14} strokeWidth={1.75} className={icon} /> {t('continue.summarize')}
+        </button>
+      )}
+      {IN_OBSIDIAN && kind === 'note' && node.data.vaultSource?.path && (
+        <>
+          <button className={item} onClick={run(() => useVaultStore.getState().setExpandTargetNodeId(nodeId))}>
+            <GitFork size={14} strokeWidth={1.75} className={icon} /> {t('vault.expandRelated')}
+          </button>
+          <button className={item} onClick={run(() => { void openVaultNote(node.data.vaultSource!.path, node.data.vaultSource!.startLine); })}>
+            <ExternalLink size={14} strokeWidth={1.75} className={icon} /> {t('vault.openInObsidian')}
+          </button>
+          <button className={item} onClick={run(() => { void refreshVaultNoteCard(nodeId); })}>
+            <RefreshCw size={14} strokeWidth={1.75} className={icon} /> {t('vault.refreshNote')}
+          </button>
+        </>
+      )}
+      {IN_OBSIDIAN && !isContent && (
+        <button className={item} onClick={run(() => useVaultStore.getState().setEvidenceTarget({ anchorNodeId: nodeId, initialQuery: node.data.question }))}>
+          <Compass size={14} strokeWidth={1.75} className={icon} /> {t('vault.findEvidence')}
+        </button>
+      )}
+      {IN_OBSIDIAN && (hasResponse || kind === 'note') && (
+        <button className={item} onClick={run(() => useVaultStore.getState().setSaveBackNodeIds([nodeId]))}>
+          <BookmarkPlus size={14} strokeWidth={1.75} className={icon} /> {t('vault.saveBack')}
         </button>
       )}
       {copyText && (

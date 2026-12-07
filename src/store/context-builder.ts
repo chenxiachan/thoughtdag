@@ -417,8 +417,13 @@ function compileContext(
     if (node.data.archived) continue;
     pushAttachments(node, 'material');
     if (node.data.question) {
+      const extPrefix =
+        node.data.stepKind === 'note' &&
+        (node.data.vaultSource?.sourceTier === 'L2' || node.data.vaultSource?.sourceTier === 'L3')
+          ? '[Source Tier: External Reference — Do not attribute as user\'s own opinion]\n'
+          : '';
       const content = node.data.stepKind === 'note'
-        ? `[Note]\n${node.data.question}`
+        ? `${extPrefix}[Note]\n${node.data.question}`
         : node.data.stepKind === 'link'
           ? `[Link snapshot: ${node.data.linkUrl ?? ''} @ ${(node.data.linkFetchedAt ?? '').slice(0, 10)}]\n${node.data.question}`
           : node.data.question;

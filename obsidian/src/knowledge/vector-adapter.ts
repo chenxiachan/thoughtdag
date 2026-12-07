@@ -1,0 +1,573 @@
+import { createHash } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import { stripFrontmatter } from './lexical-adapter';
+import type { EmbeddingConfig, RawSearchCandidate, RetrievalAdapter, VaultHostPort } from './types';
+
+export interface MarkdownChunk {
+  chunkIndex: number;
+  text: string;
+  startLine: number;
+  endLine: number;
+  contentHash: string;
+}
+
+interface StoredVectorChunk {
+  id: string;
+  path: string;
+  model: string;
+  mtime: number;
+  chunkIndex: number;
+  startLine: number;
+  endLine: number;
+  contentHash: string;
+  snippet: string;
+  vector: Float32Array;
+}
+
+interface QuantizedEntry {
+  id: string;
+  path: string;
+  q: Int8Array;
+  scale: number;
+}
+
+interface VectorStorePort {
+  loadAll(model: string): Promise<StoredVectorChunk[]>;
+  replaceForPath(relPath: string, model: string, chunks: StoredVectorChunk[]): Promise<void>;
+  deleteForPath(relPath: string): Promise<void>;
+  clearAll(): Promise<void>;
+}
+
+const SEPARATORS = ['\n## ', '\n### ', '\n#### ', '\n##### ', '\n###### ', '\n```\n', '\n---\n', '\n\n', '\n', ' ', ''];
+
+function l2Normalize(raw: number[] | Float32Array): Float32Array {
+  const out = new Float32Array(raw.length);
+  let sumSq = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const v = raw[i];
+    sumSq += v * v;
+  }
+  const norm = sumSq > 0 ? Math.sqrt(sumSq) : 1;
+  for (let i = 0; i < raw.length; i++) {
+    out[i] = raw[i] / norm;
+  }
+  return out;
+}
+
+function quantizeInt8(vec: Float32Array): { q: Int8Array; scale: number } {
+  let maxAbs = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const a = Math.abs(vec[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+  const q = new Int8Array(vec.length);
+  for (let i = 0; i < vec.length; i++) {
+    q[i] = Math.max(-127, Math.min(127, Math.round(vec[i] / scale)));
+  }
+  return { q, scale };
+}
+
+function dotInt8(a: Int8Array, b: Int8Array): number {
+  const len = Math.min(a.length, b.length);
+  let acc = 0;
+  for (let i = 0; i < len; i++) {
+    acc += a[i] * b[i];
+  }
+  return acc;
+}
+
+function dotFloat32(a: Float32Array, b: Float32Array): number {
+  const len = Math.min(a.length, b.length);
+  let acc = 0;
+  for (let i = 0; i < len; i++) {
+    acc += a[i] * b[i];
+  }
+  return acc;
+}
+
+function recursiveSplitText(text: string, maxLen: number, sepIndex = 0): string[] {
+  if (text.length <= maxLen || sepIndex >= SEPARATORS.length) {
+    if (text.length <= maxLen) return [text];
+    const parts: string[] = [];
+    for (let i = 0; i < text.length; i += maxLen) {
+      parts.push(text.slice(i, i + maxLen));
+    }
+    return parts;
+  }
+
+  const sep = SEPARATORS[sepIndex];
+  if (sep === '') return recursiveSplitText(text, maxLen, SEPARATORS.length);
+  const rawParts = text.split(sep);
+  if (rawParts.length === 1) return recursiveSplitText(text, maxLen, sepIndex + 1);
+
+  const pieces = rawParts.map((part, idx) => (idx === 0 ? part : `${sep}${part}`));
+  const out: string[] = [];
+  let buf = '';
+  for (const piece of pieces) {
+    if (piece.length > maxLen) {
+      if (buf) {
+        out.push(buf);
+        buf = '';
+      }
+      out.push(...recursiveSplitText(piece, maxLen, sepIndex + 1));
+      continue;
+    }
+    if (buf.length + piece.length > maxLen && buf.length > 0) {
+      out.push(buf);
+      buf = piece;
+    } else {
+      buf += piece;
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+/**
+ * Split Markdown into overlapping line-indexed chunks with 16-hex SHA-256 hashes.
+ */
+export function splitMarkdownChunks(
+  rawMarkdown: string,
+  chunkSize = 1000,
+  chunkOverlap = 200,
+): MarkdownChunk[] {
+  const { body, frontmatterLines } = stripFrontmatter(rawMarkdown);
+  const trimmed = body.trim();
+  if (!trimmed) return [];
+
+  const safeSize = Math.max(20, Math.round(chunkSize));
+  const safeOverlap = Math.max(0, Math.min(Math.floor(safeSize / 2), Math.round(chunkOverlap)));
+  const rawPieces = recursiveSplitText(body, safeSize);
+
+  const merged: string[] = [];
+  let acc = '';
+  for (const piece of rawPieces) {
+    if (!piece.trim()) continue;
+    if (acc && acc.length + piece.length > safeSize) {
+      merged.push(acc.trim());
+      const tail = safeOverlap > 0 ? acc.slice(-safeOverlap) : '';
+      acc = `${tail}${piece}`;
+    } else {
+      acc += piece;
+    }
+  }
+  if (acc.trim()) merged.push(acc.trim());
+
+  const chunks: MarkdownChunk[] = [];
+  let searchOffset = 0;
+  for (let i = 0; i < merged.length; i++) {
+    const chunkText = merged[i];
+    const probe = chunkText.slice(0, Math.min(48, chunkText.length));
+    let charPos = body.indexOf(probe, searchOffset);
+    if (charPos < 0) charPos = Math.max(0, body.indexOf(probe));
+    const prefix = charPos >= 0 ? body.slice(0, charPos) : '';
+    const startLine = frontmatterLines + prefix.split(/\r?\n/).length;
+    const spanLines = Math.max(1, chunkText.split(/\r?\n/).length);
+    const endLine = startLine + spanLines - 1;
+    if (charPos >= 0) {
+      searchOffset = Math.max(searchOffset, charPos + Math.max(1, chunkText.length - safeOverlap));
+    }
+    const contentHash = createHash('sha256').update(chunkText, 'utf8').digest('hex').slice(0, 16);
+    chunks.push({ chunkIndex: i, text: chunkText, startLine, endLine, contentHash });
+  }
+  return chunks;
+}
+
+class MemoryVectorStore implements VectorStorePort {
+  private rows = new Map<string, StoredVectorChunk>();
+
+  async loadAll(model: string): Promise<StoredVectorChunk[]> {
+    return [...this.rows.values()].filter((r) => r.model === model);
+  }
+
+  async replaceForPath(relPath: string, model: string, chunks: StoredVectorChunk[]): Promise<void> {
+    for (const [k, v] of this.rows) {
+      if (v.path === relPath && v.model === model) this.rows.delete(k);
+    }
+    for (const c of chunks) this.rows.set(c.id, c);
+  }
+
+  async deleteForPath(relPath: string): Promise<void> {
+    for (const [k, v] of this.rows) {
+      if (v.path === relPath) this.rows.delete(k);
+    }
+  }
+
+  async clearAll(): Promise<void> {
+    this.rows.clear();
+  }
+}
+
+class IndexedDbVectorStore implements VectorStorePort {
+  private dbName: string;
+  private dbPromise: Promise<IDBDatabase> | null = null;
+
+  constructor(vaultId: string) {
+    this.dbName = `thoughtdag-vector:${vaultId}`;
+  }
+
+  private openDb(): Promise<IDBDatabase> {
+    if (this.dbPromise) return this.dbPromise;
+    this.dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(this.dbName, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('chunks')) {
+          const store = db.createObjectStore('chunks', { keyPath: 'id' });
+          store.createIndex('path', 'path', { unique: false });
+          store.createIndex('model', 'model', { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error ?? new Error('Failed to open vector IndexedDB'));
+    });
+    return this.dbPromise;
+  }
+
+  async loadAll(model: string): Promise<StoredVectorChunk[]> {
+    const db = await this.openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('chunks', 'readonly');
+      const idx = tx.objectStore('chunks').index('model');
+      const req = idx.getAll(IDBKeyRange.only(model));
+      req.onsuccess = () => {
+        const raw = (req.result ?? []) as Array<StoredVectorChunk & { vector: Float32Array | number[] }>;
+        resolve(
+          raw.map((r) => ({
+            ...r,
+            vector: r.vector instanceof Float32Array ? r.vector : new Float32Array(r.vector),
+          })),
+        );
+      };
+      req.onerror = () => reject(req.error ?? new Error('Failed to read vector chunks'));
+    });
+  }
+
+  async replaceForPath(relPath: string, model: string, chunks: StoredVectorChunk[]): Promise<void> {
+    const db = await this.openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('chunks', 'readwrite');
+      const store = tx.objectStore('chunks');
+      const idx = store.index('path');
+      const cursorReq = idx.openCursor(IDBKeyRange.only(relPath));
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const val = cursor.value as StoredVectorChunk;
+          if (val.model === model) cursor.delete();
+          cursor.continue();
+          return;
+        }
+        for (const chunk of chunks) {
+          store.put(chunk);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to update vector chunks'));
+    });
+  }
+
+  async deleteForPath(relPath: string): Promise<void> {
+    const db = await this.openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('chunks', 'readwrite');
+      const idx = tx.objectStore('chunks').index('path');
+      const cursorReq = idx.openCursor(IDBKeyRange.only(relPath));
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          cursor.delete();
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete vector chunks'));
+    });
+  }
+
+  async clearAll(): Promise<void> {
+    const db = await this.openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('chunks', 'readwrite');
+      tx.objectStore('chunks').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear vector chunks'));
+    });
+  }
+}
+
+async function fetchEmbeddingsBatch(
+  cfg: EmbeddingConfig,
+  inputs: string[],
+  timeoutMs = 20_000,
+): Promise<Float32Array[]> {
+  const base = cfg.baseURL.replace(/\/+$/, '');
+  const endpoint = base.endsWith('/embeddings') ? base : `${base}/embeddings`;
+  const url = new URL(endpoint);
+  const payload = JSON.stringify({ model: cfg.model, input: inputs });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Content-Length': String(Buffer.byteLength(payload)),
+  };
+  if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+
+  const rawBody = await new Promise<string>((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http;
+    const req = transport.request(
+      url,
+      { method: 'POST', headers, timeout: timeoutMs },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if ((res.statusCode ?? 500) >= 400) {
+            reject(new Error(`Embedding HTTP ${res.statusCode}: ${text.slice(0, 200)}`));
+            return;
+          }
+          resolve(text);
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Embedding request timed out'));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+
+  const parsed = JSON.parse(rawBody) as {
+    data?: Array<{ index?: number; embedding?: number[] }>;
+    embeddings?: number[][];
+  };
+
+  if (Array.isArray(parsed.data)) {
+    const sorted = [...parsed.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    return sorted.map((item) => l2Normalize(item.embedding ?? []));
+  }
+  if (Array.isArray(parsed.embeddings)) {
+    return parsed.embeddings.map((vec) => l2Normalize(vec));
+  }
+  throw new Error('Unexpected embeddings response payload');
+}
+
+export class BuiltInVectorAdapter implements RetrievalAdapter {
+  readonly id = 'vector' as const;
+
+  private host: VaultHostPort;
+  private getConfig: () => EmbeddingConfig;
+  private store: VectorStorePort;
+  private chunksById = new Map<string, StoredVectorChunk>();
+  private quantized: QuantizedEntry[] = [];
+  private loadedModel = '';
+
+  constructor(host: VaultHostPort, getConfig: () => EmbeddingConfig) {
+    this.host = host;
+    this.getConfig = getConfig;
+    this.store =
+      typeof indexedDB !== 'undefined'
+        ? new IndexedDbVectorStore(host.getVaultId())
+        : new MemoryVectorStore();
+  }
+
+  getChunkCount(): number {
+    return this.chunksById.size;
+  }
+
+  private rebuildQuantized(): void {
+    this.quantized = [];
+    for (const chunk of this.chunksById.values()) {
+      const { q, scale } = quantizeInt8(chunk.vector);
+      this.quantized.push({ id: chunk.id, path: chunk.path, q, scale });
+    }
+  }
+
+  private async ensureLoaded(model: string): Promise<void> {
+    if (this.loadedModel === model && this.chunksById.size > 0) return;
+    const rows = await this.store.loadAll(model);
+    this.chunksById.clear();
+    for (const r of rows) {
+      this.chunksById.set(r.id, r);
+    }
+    this.loadedModel = model;
+    this.rebuildQuantized();
+  }
+
+  async sync(full = false): Promise<void> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return;
+    if (full) {
+      await this.store.clearAll();
+      this.chunksById.clear();
+      this.quantized = [];
+      this.loadedModel = cfg.model;
+    } else {
+      await this.ensureLoaded(cfg.model);
+    }
+
+    const existingByPath = new Map<string, StoredVectorChunk[]>();
+    for (const chunk of this.chunksById.values()) {
+      const list = existingByPath.get(chunk.path) ?? [];
+      list.push(chunk);
+      existingByPath.set(chunk.path, list);
+    }
+
+    const metas = this.host.listMarkdownMeta();
+    const livePaths = new Set<string>();
+    for (const meta of metas) {
+      livePaths.add(meta.path);
+      const prev = existingByPath.get(meta.path);
+      if (!full && prev && prev.length > 0 && prev.every((c) => c.mtime === meta.mtime)) {
+        continue;
+      }
+      const raw = await this.host.readNote(meta.path);
+      if (!raw) continue;
+      const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
+      if (split.length === 0) continue;
+
+      const vectors = await fetchEmbeddingsBatch(
+        cfg,
+        split.map((s) => `${meta.basename}\n${s.text}`),
+      );
+      const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
+        id: `${cfg.model}::${meta.path}#${s.chunkIndex}`,
+        path: meta.path,
+        model: cfg.model,
+        mtime: meta.mtime,
+        chunkIndex: s.chunkIndex,
+        startLine: s.startLine,
+        endLine: s.endLine,
+        contentHash: s.contentHash,
+        snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
+        vector: vectors[idx] ?? new Float32Array(0),
+      }));
+      await this.store.replaceForPath(meta.path, cfg.model, nextChunks);
+      for (const old of prev ?? []) this.chunksById.delete(old.id);
+      for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
+    }
+
+    for (const p of existingByPath.keys()) {
+      if (!livePaths.has(p)) {
+        await this.store.deleteForPath(p);
+        for (const old of existingByPath.get(p) ?? []) this.chunksById.delete(old.id);
+      }
+    }
+
+    this.loadedModel = cfg.model;
+    this.rebuildQuantized();
+  }
+
+  async upsertPath(relPath: string): Promise<void> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return;
+    await this.ensureLoaded(cfg.model);
+    const meta = this.host.getMarkdownMeta(relPath);
+    if (!meta) {
+      await this.removePath(relPath);
+      return;
+    }
+    const raw = await this.host.readNote(relPath);
+    if (!raw) return;
+    const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
+    if (split.length === 0) return;
+    const vectors = await fetchEmbeddingsBatch(
+      cfg,
+      split.map((s) => `${meta.basename}\n${s.text}`),
+    );
+    const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
+      id: `${cfg.model}::${meta.path}#${s.chunkIndex}`,
+      path: meta.path,
+      model: cfg.model,
+      mtime: meta.mtime,
+      chunkIndex: s.chunkIndex,
+      startLine: s.startLine,
+      endLine: s.endLine,
+      contentHash: s.contentHash,
+      snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
+      vector: vectors[idx] ?? new Float32Array(0),
+    }));
+    await this.store.replaceForPath(relPath, cfg.model, nextChunks);
+    for (const [id, c] of [...this.chunksById.entries()]) {
+      if (c.path === relPath) this.chunksById.delete(id);
+    }
+    for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
+    this.rebuildQuantized();
+  }
+
+  async removePath(relPath: string): Promise<void> {
+    await this.store.deleteForPath(relPath);
+    let removed = false;
+    for (const [id, c] of [...this.chunksById.entries()]) {
+      if (c.path === relPath) {
+        this.chunksById.delete(id);
+        removed = true;
+      }
+    }
+    if (removed) this.rebuildQuantized();
+  }
+
+  private scoreVector(queryVec: Float32Array, limit: number, excludePath?: string): RawSearchCandidate[] {
+    if (this.quantized.length === 0 || queryVec.length === 0) return [];
+    const { q: qQuery, scale: qScale } = quantizeInt8(queryVec);
+    const shortlistLimit = Math.max(limit * 4, 32);
+
+    const coarse: Array<{ id: string; approx: number }> = [];
+    for (const entry of this.quantized) {
+      if (excludePath && entry.path === excludePath) continue;
+      const approx = dotInt8(qQuery, entry.q) * qScale * entry.scale;
+      coarse.push({ id: entry.id, approx });
+    }
+    coarse.sort((a, b) => b.approx - a.approx);
+
+    const byPath = new Map<string, RawSearchCandidate>();
+    for (const cand of coarse.slice(0, shortlistLimit)) {
+      const chunk = this.chunksById.get(cand.id);
+      if (!chunk || chunk.vector.length === 0) continue;
+      const exact = dotFloat32(queryVec, chunk.vector);
+      const prev = byPath.get(chunk.path);
+      if (!prev || exact > prev.score) {
+        byPath.set(chunk.path, {
+          path: chunk.path,
+          score: Number(exact.toFixed(6)),
+          snippet: chunk.snippet,
+          lineRange: [chunk.startLine, chunk.endLine],
+          backend: 'vector',
+        });
+      }
+    }
+
+    return [...byPath.values()]
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  }
+
+  async search(opts: { query: string; limit: number }): Promise<RawSearchCandidate[]> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return [];
+    await this.ensureLoaded(cfg.model);
+    if (this.chunksById.size === 0 || !opts.query.trim()) return [];
+    const [qVec] = await fetchEmbeddingsBatch(cfg, [opts.query.trim()]);
+    if (!qVec) return [];
+    return this.scoreVector(qVec, Math.max(1, opts.limit || 12));
+  }
+
+  async findSimilar(opts: { path: string; limit: number }): Promise<RawSearchCandidate[]> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return [];
+    await this.ensureLoaded(cfg.model);
+    const docChunks = [...this.chunksById.values()].filter((c) => c.path === opts.path && c.vector.length > 0);
+    if (docChunks.length === 0) return [];
+    const dim = docChunks[0].vector.length;
+    const mean = new Float32Array(dim);
+    for (const c of docChunks) {
+      for (let i = 0; i < dim; i++) {
+        mean[i] += c.vector[i] ?? 0;
+      }
+    }
+    const queryVec = l2Normalize(mean);
+    return this.scoreVector(queryVec, Math.max(1, opts.limit || 12), opts.path);
+  }
+}

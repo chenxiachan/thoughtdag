@@ -82,8 +82,8 @@ export function partitionContext(
   nodes: ThoughtNode[],
   edges: ThoughtEdge[],
 ): ContextPartition {
-  const structural = edges.filter((e) => !e.data?.isCrossLink);
-  const crossLinks = edges.filter((e) => e.data?.isCrossLink);
+  const structural = edges.filter((e) => !e.data?.isCrossLink && !e.data?.vaultRelation);
+  const crossLinks = edges.filter((e) => e.data?.isCrossLink && !e.data?.vaultRelation);
 
   // Mainline: structural walk only (content ancestors pulled out as materials)
   const { ordered: structuralOrdered } = walkUpAncestors(nodeId, nodes, structural);

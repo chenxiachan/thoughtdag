@@ -1,9 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
-import { AlignVerticalJustifyStart, Archive, ClipboardList, Copy, FileDown, GitBranch, Highlighter, Layers, Trash2 } from 'lucide-react';
+import { AlignVerticalJustifyStart, Archive, BookmarkPlus, ClipboardList, Copy, FileDown, GitBranch, Highlighter, Layers, Trash2 } from 'lucide-react';
 import { useStore } from '../store';
 import { confirmDialog } from '../lib/ui-store';
 import { updateSummaries } from '../lib/ladder-reselect';
 import { selectionMarkdown, downloadMarkdown } from '../lib/export';
+import { IN_OBSIDIAN } from '../lib/embedded';
+import { useVaultStore } from '../lib/obsidian-vault';
 import { isImeComposing } from '../utils';
 import { useT, t as ti, fmt } from '../i18n';
 
@@ -164,6 +166,17 @@ export default function SelectionToolbar() {
           >
             <FileDown size={14} strokeWidth={1.75} />
           </button>
+
+          {IN_OBSIDIAN && (
+            <button
+              onClick={() => useVaultStore.getState().setSaveBackNodeIds(selectedNodeIds)}
+              className="bg-accent/10 hover:bg-accent/20 text-accent px-2.5 h-7 rounded-lg transition-colors flex items-center gap-1 text-xs font-medium"
+              title={t('vault.saveBack')}
+              data-batch-vault-save
+            >
+              <BookmarkPlus size={14} strokeWidth={1.75} /> {t('vault.saveBack')}
+            </button>
+          )}
 
           <div className="w-px h-5 bg-line" />
 

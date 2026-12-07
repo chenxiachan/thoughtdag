@@ -2,7 +2,7 @@ import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { describeModel } from '../lib/use-models';
 import { toolFingerprint, turnComposition, footprint, conclusionOf } from '../lib/turn-insight';
 import { Handle, Position, useReactFlow, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
-import { AlertTriangle, Archive, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Eye, GitBranch, Globe, Hourglass, Minimize2, Paperclip, RefreshCw, Send, Split, Square, Star, Trash2, UserRound, X, Pencil } from 'lucide-react';
+import { AlertTriangle, Archive, BookmarkPlus, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Compass, Copy, Eye, GitBranch, Globe, Hourglass, Minimize2, Paperclip, RefreshCw, Send, Split, Square, Star, Trash2, UserRound, X, Pencil } from 'lucide-react';
 import 'katex/dist/katex.min.css';
 
 /** A tool's status line standing in for the answer while it runs (see
@@ -39,6 +39,8 @@ import { useT, fmt } from '../i18n';
 import MentionSurface from './ui/NodeMention';
 import { useMentions } from '../lib/mentions';
 import { isViewerMode } from '../lib/viewer';
+import { IN_OBSIDIAN } from '../lib/embedded';
+import { openVaultNote, useVaultStore } from '../lib/obsidian-vault';
 
 export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   // Actions are stable references: selecting them one by one (instead of a
@@ -989,6 +991,45 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
                   data-edit-response
                 >
                   <Pencil size={13} strokeWidth={1.75} />
+                </button>
+              )}
+              {IN_OBSIDIAN && !isViewerMode && (
+                <>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useVaultStore.getState().setSaveBackNodeIds([id]);
+                    }}
+                    className="rounded-full w-6 h-6 flex items-center justify-center hover:text-accent hover:bg-wash transition-colors"
+                    title={t('vault.saveBack')}
+                    data-vault-save-btn
+                  >
+                    <BookmarkPlus size={13} strokeWidth={1.75} />
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useVaultStore.getState().setEvidenceTarget({ anchorNodeId: id, initialQuery: data.question });
+                    }}
+                    className="rounded-full w-6 h-6 flex items-center justify-center hover:text-accent hover:bg-wash transition-colors"
+                    title={t('vault.findEvidence')}
+                    data-vault-evidence-btn
+                  >
+                    <Compass size={13} strokeWidth={1.75} />
+                  </button>
+                </>
+              )}
+              {IN_OBSIDIAN && data.vaultSavedPath && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void openVaultNote(data.vaultSavedPath!);
+                  }}
+                  title={t('vault.openSavedNote')}
+                  data-vault-saved-badge
+                  className="text-2xs bg-green-500/15 text-green-700 hover:bg-green-500/25 px-1.5 py-0.5 rounded-md truncate max-w-[170px] transition-colors shrink-0"
+                >
+                  {fmt(t('vault.savedBadge'), { path: data.vaultSavedPath })}
                 </button>
               )}
               <AgentRerunButton nodeId={id} data={data} />

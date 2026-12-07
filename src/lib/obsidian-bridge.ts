@@ -8,8 +8,9 @@ import { spawnContentNode } from './content';
 import { useAppearance } from './appearance';
 import { flushPendingWrites } from './persistence';
 import { isViewerMode } from './viewer';
-import { toast } from './ui-store';
+import { toast, useUiStore } from './ui-store';
 import { useStore } from '../store';
+import { useVaultStore, type VaultSourceTier } from './obsidian-vault';
 import { t, fmt } from '../i18n';
 
 type FlowPosAt = (screen?: { x: number; y: number } | null) => { x: number; y: number };
@@ -23,6 +24,9 @@ interface DropNoteMessage {
   title?: string;
   path?: string;
   content?: string;
+  mtime?: number;
+  sourceTier?: VaultSourceTier;
+  authorship?: string;
 }
 
 interface ThemeMessage {
@@ -33,6 +37,14 @@ interface ThemeMessage {
 interface FlushMessage {
   type: 'thoughtdag:flush';
   id?: string | number;
+}
+
+interface OpenApiKeysMessage {
+  type: 'thoughtdag:open-api-keys';
+}
+
+interface VaultStatusChangedMessage {
+  type: 'thoughtdag:vault-status-changed';
 }
 
 /**
@@ -112,8 +124,24 @@ export function installObsidianBridge(flowPosAt: FlowPosAt): () => void {
     if (event.source !== window.parent || !isAllowedObsidianOrigin(event.origin)) return;
     hostOrigin = event.origin;
 
-    const data = event.data as DropNoteMessage | ThemeMessage | FlushMessage | null;
+    const data = event.data as
+      | DropNoteMessage
+      | ThemeMessage
+      | FlushMessage
+      | OpenApiKeysMessage
+      | VaultStatusChangedMessage
+      | null;
     if (!data || typeof data !== 'object') return;
+
+    if (data.type === 'thoughtdag:open-api-keys') {
+      useUiStore.getState().setApiKeyModalOpen(true);
+      return;
+    }
+
+    if (data.type === 'thoughtdag:vault-status-changed') {
+      void useVaultStore.getState().refreshStatus();
+      return;
+    }
 
     if (data.type === 'thoughtdag:drop-note') {
       if (isViewerMode) return;
@@ -136,7 +164,30 @@ export function installObsidianBridge(flowPosAt: FlowPosAt): () => void {
         ? { x, y }
         : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
       const pos = flowPosAt(screen);
-      spawnContentNode('note', pos, { question: markdown });
+      const nodeId = spawnContentNode('note', pos, { question: markdown });
+      if (vaultPath.trim()) {
+        const tier: VaultSourceTier = data.sourceTier ?? 'unverified';
+        useStore.setState((s) => ({
+          nodes: s.nodes.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    vaultSource: {
+                      path: vaultPath.trim(),
+                      title: title.trim() || t('obsidian.defaultNoteTitle'),
+                      mtime: typeof data.mtime === 'number' ? data.mtime : Date.now(),
+                      sourceTier: tier,
+                      authorship: typeof data.authorship === 'string' ? data.authorship : undefined,
+                      syncedAt: new Date().toISOString(),
+                    },
+                  },
+                }
+              : n,
+          ),
+        }));
+      }
       return;
     }
 

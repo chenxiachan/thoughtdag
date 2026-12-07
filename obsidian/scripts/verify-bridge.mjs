@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
@@ -247,7 +247,7 @@ try {
       {
         name: 'stub-browser-deps',
         setup(build) {
-          build.onResolve({ filter: /^\.\.?\/(embedded|content|appearance|persistence|viewer|ui-store|store|i18n)$/ }, (args) => ({
+          build.onResolve({ filter: /^\.\.?\/(embedded|content|appearance|persistence|viewer|ui-store|store|i18n|obsidian-vault)$/ }, (args) => ({
             path: args.path,
             namespace: 'stub-dep',
           }));
@@ -263,6 +263,14 @@ try {
                 resolveDir: repo,
               };
             }
+            if (args.path.endsWith('/obsidian-vault')) {
+              return {
+                contents: `
+                  export const useVaultStore = { getState: () => ({ refreshStatus: async () => null }) };
+                `,
+                loader: 'js',
+              };
+            }
             return {
               contents: `
                 export const IN_OBSIDIAN_FRAME = false;
@@ -272,6 +280,7 @@ try {
                 export const flushPendingWrites = async () => {};
                 export const isViewerMode = false;
                 export const toast = () => {};
+                export const useUiStore = { getState: () => ({ setApiKeyModalOpen: () => {} }) };
                 export const useStore = { getState: () => ({ nodes: [] }) };
               `,
               loader: 'js',
@@ -1023,6 +1032,7 @@ try {
     async loadData() { return savedData; }
     async saveData(d) { savedData = d; }
     registerView(type, factory) { viewFactories.set(type, factory); }
+    registerEvent() {}
     addRibbonIcon() {}
     addCommand() {}
     addSettingTab() {}
@@ -1036,7 +1046,15 @@ try {
     registerEvent() {}
   }
   class MockSettingTab {}
-  class MockSetting { setName() { return this; } setDesc() { return this; } addText() { return this; } addButton() { return this; } }
+  class MockSetting {
+    setName() { return this; }
+    setDesc() { return this; }
+    setHeading() { return this; }
+    addText(cb) { cb?.({ inputEl: { type: 'text' }, setPlaceholder() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
+    addButton(cb) { cb?.({ buttonEl: { dataset: {} }, setButtonText() { return this; }, setCta() { return this; }, onClick() { return this; } }); return this; }
+    addToggle(cb) { cb?.({ setValue() { return this; }, onChange() { return this; } }); return this; }
+    addDropdown(cb) { cb?.({ addOption() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
+  }
   class MockNotice { constructor(msg) { notices.push(String(msg)); } }
   class MockTFile {}
   class MockTFolder {}
@@ -1323,6 +1341,959 @@ try {
     }
   } finally {
     Module._load = origLoad;
+  }
+
+  // 5. Knowledge deep-module TDD verification (vertical slices)
+  // 5a. Slice 1: path-guard security (traversal, absolute paths, .obsidian/.trash, symlink/junction escape, safe filename)
+  {
+    const pgBundle = resolve(tmpWork, 'path-guard.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/path-guard.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: pgBundle,
+      logLevel: 'warning',
+    });
+    const { normalizeVaultRelPath, assertWithinVaultRoot, sanitizeNoteFileName } = await import(pathToFileURL(pgBundle).href);
+
+    assert.equal(normalizeVaultRelPath('02_Zettelkasten\\My Note.md'), '02_Zettelkasten/My Note.md');
+    assert.throws(() => normalizeVaultRelPath('../secret.md'), /Invalid vault path|traversal/i);
+    assert.throws(() => normalizeVaultRelPath('01_Inbox/../../secret.md'), /Invalid vault path|traversal/i);
+    assert.throws(() => normalizeVaultRelPath('/etc/passwd'), /Invalid vault path|absolute/i);
+    assert.throws(() => normalizeVaultRelPath('C:\\Windows\\win.ini'), /Invalid vault path|absolute/i);
+    assert.throws(() => normalizeVaultRelPath('.obsidian/app.json'), /Restricted/i);
+    assert.throws(() => normalizeVaultRelPath('sub/.Obsidian/plugins/x.js'), /Restricted/i);
+    assert.throws(() => normalizeVaultRelPath('.trash/deleted.md'), /Restricted/i);
+    assert.throws(() => normalizeVaultRelPath('bad\0note.md'), /Invalid vault path/i);
+
+    const vaultRoot = resolve(tmpWork, 'pg-vault');
+    const outsideRoot = resolve(tmpWork, 'pg-outside');
+    mkdirSync(resolve(vaultRoot, '01_Inbox'), { recursive: true });
+    mkdirSync(outsideRoot, { recursive: true });
+    writeFileSync(resolve(vaultRoot, '01_Inbox', 'ok.md'), '# ok', 'utf8');
+    writeFileSync(resolve(outsideRoot, 'secret.md'), '# secret', 'utf8');
+
+    const okNorm = assertWithinVaultRoot(vaultRoot, '01_Inbox/ok.md');
+    assert.equal(okNorm, '01_Inbox/ok.md');
+
+    const linkDir = resolve(vaultRoot, 'linked-outside');
+    let symlinkCreated = false;
+    try {
+      symlinkSync(outsideRoot, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
+    if (symlinkCreated) {
+      assert.throws(() => assertWithinVaultRoot(vaultRoot, 'linked-outside/secret.md'), /escapes vault|Symlink/i);
+      assert.throws(() => assertWithinVaultRoot(vaultRoot, 'linked-outside/new.md'), /escapes vault|Symlink/i);
+    }
+
+    assert.equal(sanitizeNoteFileName('  bad:<name>?*file  '), 'badnamefile.md');
+    assert.equal(sanitizeNoteFileName('..'), 'thoughtdag-note.md');
+    assert.equal(sanitizeNoteFileName('Summary.MD'), 'Summary.MD');
+    recordPass('Path guard security (Slice 1)', `traversal, .obsidian/.trash, ${symlinkCreated ? 'junction escape, ' : ''}safe filenames`);
+  }
+
+  // 5b. Slice 2: PolicyFilter & vault-policy.json fail-closed tier classification
+  {
+    const pfBundle = resolve(tmpWork, 'policy-filter.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/policy-filter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: pfBundle,
+      logLevel: 'warning',
+    });
+    const { parseVaultPolicyJson, classifyNote, isAllowedByTierPreset } = await import(pathToFileURL(pfBundle).href);
+
+    const policyRaw = JSON.stringify({
+      version: '1.1',
+      fail_closed: true,
+      required_yaml_keys: ['source_tier', 'authorship', 'profile_eligible'],
+      ignore_paths: ['40_Archives', 'YOLO'],
+      directory_defaults: {
+        '02_Zettelkasten': { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+        '10_Projects': 'L1',
+        '01_Inbox': { source_tier: 'unverified', authorship: 'unknown', profile_eligible: false },
+        '30_Resources': { source_tier: 'L3', authorship: 'external', profile_eligible: false },
+        'Clippings': 'L3',
+      },
+    });
+    const policy = parseVaultPolicyJson(policyRaw);
+    assert.equal(policy.failClosed, true);
+    assert.ok(policy.ignorePaths.includes('.obsidian'));
+    assert.ok(policy.ignorePaths.includes('40_Archives'));
+
+    const zettel = classifyNote({ path: '02_Zettelkasten/note.md', frontmatter: {}, tags: ['#thinking'] }, policy);
+    assert.equal(zettel.sourceTier, 'L1');
+    assert.equal(isAllowedByTierPreset(zettel, 'l1-only'), true);
+
+    const inboxUnverified = classifyNote({ path: '01_Inbox/draft.md', frontmatter: {}, tags: [] }, policy);
+    assert.equal(inboxUnverified.sourceTier, 'unverified');
+    assert.equal(isAllowedByTierPreset(inboxUnverified, 'l1-only'), false);
+    assert.equal(isAllowedByTierPreset(inboxUnverified, 'l1-l2'), false);
+    assert.equal(isAllowedByTierPreset(inboxUnverified, 'all'), true);
+
+    const inboxPromoted = classifyNote({ path: '01_Inbox/promoted.md', frontmatter: { source_tier: 'L1', authorship: 'user_original', profile_eligible: true }, tags: [] }, policy);
+    assert.equal(inboxPromoted.sourceTier, 'L1');
+    assert.equal(isAllowedByTierPreset(inboxPromoted, 'l1-only'), true);
+
+    const unmappedDir = classifyNote({ path: 'Misc/unmapped.md', frontmatter: {}, tags: [] }, policy);
+    assert.equal(unmappedDir.sourceTier, 'unverified');
+    assert.equal(isAllowedByTierPreset(unmappedDir, 'l1-only'), false);
+
+    const resourceL3 = classifyNote({ path: '30_Resources/article.md', frontmatter: {}, tags: [] }, policy);
+    assert.equal(resourceL3.sourceTier, 'L3');
+    assert.equal(isAllowedByTierPreset(resourceL3, 'l1-only'), false);
+    assert.equal(isAllowedByTierPreset(resourceL3, 'all'), true);
+
+    const archive = classifyNote({ path: '40_Archives/old.md', frontmatter: { source_tier: 'L1' }, tags: [] }, policy);
+    assert.equal(archive.ignored, true);
+    assert.equal(isAllowedByTierPreset(archive, 'l1-only'), false);
+    assert.equal(isAllowedByTierPreset(archive, 'all'), false);
+
+    // Exclude tag enforcement
+    const taggedExcludePolicy = { ...policy, excludeTags: ['private'] };
+    const secretNote = classifyNote({ path: '02_Zettelkasten/secret.md', frontmatter: {}, tags: ['private'] }, taggedExcludePolicy);
+    assert.equal(secretNote.ignored, true);
+    assert.equal(isAllowedByTierPreset(secretNote, 'l1-only'), false);
+
+    recordPass('PolicyFilter & vault-policy.json (Slice 2)', 'fail-closed 01_Inbox, L3 isolation, 40_Archives ignore, frontmatter override, tag filter');
+  }
+
+  // 5c. Slice 3: BuiltInLexicalAdapter (BM25 + CJK bigram + cache + incremental sync + RRF)
+  {
+    const lexBundle = resolve(tmpWork, 'lexical-adapter.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/lexical-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: lexBundle,
+      logLevel: 'warning',
+    });
+    const rrfBundle = resolve(tmpWork, 'rrf.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/rrf.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: rrfBundle,
+      logLevel: 'warning',
+    });
+
+    const { BuiltInLexicalAdapter, tokenizeText } = await import(pathToFileURL(lexBundle).href);
+    const { fuseRrf } = await import(pathToFileURL(rrfBundle).href);
+
+    const cjkToks = tokenizeText('认知图谱方法论 BM25');
+    assert.ok(cjkToks.includes('认知') && cjkToks.includes('图谱') && cjkToks.includes('bm25'), 'CJK bigrams + latin lowercased');
+
+    const cacheDir = resolve(tmpWork, 'lex-cache');
+    mkdirSync(cacheDir, { recursive: true });
+    const files = new Map([
+      ['02_Zettelkasten/认知图谱方法论.md', {
+        path: '02_Zettelkasten/认知图谱方法论.md', basename: '认知图谱方法论', mtime: 1000, size: 120,
+        aliases: ['图谱方法'], tags: ['graph', '方法论'], headings: ['核心原则'], frontmatter: {},
+        content: '---\nsource_tier: L1\n---\n# 认知图谱方法论\n\n第一行介绍。\n第二行探讨双链与知识图谱演化。',
+      }],
+      ['02_Zettelkasten/散落笔记.md', {
+        path: '02_Zettelkasten/散落笔记.md', basename: '散落笔记', mtime: 1000, size: 80,
+        aliases: [], tags: [], headings: [], frontmatter: {},
+        content: '正文里偶然提到一次方法论这个词。',
+      }],
+      ['10_Projects/双链实践.md', {
+        path: '10_Projects/双链实践.md', basename: '双链实践', mtime: 1000, size: 100,
+        aliases: [], tags: ['graph'], headings: [], frontmatter: {},
+        content: '我们用双链构建知识图谱演化路径。',
+      }],
+    ]);
+    const mockHost = {
+      getVaultId: () => 'lex-test',
+      getVaultName: () => 'lex-vault',
+      getVaultBasePath: () => null,
+      getPluginCacheDir: () => cacheDir,
+      listMarkdownMeta: () => [...files.values()],
+      getMarkdownMeta: (p) => files.get(p) ?? null,
+      readNote: async (p) => files.get(p)?.content ?? null,
+    };
+
+    const lex = new BuiltInLexicalAdapter(mockHost);
+    await lex.sync(true);
+    assert.equal(lex.getStats().indexedCount, 3);
+    assert.ok(existsSync(resolve(cacheDir, 'lexical-index.json')), 'lexical-index.json persisted');
+
+    const hits = await lex.search({ query: '认知图谱方法论', limit: 5 });
+    assert.ok(hits.length >= 2);
+    assert.equal(hits[0].path, '02_Zettelkasten/认知图谱方法论.md', 'Title/alias/tag weighting ranks exact note first');
+    assert.ok(hits[0].lineRange[0] >= 1 && hits[0].snippet.length > 0);
+
+    // Incremental upsert & delete & rename
+    files.set('02_Zettelkasten/新增词条.md', {
+      path: '02_Zettelkasten/新增词条.md', basename: '新增词条', mtime: 2000, size: 60,
+      aliases: [], tags: [], headings: [], frontmatter: {},
+      content: '增量同步验证量子拓扑结构。',
+    });
+    await lex.upsertPath('02_Zettelkasten/新增词条.md');
+    const incHits = await lex.search({ query: '量子拓扑', limit: 5 });
+    assert.equal(incHits[0]?.path, '02_Zettelkasten/新增词条.md');
+
+    files.delete('02_Zettelkasten/新增词条.md');
+    lex.removePath('02_Zettelkasten/新增词条.md');
+    const afterDel = await lex.search({ query: '量子拓扑', limit: 5 });
+    assert.equal(afterDel.length, 0);
+
+    // Reload from persisted cache
+    const lexReload = new BuiltInLexicalAdapter(mockHost);
+    await lexReload.sync(false);
+    assert.equal(lexReload.getStats().indexedCount, 3);
+
+    // RRF fusion check
+    const fused = fuseRrf([
+      { backend: 'bm25', items: [{ path: 'a.md', score: 5, snippet: 'bm25 a', lineRange: [1, 2], backend: 'bm25' }, { path: 'b.md', score: 2, snippet: 'bm25 b', lineRange: [1, 2], backend: 'bm25' }] },
+      { backend: 'yolo', items: [{ path: 'b.md', score: 0.9, snippet: 'yolo b', lineRange: [3, 5], backend: 'yolo' }, { path: 'c.md', score: 0.8, snippet: 'yolo c', lineRange: [1, 1], backend: 'yolo' }] },
+    ], 60);
+    assert.equal(fused[0].path, 'b.md', 'Shared doc ranks highest under RRF k=60');
+    assert.equal(fused[0].backend, 'hybrid');
+
+    recordPass('BuiltInLexicalAdapter & RRF (Slice 3)', 'CJK bigram BM25, field weighting, cache persist, incremental upsert/remove, RRF k=60');
+  }
+
+  // 5d. Slice 4: BuiltInVectorAdapter (Markdown chunking, /v1/embeddings, Int8 coarse + Float32 rescore, findSimilar)
+  {
+    const vecBundle = resolve(tmpWork, 'vector-adapter.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/vector-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: vecBundle,
+      logLevel: 'warning',
+    });
+    const { BuiltInVectorAdapter, splitMarkdownChunks } = await import(pathToFileURL(vecBundle).href);
+
+    const chunks = splitMarkdownChunks('---\ntags: [a]\n---\n## Alpha\nFirst paragraph.\n\n## Beta\nSecond paragraph.', 40, 10);
+    assert.ok(chunks.length >= 2);
+    assert.ok(chunks[0].startLine >= 1 && chunks[0].endLine >= chunks[0].startLine);
+    assert.equal(chunks[0].contentHash.length, 16);
+
+    let embedHits = 0;
+    const embSrv = http.createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/embeddings') {
+        embedHits++;
+        const raw = [];
+        for await (const c of req) raw.push(c);
+        const body = JSON.parse(Buffer.concat(raw).toString('utf8') || '{}');
+        const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+        const data = inputs.map((txt, index) => {
+          const s = String(txt).toLowerCase();
+          const v = s.includes('graph') || s.includes('图谱')
+            ? [0.95, 0.1, 0.0]
+            : s.includes('cooking')
+              ? [0.05, 0.98, 0.0]
+              : [0.3, 0.3, 0.9];
+          return { index, embedding: v };
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => embSrv.listen(0, '127.0.0.1', r));
+    const embPort = embSrv.address().port;
+    try {
+      const vecFiles = new Map([
+        ['02_Zettelkasten/graph-notes.md', {
+          path: '02_Zettelkasten/graph-notes.md', basename: 'graph-notes', mtime: 1000, size: 80,
+          aliases: [], tags: [], headings: [], frontmatter: {},
+          content: '# Graph Notes\n\nKnowledge graph edges and图谱结构.',
+        }],
+        ['30_Resources/pasta.md', {
+          path: '30_Resources/pasta.md', basename: 'pasta', mtime: 1000, size: 60,
+          aliases: [], tags: [], headings: [], frontmatter: {},
+          content: '# Cooking\n\nHow to boil pasta.',
+        }],
+      ]);
+      const vecHost = {
+        getVaultId: () => 'vec-test',
+        getVaultName: () => 'vec-vault',
+        getVaultBasePath: () => null,
+        getPluginCacheDir: () => null,
+        listMarkdownMeta: () => [...vecFiles.values()],
+        getMarkdownMeta: (p) => vecFiles.get(p) ?? null,
+        readNote: async (p) => vecFiles.get(p)?.content ?? null,
+      };
+      const vec = new BuiltInVectorAdapter(vecHost, () => ({
+        enabled: true,
+        baseURL: `http://127.0.0.1:${embPort}/v1`,
+        apiKey: '',
+        model: 'mock-embed',
+        chunkSize: 1000,
+        chunkOverlap: 200,
+      }));
+      await vec.sync(true);
+      assert.equal(vec.getChunkCount(), 2);
+
+      const hits = await vec.search({ query: 'knowledge graph', limit: 5 });
+      assert.equal(hits[0]?.path, '02_Zettelkasten/graph-notes.md');
+      assert.equal(hits[0]?.backend, 'vector');
+
+      const hitsBeforeSim = embedHits;
+      const sim = await vec.findSimilar({ path: '02_Zettelkasten/graph-notes.md', limit: 5 });
+      assert.equal(embedHits, hitsBeforeSim, 'findSimilar must mean-pool stored chunk vectors without embedding API call');
+      assert.ok(sim.every((h) => h.path !== '02_Zettelkasten/graph-notes.md'));
+      recordPass('BuiltInVectorAdapter (Slice 4)', 'Markdown chunking, /v1/embeddings, Int8 coarse + Float32 rescore, zero-call findSimilar');
+    } finally {
+      await new Promise((r) => embSrv.close(r));
+    }
+  }
+
+  // 5e. Slice 5 (Wave 2): YoloPluginAdapter duck-typing & graceful degradation
+  {
+    const yoloBundle = resolve(tmpWork, 'yolo-adapter.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/yolo-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: yoloBundle,
+      logLevel: 'warning',
+    });
+    const { YoloPluginAdapter } = await import(pathToFileURL(yoloBundle).href);
+
+    let mode = 'ok';
+    let currentPlugin = {
+      manifest: { version: '1.7.0' },
+      getRagAccess: () => ({
+        listKnowledgeBases: async () => [{ id: 'kb-1', name: 'Default KB', model: 'yolo-local/bge-m3-fp16' }],
+        getRagEngine: async () => {
+          if (mode === 'bad-sig') return {};
+          return {
+            processQuery: async () => {
+              if (mode === 'throw') throw new Error('WebGPU device lost');
+              if (mode === 'hang') return await new Promise((r) => setTimeout(() => r([]), 5000));
+              return {
+                results: [
+                  { path: '02_Zettelkasten/alpha.md', content: 'Semantic hit alpha', similarity: 0.89, startLine: 3, endLine: 6 },
+                  { path: '40_Archives/legacy.md', content: 'Archive leak from YOLO', similarity: 0.95, startLine: 1, endLine: 2 },
+                ],
+              };
+            },
+            findSimilarChunks: async () => {
+              if (mode === 'throw') throw new Error('Sim failed');
+              return [{ file: { path: '02_Zettelkasten/beta.md' }, snippet: 'Similar beta', score: 0.81, lineRange: [2, 4] }];
+            },
+          };
+        },
+      }),
+    };
+
+    const adapter = new YoloPluginAdapter(() => currentPlugin, { detectTimeoutMs: 200, queryTimeoutMs: 120 });
+    const det = await adapter.detect();
+    assert.equal(det.present, true);
+    assert.equal(det.version, '1.7.0');
+    assert.equal(det.kbList?.[0]?.id, 'kb-1');
+
+    const okSearch = await adapter.search({ query: 'alpha', limit: 5, kbId: 'kb-1' });
+    assert.equal(okSearch.ok, true);
+    assert.equal(okSearch.hits.length, 2);
+    assert.equal(okSearch.hits[0].backend, 'yolo');
+
+    const okSim = await adapter.findSimilar({ path: '02_Zettelkasten/alpha.md', limit: 5, kbId: 'kb-1' });
+    assert.equal(okSim.ok, true);
+    assert.equal(okSim.hits[0].path, '02_Zettelkasten/beta.md');
+
+    mode = 'throw';
+    const thrownRes = await adapter.search({ query: 'alpha', limit: 5, kbId: 'kb-1' });
+    assert.equal(thrownRes.ok, false);
+    assert.equal(thrownRes.degraded, true);
+    assert.match(thrownRes.reason ?? '', /WebGPU device lost/);
+
+    mode = 'bad-sig';
+    const sigRes = await adapter.search({ query: 'alpha', limit: 5, kbId: 'kb-1' });
+    assert.equal(sigRes.ok, false);
+    assert.equal(sigRes.degraded, true);
+
+    mode = 'hang';
+    const hangRes = await adapter.search({ query: 'alpha', limit: 5, kbId: 'kb-1' });
+    assert.equal(hangRes.ok, false);
+    assert.equal(hangRes.degraded, true);
+    assert.match(hangRes.reason ?? '', /timed out/i);
+
+    currentPlugin = null;
+    const unloadedDet = await adapter.detect();
+    assert.equal(unloadedDet.present, false);
+    const unloadedSearch = await adapter.search({ query: 'alpha', limit: 5, kbId: 'kb-1' });
+    assert.equal(unloadedSearch.ok, false);
+    assert.equal(unloadedSearch.degraded, true);
+
+    recordPass('YoloPluginAdapter & graceful fallback (Slice 5)', 'duck-type getRagAccess, processQuery/findSimilarChunks, throw/bad-sig/timeout/unload degrade');
+  }
+
+  // 5f. Slice 6: VaultKnowledgeModule integration (8 operations, save-note 4 locks, neighbors dedup, YOLO RRF + degrade)
+  {
+    const modBundle = resolve(tmpWork, 'knowledge-module.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle,
+      logLevel: 'warning',
+    });
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle).href);
+
+    const modVault = resolve(tmpWork, 'mod-vault');
+    const modCache = resolve(modVault, '.obsidian', 'plugins', 'thoughtdag', '.cache');
+    mkdirSync(resolve(modVault, '02_Zettelkasten'), { recursive: true });
+    mkdirSync(resolve(modVault, '10_Projects'), { recursive: true });
+    mkdirSync(resolve(modVault, '01_Inbox'), { recursive: true });
+    mkdirSync(resolve(modVault, '30_Resources'), { recursive: true });
+    mkdirSync(resolve(modVault, '40_Archives'), { recursive: true });
+    mkdirSync(resolve(modVault, '.obsidian'), { recursive: true });
+    mkdirSync(resolve(modVault, '.trash'), { recursive: true });
+
+    writeFileSync(resolve(modVault, 'vault-policy.json'), JSON.stringify({
+      fail_closed: true,
+      ignore_paths: ['40_Archives'],
+      required_yaml_keys: ['source_tier', 'authorship', 'profile_eligible'],
+      directory_defaults: {
+        '02_Zettelkasten': { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+        '10_Projects': { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+        '01_Inbox': { source_tier: 'unverified', authorship: 'unknown', profile_eligible: false },
+        '30_Resources': { source_tier: 'L3', authorship: 'external_reference', profile_eligible: false },
+      },
+    }), 'utf8');
+
+    const noteData = new Map([
+      ['02_Zettelkasten/核心原则.md', '---\nsource_tier: L1\n---\n# 核心原则\n\n知识图谱核心原则与双向链接实验。'],
+      ['02_Zettelkasten/双链实验.md', '---\nsource_tier: L1\n---\n# 双链实验\n\n连接回 [[02_Zettelkasten/核心原则.md]]。'],
+      ['10_Projects/项目索引.md', '---\nsource_tier: L1\n---\n# 项目索引\n\n引用 [[02_Zettelkasten/核心原则.md]] 进行知识图谱推理。'],
+      ['01_Inbox/未核验草稿.md', '# 未核验草稿\n\n知识图谱的临时记录。'],
+      ['30_Resources/外部剪藏.md', '# 外部剪藏\n\n知识图谱外部资料与参考文章。'],
+      ['40_Archives/旧归档.md', '# 旧归档\n\n知识图谱已归档的旧方案。'],
+    ]);
+    for (const [rel, txt] of noteData) {
+      writeFileSync(resolve(modVault, rel), txt, 'utf8');
+    }
+    writeFileSync(resolve(modVault, '.obsidian', 'secret.json'), '{}', 'utf8');
+
+    let openedArgs = null;
+    let yoloBroken = false;
+    const modHost = {
+      getVaultId: () => 'mod-vault-id',
+      getVaultName: () => 'ModVault',
+      getVaultBasePath: () => modVault,
+      getPluginCacheDir: () => modCache,
+      listMarkdownMeta: () =>
+        [...noteData.keys()].map((p) => {
+          const st = statSync(resolve(modVault, p));
+          return {
+            path: p,
+            basename: p.split('/').pop().replace(/\.md$/i, ''),
+            mtime: Math.round(st.mtimeMs),
+            size: st.size,
+            aliases: [],
+            tags: [],
+            headings: [],
+            frontmatter: {},
+          };
+        }),
+      getMarkdownMeta: (p) => {
+        if (!noteData.has(p)) return null;
+        const st = statSync(resolve(modVault, p));
+        return {
+          path: p,
+          basename: p.split('/').pop().replace(/\.md$/i, ''),
+          mtime: Math.round(st.mtimeMs),
+          size: st.size,
+          aliases: [],
+          tags: [],
+          headings: [],
+          frontmatter: {},
+        };
+      },
+      readNote: async (p) => (existsSync(resolve(modVault, p)) ? readFileSync(resolve(modVault, p), 'utf8') : null),
+      fileExists: async (p) => existsSync(resolve(modVault, p)),
+      getMtime: async (p) => {
+        const full = resolve(modVault, p);
+        return existsSync(full) ? { exists: true, mtime: Math.round(statSync(full).mtimeMs) } : { exists: false, mtime: 0 };
+      },
+      listFolders: () => ['01_Inbox', '02_Zettelkasten', '10_Projects', '30_Resources'],
+      getResolvedLinks: () => ({
+        '02_Zettelkasten/核心原则.md': { '02_Zettelkasten/双链实验.md': 1 },
+        '02_Zettelkasten/双链实验.md': { '02_Zettelkasten/核心原则.md': 1 },
+        '10_Projects/项目索引.md': { '02_Zettelkasten/核心原则.md': 1 },
+        '30_Resources/外部剪藏.md': { '02_Zettelkasten/核心原则.md': 1 },
+      }),
+      openNote: async (p, line) => { openedArgs = { path: p, line }; },
+      createFile: async (p, content) => {
+        const full = resolve(modVault, p);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content, 'utf8');
+        noteData.set(p, content);
+        return { mtime: Math.round(statSync(full).mtimeMs) };
+      },
+      appendFile: async (p, suffix) => {
+        const full = resolve(modVault, p);
+        const next = readFileSync(full, 'utf8') + suffix;
+        writeFileSync(full, next, 'utf8');
+        noteData.set(p, next);
+        return { mtime: Math.round(statSync(full).mtimeMs) };
+      },
+      readVaultPolicyFile: async () => ({
+        path: 'vault-policy.json',
+        raw: readFileSync(resolve(modVault, 'vault-policy.json'), 'utf8'),
+      }),
+      getYoloPlugin: () => ({
+        manifest: { version: '1.7.0' },
+        getRagAccess: () => ({
+          listKnowledgeBases: async () => [{ id: 'kb-main', name: 'Main KB' }],
+          getRagEngine: async () => ({
+            processQuery: async () => {
+              if (yoloBroken) throw new Error('YOLO mock failure');
+              return [
+                { path: '02_Zettelkasten/核心原则.md', snippet: 'YOLO hit', score: 0.92, startLine: 1, endLine: 3 },
+                { path: '30_Resources/外部剪藏.md', snippet: 'YOLO L3 hit', score: 0.96, startLine: 1, endLine: 2 },
+                { path: '40_Archives/旧归档.md', snippet: 'YOLO archive hit', score: 0.99, startLine: 1, endLine: 2 },
+              ];
+            },
+            findSimilarChunks: async () => [
+              { path: '02_Zettelkasten/双链实验.md', snippet: 'dup link', score: 0.85 },
+              { path: '10_Projects/项目索引.md', snippet: 'backlink hit', score: 0.8 },
+            ],
+          }),
+        }),
+      }),
+    };
+
+    const km = new VaultKnowledgeModule(modHost, {});
+    await km.importVaultPolicy();
+    await km.initialize();
+
+    const st = await km.getStatus();
+    assert.equal(st.vaultName, 'ModVault');
+    assert.equal(st.policyLoaded, true);
+    assert.equal(st.activeBackend, 'yolo-hybrid');
+    assert.equal(st.defaultWriteFolder, '01_Inbox');
+
+    // L1-only fail-closed check (even with YOLO returning L3 + Archive)
+    const l1Hits = await km.search({ query: '知识图谱', tierPreset: 'l1-only', limit: 10 });
+    assert.ok(l1Hits.results.length >= 1);
+    assert.ok(l1Hits.results.every((r) => r.sourceTier === 'L1'), 'l1-only strictly excludes inbox, L3, and archives');
+    assert.equal(l1Hits.activeBackend, 'yolo-hybrid');
+
+    // All preset allows L3, still excludes 40_Archives
+    const allHits = await km.search({ query: '知识图谱', tierPreset: 'all', limit: 10 });
+    assert.ok(allHits.results.some((r) => r.path === '30_Resources/外部剪藏.md' && r.sourceTier === 'L3'));
+    assert.ok(!allHits.results.some((r) => r.path === '40_Archives/旧归档.md'), '40_Archives never recalled');
+
+    // Neighbors dedup & relation precedence (both / backlink) + L1-only filter hides L3 link
+    const nb = await km.neighbors({ path: '02_Zettelkasten/核心原则.md', tierPreset: 'l1-only', limit: 10 });
+    const expNeighbor = nb.neighbors.find((n) => n.path === '02_Zettelkasten/双链实验.md');
+    const idxNeighbor = nb.neighbors.find((n) => n.path === '10_Projects/项目索引.md');
+    assert.equal(expNeighbor?.relation, 'both', 'Outlink + backlink merged to both');
+    assert.equal(idxNeighbor?.relation, 'backlink', 'Backlink takes precedence over semantic dup');
+    assert.ok(!nb.neighbors.some((n) => n.path === '30_Resources/外部剪藏.md'), 'L3 neighbor filtered out in l1-only');
+
+    // YOLO error triggers seamless fallback to builtin-bm25
+    yoloBroken = true;
+    const degradedSearch = await km.search({ query: '知识图谱', tierPreset: 'l1-only', limit: 10 });
+    assert.equal(degradedSearch.activeBackend, 'builtin-bm25');
+    assert.ok(degradedSearch.degradedReason?.includes('YOLO mock failure'));
+    assert.ok(degradedSearch.results.length >= 1);
+    yoloBroken = false;
+
+    // getNote + openNote + mtimeCheck + saveNote 4 locks
+    const noteRes = await km.getNote('02_Zettelkasten/核心原则.md');
+    assert.equal(noteRes.sourceTier, 'L1');
+    assert.ok(!noteRes.cleanMarkdown.includes('source_tier: L1'));
+    await km.openNote('02_Zettelkasten/核心原则.md', 4);
+    assert.deepEqual(openedArgs, { path: '02_Zettelkasten/核心原则.md', line: 4 });
+    const mt = await km.mtimeCheck(['02_Zettelkasten/核心原则.md', 'missing.md']);
+    assert.equal(mt['02_Zettelkasten/核心原则.md'].exists, true);
+    assert.equal(mt['missing.md'].exists, false);
+
+    // Save note lock: create-new with L1 frontmatter + References wikilinks
+    const saved = await km.saveNote({
+      folder: '01_Inbox',
+      fileName: 'Canvas Synthesis',
+      content: 'Synthesized conclusion from notes.',
+      sourcePaths: ['02_Zettelkasten/核心原则.md', '10_Projects/项目索引.md'],
+      mode: 'create-new',
+    });
+    assert.equal(saved.path, '01_Inbox/Canvas Synthesis.md');
+    const savedContent = readFileSync(resolve(modVault, saved.path), 'utf8');
+    assert.ok(savedContent.includes('source_tier: L1'));
+    assert.ok(savedContent.includes('authorship: user_original'));
+    assert.ok(savedContent.includes('profile_eligible: true'));
+    assert.ok(savedContent.includes('origin: thoughtdag-canvas'));
+    assert.ok(savedContent.includes('## References'));
+    assert.ok(savedContent.includes('[[02_Zettelkasten/核心原则|核心原则]]'));
+
+    // Duplicate create-new -> 409 Conflict, original untouched
+    await assert.rejects(
+      () => km.saveNote({ folder: '01_Inbox', fileName: 'Canvas Synthesis', content: 'Overwrite attempt', mode: 'create-new' }),
+      (e) => e && e.status === 409,
+    );
+    assert.equal(readFileSync(resolve(modVault, saved.path), 'utf8'), savedContent, 'Original file untouched on 409');
+
+    // append-existing appends timestamped block without altering existing prefix
+    const appended = await km.saveNote({
+      folder: '01_Inbox',
+      fileName: 'Canvas Synthesis',
+      targetPath: saved.path,
+      content: 'Follow-up insight appended.',
+      sourcePaths: ['02_Zettelkasten/双链实验.md'],
+      mode: 'append-existing',
+    });
+    const afterAppend = readFileSync(resolve(modVault, appended.path), 'utf8');
+    assert.ok(afterAppend.startsWith(savedContent), 'Existing body preserved verbatim');
+    assert.ok(afterAppend.includes('Follow-up insight appended.'));
+    assert.ok(afterAppend.includes('[[02_Zettelkasten/双链实验|双链实验]]'));
+
+    // Traversal / restricted path blocked
+    await assert.rejects(() => km.getNote('../escape.md'), (e) => e && e.status === 403);
+    await assert.rejects(() => km.saveNote({ folder: '.obsidian', fileName: 'evil', content: 'x', mode: 'create-new' }), (e) => e && e.status === 403);
+
+    km.dispose();
+    recordPass('VaultKnowledgeModule integration (Slice 6)', '8 ops, 409 guard, L1 frontmatter + wikilinks, append-only, neighbors dedup, YOLO RRF + fallback');
+  }
+
+  // 5g. Slice 7: Bridge HTTP integration over all 8 /api/vault/* endpoints
+  {
+    const modBundle = resolve(tmpWork, 'knowledge-module-http.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle,
+      logLevel: 'warning',
+    });
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle).href);
+
+    const httpVault = resolve(tmpWork, 'http-vault');
+    mkdirSync(resolve(httpVault, '02_Zettelkasten'), { recursive: true });
+    mkdirSync(resolve(httpVault, '01_Inbox'), { recursive: true });
+    mkdirSync(resolve(httpVault, '30_Resources'), { recursive: true });
+    mkdirSync(resolve(httpVault, '.obsidian'), { recursive: true });
+    writeFileSync(resolve(httpVault, 'vault-policy.json'), JSON.stringify({
+      fail_closed: true,
+      ignore_paths: ['40_Archives'],
+      directory_defaults: {
+        '02_Zettelkasten': 'L1',
+        '01_Inbox': 'unverified',
+        '30_Resources': 'L3',
+      },
+    }), 'utf8');
+    const docs = new Map([
+      ['02_Zettelkasten/note-a.md', '# Note A\n\nAlpha concept with [[02_Zettelkasten/note-b.md]].'],
+      ['02_Zettelkasten/note-b.md', '# Note B\n\nBeta companion note.'],
+      ['30_Resources/ext.md', '# External\n\nAlpha external reference.'],
+    ]);
+    for (const [rel, txt] of docs) writeFileSync(resolve(httpVault, rel), txt, 'utf8');
+
+    const httpHost = {
+      getVaultId: () => 'http-vault-id',
+      getVaultName: () => 'HttpVault',
+      getVaultBasePath: () => httpVault,
+      getPluginCacheDir: () => null,
+      listMarkdownMeta: () => [...docs.keys()].map((p) => {
+        const st = statSync(resolve(httpVault, p));
+        return { path: p, basename: p.split('/').pop().replace(/\.md$/i, ''), mtime: Math.round(st.mtimeMs), size: st.size, aliases: [], tags: [], headings: [], frontmatter: {} };
+      }),
+      getMarkdownMeta: (p) => {
+        if (!docs.has(p)) return null;
+        const st = statSync(resolve(httpVault, p));
+        return { path: p, basename: p.split('/').pop().replace(/\.md$/i, ''), mtime: Math.round(st.mtimeMs), size: st.size, aliases: [], tags: [], headings: [], frontmatter: {} };
+      },
+      readNote: async (p) => (existsSync(resolve(httpVault, p)) ? readFileSync(resolve(httpVault, p), 'utf8') : null),
+      fileExists: async (p) => existsSync(resolve(httpVault, p)),
+      getMtime: async (p) => {
+        const f = resolve(httpVault, p);
+        return existsSync(f) ? { exists: true, mtime: Math.round(statSync(f).mtimeMs) } : { exists: false, mtime: 0 };
+      },
+      listFolders: () => ['01_Inbox', '02_Zettelkasten', '30_Resources'],
+      getResolvedLinks: () => ({ '02_Zettelkasten/note-a.md': { '02_Zettelkasten/note-b.md': 1 } }),
+      openNote: async () => {},
+      createFile: async (p, c) => {
+        const f = resolve(httpVault, p);
+        mkdirSync(dirname(f), { recursive: true });
+        writeFileSync(f, c, 'utf8');
+        docs.set(p, c);
+        return { mtime: Math.round(statSync(f).mtimeMs) };
+      },
+      appendFile: async (p, suf) => {
+        const f = resolve(httpVault, p);
+        const nxt = readFileSync(f, 'utf8') + suf;
+        writeFileSync(f, nxt, 'utf8');
+        docs.set(p, nxt);
+        return { mtime: Math.round(statSync(f).mtimeMs) };
+      },
+      readVaultPolicyFile: async () => ({ path: 'vault-policy.json', raw: readFileSync(resolve(httpVault, 'vault-policy.json'), 'utf8') }),
+      getYoloPlugin: () => null,
+    };
+
+    const kmHttp = new VaultKnowledgeModule(httpHost, {});
+    await kmHttp.importVaultPolicy();
+    await kmHttp.initialize();
+
+    const vPort = await getFreePort();
+    const vToken = randomBytes(32).toString('hex');
+    const vHostHdr = `127.0.0.1:${vPort}`;
+    const vOrigin = `http://127.0.0.1:${vPort}`;
+    const vBridge = await startBridgeServer({ port: vPort, sessionToken: vToken, assets: syntheticAssets, knowledge: kmHttp });
+    try {
+      const vaultRoutes = [
+        ['GET', '/api/vault/status'],
+        ['POST', '/api/vault/search'],
+        ['POST', '/api/vault/neighbors'],
+        ['GET', '/api/vault/note?path=02_Zettelkasten%2Fnote-a.md'],
+        ['POST', '/api/vault/mtime-check'],
+        ['POST', '/api/vault/open'],
+        ['POST', '/api/vault/save-note'],
+        ['POST', '/api/vault/reindex'],
+      ];
+      for (const [m, p] of vaultRoutes) {
+        const unauth = await rawHttpRequest({ port: vPort, method: m, path: p, headers: { Host: vHostHdr } });
+        assert.equal(unauth.status, 401, `${m} ${p} requires X-ThoughtDAG-Token`);
+        const badOrigin = await rawHttpRequest({
+          port: vPort,
+          method: m,
+          path: p,
+          headers: { Host: vHostHdr, Origin: 'https://evil.example', 'X-ThoughtDAG-Token': vToken },
+        });
+        assert.equal(badOrigin.status, 403, `${m} ${p} rejects bad Origin`);
+      }
+
+      const authHeaders = { 'Content-Type': 'application/json', 'X-ThoughtDAG-Token': vToken };
+      const statusRes = await (await fetch(`${vOrigin}/api/vault/status`, { headers: { 'X-ThoughtDAG-Token': vToken } })).json();
+      assert.equal(statusRes.vaultName, 'HttpVault');
+      assert.equal(statusRes.policyLoaded, true);
+
+      const travRes = await fetch(`${vOrigin}/api/vault/note?path=${encodeURIComponent('../secret.md')}`, {
+        headers: { 'X-ThoughtDAG-Token': vToken },
+      });
+      assert.equal(travRes.status, 403, 'HTTP /api/vault/note blocks path traversal');
+
+      const obsRes = await fetch(`${vOrigin}/api/vault/note?path=${encodeURIComponent('.obsidian/app.json')}`, {
+        headers: { 'X-ThoughtDAG-Token': vToken },
+      });
+      assert.equal(obsRes.status, 403, 'HTTP /api/vault/note blocks .obsidian');
+
+      const searchHttp = await (await fetch(`${vOrigin}/api/vault/search`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ query: 'Alpha', tierPreset: 'l1-only' }),
+      })).json();
+      assert.equal(searchHttp.results.length, 1);
+      assert.equal(searchHttp.results[0].path, '02_Zettelkasten/note-a.md');
+
+      const nbHttp = await (await fetch(`${vOrigin}/api/vault/neighbors`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ path: '02_Zettelkasten/note-a.md', tierPreset: 'l1-only' }),
+      })).json();
+      assert.ok(nbHttp.neighbors.some((n) => n.path === '02_Zettelkasten/note-b.md' && n.relation === 'outlink'));
+
+      const saveHttp = await fetch(`${vOrigin}/api/vault/save-note`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ folder: '01_Inbox', fileName: 'HTTP Saved', content: 'HTTP saved note.', sourcePaths: ['02_Zettelkasten/note-a.md'], mode: 'create-new' }),
+      });
+      assert.equal(saveHttp.status, 200);
+
+      const conflictHttp = await fetch(`${vOrigin}/api/vault/save-note`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ folder: '01_Inbox', fileName: 'HTTP Saved', content: 'Overwrite', mode: 'create-new' }),
+      });
+      assert.equal(conflictHttp.status, 409, 'HTTP /api/vault/save-note returns 409 Conflict on duplicate');
+
+      const reindexHttp = await (await fetch(`${vOrigin}/api/vault/reindex`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ full: true }),
+      })).json();
+      assert.ok(reindexHttp.indexedCount >= 4);
+
+      recordPass('HTTP 8 /api/vault/* endpoints & security (Slice 7)', '4-layer auth 401/403, traversal 403, 409 Conflict, search/neighbors/note/save/reindex');
+    } finally {
+      vBridge.stop();
+      kmHttp.dispose();
+    }
+  }
+
+  // 5h. Slice 8: Context anti-pollution isolation & vaultRelation non-leak
+  {
+    const ctxBundle = resolve(tmpWork, 'context-builder.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/store/context-builder.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      define: { 'import.meta.env': '{}' },
+      outfile: ctxBundle,
+      logLevel: 'warning',
+    });
+
+    const prevLocalStorage = globalThis.localStorage;
+    const prevSessionStorage = globalThis.sessionStorage;
+    const prevWindow = globalThis.window;
+    const prevLocation = globalThis.location;
+    const prevDocument = globalThis.document;
+    const makeMemoryStorage = () => {
+      const m = new Map();
+      return {
+        getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null),
+        setItem: (k, v) => { m.set(String(k), String(v)); },
+        removeItem: (k) => { m.delete(String(k)); },
+        clear: () => { m.clear(); },
+        key: (i) => [...m.keys()][i] ?? null,
+        get length() { return m.size; },
+      };
+    };
+    if (typeof globalThis.localStorage === 'undefined') {
+      globalThis.localStorage = makeMemoryStorage();
+    }
+    if (typeof globalThis.sessionStorage === 'undefined') {
+      globalThis.sessionStorage = makeMemoryStorage();
+    }
+    if (typeof globalThis.location === 'undefined') {
+      globalThis.location = {
+        protocol: 'http:',
+        host: '127.0.0.1',
+        hostname: '127.0.0.1',
+        port: '',
+        pathname: '/',
+        search: '',
+        hash: '',
+        origin: 'http://127.0.0.1',
+        href: 'http://127.0.0.1/',
+      };
+    }
+    if (typeof globalThis.window === 'undefined') {
+      globalThis.window = {
+        location: globalThis.location,
+        history: { replaceState: () => {} },
+        navigator: globalThis.navigator ?? { language: 'en-US' },
+        localStorage: globalThis.localStorage,
+        sessionStorage: globalThis.sessionStorage,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+        matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      };
+    }
+    if (typeof globalThis.document === 'undefined') {
+      globalThis.document = {
+        visibilityState: 'visible',
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        documentElement: { dataset: {}, style: { setProperty: () => {} } },
+      };
+    }
+
+    try {
+      const { buildContext } = await import(pathToFileURL(ctxBundle).href);
+
+      const nodes = [
+        {
+          id: 'n-l1',
+          type: 'thought',
+          position: { x: 0, y: 0 },
+          data: {
+            question: '# My Original\n\nL1 original thought.',
+            stepKind: 'note',
+            vaultSource: { path: '02_Zettelkasten/l1.md', title: 'My Original', mtime: 1, sourceTier: 'L1', syncedAt: '2026-12-07' },
+            response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+            tokenCount: 10, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+            roleMode: 'inherit', isRoot: false, isBranch: false,
+          },
+        },
+        {
+          id: 'n-l3',
+          type: 'thought',
+          position: { x: 400, y: 0 },
+          data: {
+            question: '# External Clipping\n\nSomeone else opinion.',
+            stepKind: 'note',
+            vaultSource: { path: '30_Resources/l3.md', title: 'External Clipping', mtime: 1, sourceTier: 'L3', syncedAt: '2026-12-07' },
+            response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+            tokenCount: 10, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+            roleMode: 'inherit', isRoot: false, isBranch: false,
+          },
+        },
+        {
+          id: 'n-unwired-neighbor',
+          type: 'thought',
+          position: { x: 800, y: 0 },
+          data: {
+            question: '# Neighbor Only\n\nShould not leak via vaultRelation edge.',
+            stepKind: 'note',
+            vaultSource: { path: '02_Zettelkasten/neighbor.md', title: 'Neighbor Only', mtime: 1, sourceTier: 'L1', syncedAt: '2026-12-07' },
+            response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+            tokenCount: 10, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+            roleMode: 'inherit', isRoot: false, isBranch: false,
+          },
+        },
+        {
+          id: 'n-ask',
+          type: 'thought',
+          position: { x: 200, y: 300 },
+          data: {
+            question: 'Compare these ideas.',
+            response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+            tokenCount: 5, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+            roleMode: 'inherit', isRoot: true, isBranch: false,
+          },
+        },
+      ];
+      const edges = [
+        { id: 'e1', source: 'n-l1', target: 'n-ask', data: {} },
+        { id: 'e2', source: 'n-l3', target: 'n-ask', data: { isCrossLink: true } },
+        { id: 'e-vis', source: 'n-unwired-neighbor', target: 'n-l1', data: { isCrossLink: true, vaultRelation: 'outlink' } },
+      ];
+      const built = buildContext('n-ask', nodes, edges);
+      const l1Msg = built.messages.find((m) => m.content.includes('L1 original thought.'));
+      const l3Msg = built.messages.find((m) => m.content.includes('Someone else opinion.'));
+      const leakMsg = built.messages.find((m) => m.content.includes('Should not leak via vaultRelation edge.'));
+
+      assert.ok(l1Msg && !l1Msg.content.includes('External Reference'), 'L1 card has no external reference banner');
+      assert.ok(
+        l3Msg && l3Msg.content.startsWith("[Source Tier: External Reference — Do not attribute as user's own opinion]"),
+        'L3 card injects explicit external reference isolation header',
+      );
+      assert.equal(leakMsg, undefined, 'vaultRelation visual edge never leaks un-wired note into Q&A context');
+      recordPass('Context anti-pollution isolation (Slice 8)', 'L3 external reference prefix injected; L1 clean; vaultRelation visual edge non-leaking');
+    } finally {
+      if (prevLocalStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = prevLocalStorage;
+      if (prevSessionStorage === undefined) delete globalThis.sessionStorage;
+      else globalThis.sessionStorage = prevSessionStorage;
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevLocation === undefined) delete globalThis.location;
+      else globalThis.location = prevLocation;
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+    }
   }
 
   console.log(`\nALL ${results.length} VERIFICATION CHECKS PASSED`);

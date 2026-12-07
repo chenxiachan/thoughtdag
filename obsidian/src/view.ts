@@ -1,4 +1,6 @@
 import { ItemView, Notice, TFile, TFolder, type WorkspaceLeaf } from 'obsidian';
+import type { VaultKnowledgeModule } from './knowledge/module';
+import type { BackendPreference, SourceTier, TierPreset } from './knowledge/types';
 
 export const VIEW_TYPE_THOUGHTDAG = 'thoughtdag-canvas';
 
@@ -12,6 +14,8 @@ export interface BridgeRuntimeInfo {
 export interface ThoughtDAGHostPlugin {
   getBridgeInfo(): BridgeRuntimeInfo | null;
   getBridgeError(): string | null;
+  getKnowledge(): VaultKnowledgeModule | null;
+  syncVaultPrefs(prefs: { tierPreset?: TierPreset; backendPreference?: BackendPreference }): Promise<void>;
 }
 
 interface PendingNote {
@@ -20,6 +24,9 @@ interface PendingNote {
   title: string;
   path: string;
   content: string;
+  mtime?: number;
+  sourceTier?: SourceTier;
+  authorship?: string;
 }
 
 interface ObsidianDraggable {
@@ -63,6 +70,7 @@ export class ThoughtDAGView extends ItemView {
   private ready = false;
   private dragMode: 'md' | 'unsupported' | null = null;
   private pendingNotes: PendingNote[] = [];
+  private pendingOpenApiKeys = false;
   private flushWaiters: Array<() => void> = [];
   private cleanups: Array<() => void> = [];
 
@@ -148,7 +156,12 @@ export class ThoughtDAGView extends ItemView {
       if (!this.mountedOrigin || event.source !== this.iframe?.contentWindow || event.origin !== this.mountedOrigin) {
         return;
       }
-      const data = event.data as { type?: string; url?: unknown } | null;
+      const data = event.data as {
+        type?: string;
+        url?: unknown;
+        tierPreset?: unknown;
+        backendPreference?: unknown;
+      } | null;
       if (!data || typeof data !== 'object') return;
 
       if (data.type === 'thoughtdag:ready') {
@@ -157,6 +170,10 @@ export class ThoughtDAGView extends ItemView {
         this.iframe?.classList.remove('is-loading');
         this.postTheme();
         this.flushQueuedNotes();
+        if (this.pendingOpenApiKeys) {
+          this.pendingOpenApiKeys = false;
+          this.postToIframe({ type: 'thoughtdag:open-api-keys' });
+        }
         return;
       }
 
@@ -168,6 +185,24 @@ export class ThoughtDAGView extends ItemView {
 
       if (data.type === 'thoughtdag:open-external' && typeof data.url === 'string') {
         openExternalUrl(data.url);
+        return;
+      }
+
+      if (data.type === 'thoughtdag:vault-prefs') {
+        const tierPreset =
+          data.tierPreset === 'l1-only' ||
+          data.tierPreset === 'l1-l2' ||
+          data.tierPreset === 'all' ||
+          data.tierPreset === 'custom'
+            ? (data.tierPreset as TierPreset)
+            : undefined;
+        const backendPreference =
+          data.backendPreference === 'auto' ||
+          data.backendPreference === 'builtin' ||
+          data.backendPreference === 'yolo'
+            ? (data.backendPreference as BackendPreference)
+            : undefined;
+        void this.plugin.syncVaultPrefs({ tierPreset, backendPreference });
       }
     };
     window.addEventListener('message', onMessage);
@@ -282,16 +317,21 @@ export class ThoughtDAGView extends ItemView {
       const baseX = e.clientX - rect.left;
       const baseY = e.clientY - rect.top;
 
+      const km = this.plugin.getKnowledge();
       for (let i = 0; i < classified.files.length; i++) {
         const file = classified.files[i];
         try {
           const content = await this.app.vault.cachedRead(file);
+          const noteMeta = km ? await km.getNote(file.path).catch(() => null) : null;
           this.sendOrQueueNote({
             x: baseX + i * 28,
             y: baseY + i * 28,
             title: file.basename,
             path: file.path,
             content,
+            mtime: noteMeta?.mtime ?? file.stat?.mtime,
+            sourceTier: noteMeta?.sourceTier,
+            authorship: noteMeta?.authorship,
           });
         } catch (err) {
           new Notice(`Failed to read note "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
@@ -364,12 +404,25 @@ export class ThoughtDAGView extends ItemView {
     this.contentEl.empty();
   }
 
-  private postTheme(): void {
+  requestOpenApiKeys(): void {
+    if (!this.ready || !this.iframe?.contentWindow || !this.mountedOrigin) {
+      this.pendingOpenApiKeys = true;
+      return;
+    }
+    this.postToIframe({ type: 'thoughtdag:open-api-keys' });
+  }
+
+  notifyVaultStatusChanged(): void {
+    this.postToIframe({ type: 'thoughtdag:vault-status-changed' });
+  }
+
+  private postToIframe(payload: unknown): void {
     if (!this.ready || !this.iframe?.contentWindow || !this.mountedOrigin) return;
-    this.iframe.contentWindow.postMessage(
-      { type: 'thoughtdag:theme', theme: currentObsidianTheme() },
-      this.mountedOrigin,
-    );
+    this.iframe.contentWindow.postMessage(payload, this.mountedOrigin);
+  }
+
+  private postTheme(): void {
+    this.postToIframe({ type: 'thoughtdag:theme', theme: currentObsidianTheme() });
   }
 
   private sendOrQueueNote(note: PendingNote): void {

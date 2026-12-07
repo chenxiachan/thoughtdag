@@ -34,12 +34,15 @@ export default function ThoughtEdgeView({
   // prices and performs the conversion. Explore and watch edges keep their
   // own semantics and don't convert.
   const isRef = !!data?.isCrossLink;
+  const vaultRelation = data?.vaultRelation;
   const depth = data?.contextDepth === 'full' ? 'full' : 'quote';
   const src = nodes.find((n) => n.id === source);
   const srcIsMaterial = !src || ['note', 'file', 'link'].includes(src.data.stepKind ?? '');
-  const convertible = isRef
-    ? !data?.isWatch && !srcIsMaterial
-    : !data?.isBranchFromSelection && !data?.isWatch && !srcIsMaterial;
+  const convertible = vaultRelation
+    ? false
+    : isRef
+      ? !data?.isWatch && !srcIsMaterial
+      : !data?.isBranchFromSelection && !data?.isWatch && !srcIsMaterial;
   const refTok = useMemo(() => {
     if (!selected || !convertible) return 0;
     if (!src) return 0;
@@ -107,18 +110,26 @@ export default function ThoughtEdgeView({
         // dashed is taken: references)
         <path d={path} className="tdag-flow-ov" fill="none" />
       )}
-      {selected && (
+      {(vaultRelation || selected) && (
         <EdgeLabelRenderer>
           <div
             className="nodrag nopan"
             style={{
               position: 'absolute',
-              pointerEvents: 'all',
+              pointerEvents: selected ? 'all' : 'none',
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}
           >
             <div className="flex items-center gap-1">
-              {convertible && refTok > 0 && (
+              {vaultRelation && (
+                <span
+                  data-vault-relation-label={vaultRelation}
+                  className="h-5 px-2 rounded-full bg-card/95 border border-line shadow-sm flex items-center text-2xs text-ink-muted whitespace-nowrap"
+                >
+                  {t(`vault.rel.${vaultRelation}`)}
+                </span>
+              )}
+              {selected && convertible && refTok > 0 && (
                 <button
                   onClick={(e) => { e.stopPropagation(); setEdgeStructural(id, isRef); }}
                   className="h-6 px-2 rounded-full bg-card border border-line shadow-md flex items-center text-2xs text-ink-muted hover:text-accent hover:border-accent/40 transition-colors whitespace-nowrap"
@@ -129,13 +140,15 @@ export default function ThoughtEdgeView({
                     : fmt(t('edge.solidChip'), { n: refTok })}
                 </button>
               )}
-              <button
-                onClick={(e) => { e.stopPropagation(); deleteEdges([id]); }}
-                className="w-6 h-6 rounded-full bg-card border border-line shadow-md flex items-center justify-center text-ink-faint hover:text-red-500 hover:border-red-300 transition-colors"
-                title={t('canvas.deleteEdgeTitle')}
-              >
-                <X size={13} strokeWidth={2} />
-              </button>
+              {selected && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); deleteEdges([id]); }}
+                  className="w-6 h-6 rounded-full bg-card border border-line shadow-md flex items-center justify-center text-ink-faint hover:text-red-500 hover:border-red-300 transition-colors"
+                  title={t('canvas.deleteEdgeTitle')}
+                >
+                  <X size={13} strokeWidth={2} />
+                </button>
+              )}
             </div>
           </div>
         </EdgeLabelRenderer>

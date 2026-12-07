@@ -331,6 +331,19 @@ export interface ThoughtData extends Record<string, unknown> {
       reader's original view only — context always reads the extracted copy
       in `question`. Absent on old snapshots and non-HTML fetches. */
   linkSnapshotHtml?: string;
+  /** Obsidian vault provenance for material cards synced from the host vault. */
+  vaultSource?: {
+    path: string;
+    title: string;
+    mtime: number;
+    startLine?: number;
+    endLine?: number;
+    sourceTier: 'L1' | 'L2' | 'L3' | 'unverified' | 'ignore';
+    authorship?: string;
+    syncedAt: string;
+  };
+  /** Target vault note path where this node's conclusion was saved back. */
+  vaultSavedPath?: string;
   frameColor?: string; // frame node: fixed-palette color token (wayfinding, not decoration)
   frameCarry?: boolean; // frame node: dragging carries contained nodes (absent = true; new frames start false so they can be adjusted into place first)
   instruction?: string; // paradigm body: the prompt (prompt node) or operator guidance (human node)
@@ -449,6 +462,8 @@ export interface ThoughtEdge extends Edge {
         path = structural feed line, ref = reference into the context,
         down = one step downstream. */
     focusRole?: 'path' | 'ref' | 'down';
+    /** Visual Obsidian link / semantic neighbor relationship between vault material cards. */
+    vaultRelation?: 'outlink' | 'backlink' | 'both' | 'semantic';
   };
 }
 

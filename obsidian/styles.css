@@ -60,3 +60,30 @@
   color: var(--text-muted);
   max-width: 460px;
 }
+
+.thoughtdag-settings-section {
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+}
+
+.thoughtdag-yolo-card {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--background-modifier-border-hover);
+  background: var(--background-primary-alt);
+}
+
+.thoughtdag-stats-summary {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+}

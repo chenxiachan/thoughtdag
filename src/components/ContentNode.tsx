@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Handle, NodeResizeControl, Position, useReactFlow, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
-import { BookOpen, ExternalLink, FileText, Link2, Link2Off, Loader2, MoveDiagonal2, Paperclip, RefreshCw, StickyNote, Trash2, X } from 'lucide-react';
+import { BookOpen, ExternalLink, FileText, GitFork, Link2, Link2Off, Loader2, MoveDiagonal2, Paperclip, RefreshCw, StickyNote, Trash2, X } from 'lucide-react';
 import type { ThoughtNode as ThoughtNodeType } from '../types';
 import { useStore } from '../store';
 import { useZoomTier } from '../lib/use-map-mode';
@@ -8,6 +8,8 @@ import { useUiStore } from '../lib/ui-store';
 import { triggerParadigmCascade } from '../store/streaming';
 import { extractImage, fetchLinkIntoNode, ingestFiles } from '../lib/content';
 import { FILE_INPUT_ACCEPT } from '../lib/attachments';
+import { IN_OBSIDIAN } from '../lib/embedded';
+import { openVaultNote, refreshVaultNoteCard, tierBadgeClasses, useVaultStore } from '../lib/obsidian-vault';
 import { Markdown } from './Markdown';
 import ZoomText from './ZoomText';
 import { useLocalLadder } from '../lib/local-ladder-cache';
@@ -36,7 +38,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
   // Blindspot #8: on-canvas ≠ in-context — unlinked material is decoration
-  const isLinked = useStore((s) => s.edges.some((e) => e.source === id));
+  const isLinked = useStore((s) => s.edges.some((e) => e.source === id && !e.data?.vaultRelation));
   // Wiring material happens mostly from the overview — grow the handle there
   const zoomTier = useZoomTier();
   const zoomedOut = zoomTier !== 'work';
@@ -45,7 +47,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
   // Does this material actually reach any context? 'none' and 'quote' are
   // the two silent traps a card must confess to (One Rule's honest face).
   const wireState = useStore((s) => {
-    const outs = s.edges.filter((e) => e.source === id);
+    const outs = s.edges.filter((e) => e.source === id && !e.data?.vaultRelation);
     if (outs.length === 0) return 'none:0';
     const full = outs.filter((e) => !e.data?.isCrossLink).length;
     return full > 0 ? `full:${full}` : 'quote:0';
@@ -55,6 +57,9 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
   useEffect(() => { updateNodeInternals(id); }, [glyphTier, id, updateNodeInternals]);
 
   const kind = data.stepKind === 'file' ? 'file' : data.stepKind === 'link' ? 'link' : 'note';
+  const vaultSource = IN_OBSIDIAN && kind === 'note' ? data.vaultSource : undefined;
+  const vaultStale = useVaultStore((s) => (vaultSource?.path ? s.staleByPath[vaultSource.path] : undefined));
+  const vaultTierStyle = vaultSource ? tierBadgeClasses(vaultSource.sourceTier) : null;
   // a height of the card's own (the corner handle) vs. the measured one React Flow passes in props
   const resized = useStore((s) => s.nodes.find((n) => n.id === id)?.height != null);
   const [editing, setEditing] = useState(!isViewerMode && kind === 'note' && !data.question);
@@ -144,6 +149,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
           {kind === 'note' ? <StickyNote size={60} strokeWidth={2} /> : kind === 'link' ? <Link2 size={60} strokeWidth={2} /> : <FileText size={60} strokeWidth={2} />}
         </span>
         <Handle type="source" position={Position.Bottom} id="continue" className="!bg-ink-faint !border-2 !border-white tdag-handle !w-6 !h-6 tdag-handle-lg" style={{ left: '50%' }} />
+        <Handle type="target" position={Position.Left} id="vault-in" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%', left: 'calc(50% - 56px)' }} />
         {/* reader-grown branches leave through this handle — without it,
             React Flow drops those edges entirely at glyph zoom */}
         <Handle type="source" position={Position.Right} id="branch" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%', left: 'calc(50% + 56px)', right: 'auto' }} />
@@ -172,6 +178,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
           <div ref={plaqueLine} className="mt-1.5 min-h-0 shrink overflow-hidden" data-plaque-line><ZoomText ladder={ladder} /></div>
         </div>
         <Handle type="source" position={Position.Bottom} id="continue" className="!bg-ink-faint !border-2 !border-white tdag-handle !w-6 !h-6 tdag-handle-lg" />
+        <Handle type="target" position={Position.Left} id="vault-in" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%' }} />
         <Handle type="source" position={Position.Right} id="branch" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%' }} />
       </div>
     );
@@ -219,8 +226,58 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
               <Link2Off size={11} strokeWidth={1.75} /> {t('content.unlinked')}
             </span>
           )}
+          {vaultSource && vaultTierStyle && (
+            <>
+              <span
+                data-vault-tier={vaultSource.sourceTier}
+                className={`text-2xs px-1.5 py-0.5 rounded border shrink-0 ${vaultTierStyle.badgeCls}`}
+              >
+                {t(vaultTierStyle.labelKey)}
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void openVaultNote(vaultSource.path, vaultSource.startLine);
+                }}
+                title={t('vault.openInObsidian')}
+                data-vault-path-btn
+                className="text-2xs font-mono text-accent bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded-md truncate max-w-[145px] transition-colors shrink"
+              >
+                {vaultSource.path}
+              </button>
+              {vaultStale && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void refreshVaultNoteCard(id);
+                  }}
+                  title={t('vault.refreshNote')}
+                  data-vault-refresh-btn
+                  className="text-2xs bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 px-1.5 py-0.5 rounded-md flex items-center gap-1 font-medium shrink-0 transition-colors"
+                >
+                  <RefreshCw size={10} strokeWidth={2} /> {t('vault.noteUpdated')}
+                </button>
+              )}
+            </>
+          )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {vaultSource && !isViewerMode && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                useVaultStore.getState().setExpandTargetNodeId(id);
+              }}
+              title={t('vault.expandRelated')}
+              data-vault-expand-btn
+              className="text-ink-faint hover:text-accent rounded-full w-6 h-6 flex items-center justify-center transition-colors"
+            >
+              <GitFork size={13} strokeWidth={1.75} />
+            </button>
+          )}
           <button
             onClick={(e) => { e.stopPropagation(); useUiStore.getState().setReaderNodeId(id); }}
             title={t('reader.open')}
@@ -468,6 +525,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
       )}
 
       <Handle type="source" position={Position.Bottom} id="continue" className={`!bg-ink-faint !border-2 !border-white tdag-handle ${zoomedOut ? '!w-6 !h-6 tdag-handle-lg' : '!w-3.5 !h-3.5'}`} />
+      <Handle type="target" position={Position.Left} id="vault-in" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%' }} />
       {/* Invisible side anchor so material references can exit sideways */}
       <Handle type="source" position={Position.Right} id="branch" isConnectable={false} className="!bg-transparent !w-0 !h-0 !border-0 !pointer-events-none" style={{ top: '50%' }} />
     </div>

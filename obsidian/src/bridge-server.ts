@@ -19,6 +19,8 @@ import {
   streamChatCompletion,
   type SanitizedProvider,
 } from './providers';
+import type { VaultKnowledgeModule } from './knowledge/module';
+import type { NeighborsRequest, SaveNoteRequest, SearchRequest } from './knowledge/types';
 
 export interface BundledAssetInput {
   mime: string;
@@ -136,6 +138,7 @@ export async function startBridgeServer(opts: {
   port: number;
   sessionToken: string;
   assets: Record<string, BundledAssetInput>;
+  knowledge?: VaultKnowledgeModule;
 }): Promise<BridgeHandle> {
   const { port, sessionToken } = opts;
   const expectedHost = `127.0.0.1:${port}`;
@@ -186,9 +189,10 @@ export async function startBridgeServer(opts: {
     }
 
     let pathname: string;
+    let reqUrl: URL;
     try {
-      const url = new URL(req.url || '/', expectedOrigin);
-      pathname = decodeURIComponent(url.pathname);
+      reqUrl = new URL(req.url || '/', expectedOrigin);
+      pathname = decodeURIComponent(reqUrl.pathname);
     } catch {
       sendJson(res, 400, { error: 'Malformed URL' }, safeOrigin);
       return;
@@ -341,6 +345,79 @@ export async function startBridgeServer(opts: {
           activeControllers.delete(ac);
         }
         return;
+      }
+
+      if (pathname.startsWith('/api/vault/')) {
+        const km = opts.knowledge;
+        if (!km) {
+          sendJson(res, 503, { error: 'Vault knowledge bridge unavailable' }, safeOrigin);
+          return;
+        }
+        try {
+          if (req.method === 'GET' && pathname === '/api/vault/status') {
+            sendJson(res, 200, await km.getStatus(), safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/search') {
+            const body = await readJsonBody(req);
+            const result = await km.search(body as unknown as SearchRequest);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/neighbors') {
+            const body = await readJsonBody(req);
+            const result = await km.neighbors(body as unknown as NeighborsRequest);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'GET' && pathname === '/api/vault/note') {
+            const notePath = reqUrl.searchParams.get('path') ?? '';
+            const result = await km.getNote(notePath);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/mtime-check') {
+            const body = await readJsonBody(req);
+            const paths = Array.isArray(body.paths) ? (body.paths as string[]) : [];
+            const result = await km.mtimeCheck(paths);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/open') {
+            const body = await readJsonBody(req);
+            const line = typeof body.line === 'number' ? body.line : undefined;
+            const result = await km.openNote(String(body.path ?? ''), line);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/save-note') {
+            const body = await readJsonBody(req);
+            const result = await km.saveNote(body as unknown as SaveNoteRequest);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/reindex') {
+            const body = await readJsonBody(req);
+            const result = await km.reindex({
+              full: Boolean(body.full),
+              importPolicy: Boolean(body.importPolicy),
+            });
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          sendJson(res, 404, { error: 'Not found' }, safeOrigin);
+          return;
+        } catch (err) {
+          const rawStatus = (err as { status?: unknown } | null)?.status;
+          const status =
+            err instanceof HttpError
+              ? err.status
+              : err instanceof Error && typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus < 600
+                ? rawStatus
+                : 500;
+          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
+          return;
+        }
       }
 
       sendJson(res, 404, { error: 'Not found' }, safeOrigin);

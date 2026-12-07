@@ -14,6 +14,8 @@ import { t, fmt } from '../../i18n';
 import type { StoreState, LlmSlice, AddQuestionOptions } from '../types';
 import { condenseGuard } from '../../lib/condense-guard';
 import { isNotebook, notebookContext } from '../../lib/notebook';
+import { IN_OBSIDIAN } from '../../lib/embedded';
+import { autoRetrieveVaultCardsForQuestion, useVaultStore } from '../../lib/obsidian-vault';
 
 export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, get) => ({
   addQuestion: async (question: string, opts: AddQuestionOptions = {}) => {
@@ -124,10 +126,25 @@ export const createLlmSlice: StateCreator<StoreState, [], [], LlmSlice> = (set, 
     const newNodes = placeNewNodes([...updatedNodes, newNode], newEdges, [id]);
     set({ nodes: newNodes, edges: newEdges, selectedNodeId: id });
 
+    const autoWiredVaultCount =
+      IN_OBSIDIAN && useVaultStore.getState().autoRetrieveBeforeAsk
+        ? await autoRetrieveVaultCardsForQuestion(id, question)
+        : 0;
+
     // Build full context from ancestors + explicit role for the new node
     const selfNode = get().nodes.find((n) => n.id === id);
-    const ctx = parentId
-      ? buildContext(parentId, get().nodes, get().edges, branchContext, selfNode?.data.excludedAttachmentIds, selfNode?.data.includedAttachmentIds, shownStaleIds(get()))
+    const ctx = (parentId || autoWiredVaultCount > 0)
+      ? buildContext(
+          autoWiredVaultCount > 0 ? id : parentId!,
+          autoWiredVaultCount > 0
+            ? get().nodes.map((n) => (n.id === id ? { ...n, data: { ...n.data, question: '', response: '' } } : n))
+            : get().nodes,
+          get().edges,
+          branchContext,
+          selfNode?.data.excludedAttachmentIds,
+          selfNode?.data.includedAttachmentIds,
+          shownStaleIds(get()),
+        )
       : { messages: [] as ContextMessage[], images: [] as ImageAttachment[], sources: [] as MessageSource[] };
     const contextMessages = ctx.messages;
     const contextImages = ctx.images;

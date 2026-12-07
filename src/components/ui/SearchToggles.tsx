@@ -1,4 +1,4 @@
-import { Globe, GraduationCap } from 'lucide-react';
+import { BookOpen, Globe, GraduationCap } from 'lucide-react';
 import { hasWhy } from '../../lib/why-bridge';
 import { useUiStore } from '../../lib/ui-store';
 import { useStore } from '../../store';
@@ -6,6 +6,7 @@ import RecallChip from './RecallChip';
 import { useModels } from '../../lib/use-models';
 import { directWithoutSearch } from '../../lib/direct-llm';
 import { IN_OBSIDIAN } from '../../lib/embedded';
+import { useVaultStore } from '../../lib/obsidian-vault';
 import { useT } from '../../i18n';
 
 // Per-ask search permissions, shown next to every input that asks. The two
@@ -41,6 +42,8 @@ export default function SearchToggles({ size = 16, nodeId }: { size?: number; no
   // streams die of the Workers CPU allowance.
   const selectedModel = useUiStore((s) => s.selectedModel);
   const noSearchLane = directWithoutSearch(selectedModel ?? undefined);
+  const vaultAuto = useVaultStore((s) => s.autoRetrieveBeforeAsk);
+  const setVaultAuto = useVaultStore((s) => s.setAutoRetrieveBeforeAsk);
 
   const cls = (on: boolean) =>
     noSearchLane
@@ -75,6 +78,21 @@ export default function SearchToggles({ size = 16, nodeId }: { size?: number; no
           data-scholar-toggle
         >
           <GraduationCap size={size} strokeWidth={1.75} />
+        </button>
+      )}
+      {IN_OBSIDIAN && (
+        <button
+          type="button"
+          onClick={() => setVaultAuto(!vaultAuto)}
+          title={t('vault.autoRetrieveHint')}
+          data-vault-auto-toggle
+          className={`transition-colors shrink-0 rounded-full w-8 h-8 flex items-center justify-center ${
+            vaultAuto
+              ? 'text-accent bg-accent/15 ring-1 ring-accent/40 hover:bg-accent/25'
+              : 'text-ink-muted opacity-50 hover:opacity-90 hover:bg-line'
+          }`}
+        >
+          <BookOpen size={size} strokeWidth={1.75} />
         </button>
       )}
       {recallAvailable && (

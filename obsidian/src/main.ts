@@ -1,16 +1,28 @@
-import { App, Notice, Plugin, PluginSettingTab, Setting } from 'obsidian';
+import { Notice, Plugin, TFile, type App } from 'obsidian';
 import { createHash, randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { BUNDLED_ASSETS } from 'virtual:thoughtdag-assets';
 import { startBridgeServer, type BridgeHandle } from './bridge-server';
+import { VaultKnowledgeModule } from './knowledge/module';
+import { ObsidianVaultHost } from './knowledge/obsidian-host';
+import {
+  DEFAULT_KNOWLEDGE_SETTINGS,
+  mergeKnowledgeSettings,
+  type BackendPreference,
+  type KnowledgeSettings,
+  type TierPreset,
+} from './knowledge/types';
+import { ThoughtDAGSettingTab, type SettingsHostPlugin } from './settings-tab';
 import { ThoughtDAGView, VIEW_TYPE_THOUGHTDAG, type BridgeRuntimeInfo, type ThoughtDAGHostPlugin } from './view';
 
 interface ThoughtDAGSettings {
   port: number | null;
+  knowledge: KnowledgeSettings;
 }
 
 const DEFAULT_SETTINGS: ThoughtDAGSettings = {
   port: null,
+  knowledge: mergeKnowledgeSettings(DEFAULT_KNOWLEDGE_SETTINGS),
 };
 
 const PORT_MIN = 41000;
@@ -47,76 +59,15 @@ async function allocateInitialPort(app: App): Promise<number> {
   throw new Error(`No available loopback port in ${PORT_MIN}-${PORT_MAX}`);
 }
 
-class ThoughtDAGSettingTab extends PluginSettingTab {
-  private plugin: ThoughtDAGPlugin;
-  private draftPort = '';
-
-  constructor(app: App, plugin: ThoughtDAGPlugin) {
-    super(app, plugin);
-    this.plugin = plugin;
-  }
-
-  display(): void {
-    const { containerEl } = this;
-    containerEl.empty();
-
-    const currentPort = this.plugin.settings.port;
-    this.draftPort = currentPort ? String(currentPort) : '';
-    const info = this.plugin.getBridgeInfo();
-    const error = this.plugin.getBridgeError();
-
-    new Setting(containerEl)
-      .setName('Local bridge status')
-      .setDesc(
-        info
-          ? `Serving ThoughtDAG on ${info.url}`
-          : error
-            ? `Failed to bind port ${currentPort ?? '(unset)'}: ${error}`
-            : 'Bridge not running',
-      );
-
-    new Setting(containerEl)
-      .setName('Fixed bridge port')
-      .setDesc(
-        'Each vault keeps its own fixed loopback port so its canvases and provider keys stay isolated in IndexedDB. ' +
-        'Export a .thoughtdag.json backup before changing this port, because IndexedDB storage is scoped to the port.',
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder('41000-48999')
-          .setValue(this.draftPort)
-          .onChange((value) => {
-            this.draftPort = value.trim();
-          }),
-      )
-      .addButton((btn) =>
-        btn
-          .setButtonText('Save & restart')
-          .setCta()
-          .onClick(async () => {
-            const parsed = Number(this.draftPort);
-            if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
-              new Notice('Enter a valid TCP port between 1024 and 65535.');
-              return;
-            }
-            if (parsed === this.plugin.settings.port && this.plugin.getBridgeInfo()) {
-              new Notice(`ThoughtDAG bridge is already running on port ${parsed}.`);
-              return;
-            }
-            this.plugin.settings.port = parsed;
-            await this.plugin.saveSettings();
-            await this.plugin.restartBridge();
-            this.display();
-          }),
-      );
-  }
-}
-
-export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPlugin {
-  settings: ThoughtDAGSettings = { ...DEFAULT_SETTINGS };
+export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPlugin, SettingsHostPlugin {
+  settings: ThoughtDAGSettings = {
+    port: DEFAULT_SETTINGS.port,
+    knowledge: mergeKnowledgeSettings(DEFAULT_KNOWLEDGE_SETTINGS),
+  };
   private sessionToken = '';
   private bridge: BridgeHandle | null = null;
   private bridgeError: string | null = null;
+  private knowledge: VaultKnowledgeModule | null = null;
 
   async onload(): Promise<void> {
     this.sessionToken = randomBytes(32).toString('hex');
@@ -125,6 +76,35 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     if (typeof this.settings.port !== 'number' || !Number.isInteger(this.settings.port)) {
       this.settings.port = await allocateInitialPort(this.app);
       await this.saveSettings();
+    }
+
+    const host = new ObsidianVaultHost(this.app, this.manifest?.id || 'thoughtdag');
+    this.knowledge = new VaultKnowledgeModule(host, this.settings.knowledge);
+    void this.knowledge.initialize().catch(() => {
+      /* background index warm-up failures stay non-fatal */
+    });
+
+    if (typeof this.app.vault?.on === 'function' && typeof this.registerEvent === 'function') {
+      this.registerEvent(
+        this.app.vault.on('create', (file) => {
+          if (file instanceof TFile) void this.knowledge?.onFileCreatedOrModified(file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on('modify', (file) => {
+          if (file instanceof TFile) void this.knowledge?.onFileCreatedOrModified(file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on('delete', (file) => {
+          if (file instanceof TFile) this.knowledge?.onFileDeleted(file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on('rename', (file, oldPath) => {
+          if (file instanceof TFile) void this.knowledge?.onFileRenamed(oldPath, file.path);
+        }),
+      );
     }
 
     await this.startBridge(this.settings.port);
@@ -147,10 +127,12 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
   }
 
   onunload(): void {
-    // Synchronously abort in-flight upstream fetches and release the loopback socket.
+    // Synchronously abort in-flight upstream fetches, flush index cache, and release loopback socket.
     this.bridge?.stop();
     this.bridge = null;
     this.sessionToken = '';
+    this.knowledge?.dispose();
+    this.knowledge = null;
   }
 
   getBridgeInfo(): BridgeRuntimeInfo | null {
@@ -167,10 +149,38 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     return this.bridgeError;
   }
 
+  getKnowledge(): VaultKnowledgeModule | null {
+    return this.knowledge;
+  }
+
+  async syncVaultPrefs(prefs: { tierPreset?: TierPreset; backendPreference?: BackendPreference }): Promise<void> {
+    const patch: Partial<KnowledgeSettings> = {};
+    if (prefs.tierPreset) patch.tierPreset = prefs.tierPreset;
+    if (prefs.backendPreference) patch.backendPreference = prefs.backendPreference;
+    if (Object.keys(patch).length === 0) return;
+
+    this.settings.knowledge = mergeKnowledgeSettings({
+      ...this.settings.knowledge,
+      ...patch,
+    });
+    this.knowledge?.updateSettings(patch);
+    await this.saveSettings();
+    this.notifyViewsVaultChanged();
+  }
+
+  notifyViewsVaultChanged(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_THOUGHTDAG)) {
+      if (leaf.view instanceof ThoughtDAGView) {
+        leaf.view.notifyVaultStatusChanged();
+      }
+    }
+  }
+
   async loadSettings(): Promise<void> {
     const raw = (await this.loadData()) as Partial<ThoughtDAGSettings> | null;
     this.settings = {
       port: typeof raw?.port === 'number' && Number.isInteger(raw.port) ? raw.port : null,
+      knowledge: mergeKnowledgeSettings(raw?.knowledge),
     };
   }
 
@@ -205,14 +215,16 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
         port,
         sessionToken: this.sessionToken,
         assets: BUNDLED_ASSETS,
+        knowledge: this.knowledge ?? undefined,
       });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      const msg = code === 'EADDRINUSE'
-        ? `Port ${port} is already in use. Free port ${port} or change it in ThoughtDAG settings (export .thoughtdag.json first).`
-        : err instanceof Error
-          ? err.message
-          : String(err);
+      const msg =
+        code === 'EADDRINUSE'
+          ? `Port ${port} is already in use. Free port ${port} or change it in ThoughtDAG settings (export .thoughtdag.json first).`
+          : err instanceof Error
+            ? err.message
+            : String(err);
       this.bridgeError = msg;
       new Notice(`ThoughtDAG: ${msg}`, 8000);
     }
@@ -227,5 +239,15 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     const leaf = this.app.workspace.getLeaf('tab');
     await leaf.setViewState({ type: VIEW_TYPE_THOUGHTDAG, active: true });
     await this.app.workspace.revealLeaf(leaf);
+  }
+
+  async openCanvasApiKeys(): Promise<void> {
+    await this.activateView();
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_THOUGHTDAG);
+    for (const leaf of leaves) {
+      if (leaf.view instanceof ThoughtDAGView) {
+        leaf.view.requestOpenApiKeys();
+      }
+    }
   }
 }

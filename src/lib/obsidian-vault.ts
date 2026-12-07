@@ -1,0 +1,693 @@
+import { create } from 'zustand';
+import type { ThoughtEdge, ThoughtNode } from '../types';
+import { IN_OBSIDIAN, IN_OBSIDIAN_FRAME, isAllowedObsidianOrigin } from './embedded';
+import { buildContentNode } from './content';
+import { formatObsidianNote } from './obsidian-bridge';
+import { walkUpAncestors } from './graph';
+import { COLORS } from './constants';
+import { countTokens } from '../utils';
+import { toast } from './ui-store';
+import { useStore } from '../store';
+import { t, fmt } from '../i18n';
+
+export type VaultSourceTier = 'L1' | 'L2' | 'L3' | 'unverified' | 'ignore';
+export type VaultTierPreset = 'l1-only' | 'l1-l2' | 'all' | 'custom';
+export type VaultBackendPref = 'auto' | 'builtin' | 'yolo';
+export type VaultActiveBackend = 'builtin-bm25' | 'builtin-hybrid' | 'yolo-hybrid';
+export type VaultNeighborRelation = 'outlink' | 'backlink' | 'both' | 'semantic';
+
+export interface VaultStatus {
+  vaultName: string;
+  mounted: boolean;
+  activeBackend: VaultActiveBackend;
+  tierPreset: VaultTierPreset;
+  backendPreference: VaultBackendPref;
+  indexedCount: number;
+  vectorIndexedCount: number;
+  cacheBytes: number;
+  policyLoaded: boolean;
+  policySourcePath: string | null;
+  yoloDetected: {
+    present: boolean;
+    version?: string;
+    kbList?: Array<{ id: string; name: string; model?: string }>;
+  };
+  yoloEnabled: boolean;
+  yoloKbId: string;
+  degradedReason: string | null;
+  defaultWriteFolder: string;
+  folders: string[];
+}
+
+export interface VaultSearchHit {
+  path: string;
+  title: string;
+  lineRange: [number, number];
+  snippet: string;
+  score: number;
+  sourceTier: VaultSourceTier;
+  authorship: string;
+  mtime: number;
+  backend: 'bm25' | 'vector' | 'yolo' | 'hybrid';
+  tags: string[];
+}
+
+export interface VaultNeighborHit {
+  path: string;
+  title: string;
+  relation: VaultNeighborRelation;
+  sourceTier: VaultSourceTier;
+  authorship: string;
+  snippet: string;
+  score: number;
+  mtime: number;
+  lineRange: [number, number];
+}
+
+export interface VaultNoteResponse {
+  path: string;
+  title: string;
+  content: string;
+  cleanMarkdown: string;
+  mtime: number;
+  sourceTier: VaultSourceTier;
+  authorship: string;
+  truncated: boolean;
+  tags: string[];
+}
+
+export interface SaveVaultNotePayload {
+  folder: string;
+  fileName: string;
+  content: string;
+  sourcePaths: string[];
+  mode: 'create-new' | 'append-existing';
+  targetPath?: string;
+}
+
+export type SaveVaultNoteOutcome =
+  | { ok: true; path: string; mtime: number; mode: 'create-new' | 'append-existing' }
+  | { ok: false; status: number; error: string };
+
+async function vaultGet<T>(path: string): Promise<T> {
+  const res = await fetch(path, { method: 'GET' });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as { error?: string };
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function vaultPost<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as { error?: string };
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export function fetchVaultStatus(): Promise<VaultStatus> {
+  return vaultGet<VaultStatus>('/api/vault/status');
+}
+
+function syncRuntimeBackendState(activeBackend: VaultActiveBackend, degradedReason: string | null): void {
+  const cur = useVaultStore.getState().status;
+  if (!cur) return;
+  if (cur.activeBackend === activeBackend && cur.degradedReason === degradedReason) return;
+  useVaultStore.setState((s) =>
+    s.status ? { status: { ...s.status, activeBackend, degradedReason } } : s,
+  );
+}
+
+export async function searchVaultNotes(req: {
+  query: string;
+  mode?: 'lexical' | 'hybrid' | 'semantic';
+  tierPreset?: VaultTierPreset;
+  folders?: string[];
+  tags?: string[];
+  excludePaths?: string[];
+  limit?: number;
+}): Promise<{ results: VaultSearchHit[]; activeBackend: VaultActiveBackend; degradedReason: string | null }> {
+  const res = await vaultPost<{ results: VaultSearchHit[]; activeBackend: VaultActiveBackend; degradedReason: string | null }>(
+    '/api/vault/search',
+    req,
+  );
+  syncRuntimeBackendState(res.activeBackend, res.degradedReason);
+  return res;
+}
+
+export async function fetchVaultNeighbors(req: {
+  path: string;
+  includeOutlinks?: boolean;
+  includeBacklinks?: boolean;
+  includeSemantic?: boolean;
+  tierPreset?: VaultTierPreset;
+  limit?: number;
+}): Promise<{ path: string; neighbors: VaultNeighborHit[]; activeBackend: VaultActiveBackend; degradedReason: string | null }> {
+  const res = await vaultPost<{ path: string; neighbors: VaultNeighborHit[]; activeBackend: VaultActiveBackend; degradedReason: string | null }>(
+    '/api/vault/neighbors',
+    req,
+  );
+  syncRuntimeBackendState(res.activeBackend, res.degradedReason);
+  return res;
+}
+
+export function fetchVaultNote(notePath: string): Promise<VaultNoteResponse> {
+  return vaultGet<VaultNoteResponse>(`/api/vault/note?path=${encodeURIComponent(notePath)}`);
+}
+
+export function checkVaultMtimes(paths: string[]): Promise<Record<string, { exists: boolean; mtime: number }>> {
+  return vaultPost('/api/vault/mtime-check', { paths });
+}
+
+export function openVaultNote(notePath: string, line?: number): Promise<{ ok: true; path: string }> {
+  return vaultPost('/api/vault/open', { path: notePath, ...(typeof line === 'number' ? { line } : {}) });
+}
+
+export async function saveVaultNote(payload: SaveVaultNotePayload): Promise<SaveVaultNoteOutcome> {
+  const res = await fetch('/api/vault/save-note', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    path?: string;
+    mtime?: number;
+    mode?: 'create-new' | 'append-existing';
+    error?: string;
+  };
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: data.error || `HTTP ${res.status}` };
+  }
+  return {
+    ok: true,
+    path: String(data.path ?? ''),
+    mtime: Number(data.mtime ?? Date.now()),
+    mode: data.mode ?? payload.mode,
+  };
+}
+
+export function reindexVault(opts: { full?: boolean; importPolicy?: boolean }): Promise<VaultStatus> {
+  return vaultPost<VaultStatus>('/api/vault/reindex', opts);
+}
+
+export function postVaultPrefsToHost(prefs: { tierPreset?: VaultTierPreset; backendPreference?: VaultBackendPref }): void {
+  if (!IN_OBSIDIAN_FRAME || typeof window === 'undefined') return;
+  const ancestorOrigin = (window.location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins?.[0];
+  const targetOrigin = ancestorOrigin && isAllowedObsidianOrigin(ancestorOrigin)
+    ? ancestorOrigin
+    : 'app://obsidian.md';
+  window.parent.postMessage({ type: 'thoughtdag:vault-prefs', ...prefs }, targetOrigin);
+}
+
+interface VaultUiState {
+  status: VaultStatus | null;
+  loading: boolean;
+  tierPreset: VaultTierPreset;
+  backendPreference: VaultBackendPref;
+  autoRetrieveBeforeAsk: boolean;
+  staleByPath: Record<string, { exists: boolean; mtime: number }>;
+  quickSearchOpen: boolean;
+  expandTargetNodeId: string | null;
+  saveBackNodeIds: string[] | null;
+  evidenceTarget: { anchorNodeId?: string; initialQuery?: string } | null;
+  locateNode: ((nodeId: string) => void) | null;
+  setLocateNode: (fn: ((nodeId: string) => void) | null) => void;
+  setQuickSearchOpen: (open: boolean) => void;
+  setExpandTargetNodeId: (nodeId: string | null) => void;
+  setSaveBackNodeIds: (nodeIds: string[] | null) => void;
+  setEvidenceTarget: (target: { anchorNodeId?: string; initialQuery?: string } | null) => void;
+  setAutoRetrieveBeforeAsk: (on: boolean) => void;
+  refreshStatus: () => Promise<VaultStatus | null>;
+  setTierPreset: (preset: VaultTierPreset) => void;
+  setBackendPreference: (pref: VaultBackendPref) => void;
+  checkCanvasMtimes: () => Promise<void>;
+  triggerReindex: (full?: boolean) => Promise<void>;
+}
+
+const AUTO_RETRIEVE_KEY = 'thoughtdag.vaultAutoRetrieve';
+
+export const useVaultStore = create<VaultUiState>((set, get) => ({
+  status: null,
+  loading: false,
+  tierPreset: 'l1-only',
+  backendPreference: 'auto',
+  autoRetrieveBeforeAsk: (() => {
+    try {
+      return localStorage.getItem(AUTO_RETRIEVE_KEY) === 'on';
+    } catch {
+      return false;
+    }
+  })(),
+  staleByPath: {},
+  quickSearchOpen: false,
+  expandTargetNodeId: null,
+  saveBackNodeIds: null,
+  evidenceTarget: null,
+  locateNode: null,
+
+  setLocateNode: (fn) => set({ locateNode: fn }),
+  setQuickSearchOpen: (open) => set({ quickSearchOpen: open }),
+  setExpandTargetNodeId: (nodeId) => set({ expandTargetNodeId: nodeId }),
+  setSaveBackNodeIds: (nodeIds) => set({ saveBackNodeIds: nodeIds }),
+  setEvidenceTarget: (target) => set({ evidenceTarget: target }),
+
+  setAutoRetrieveBeforeAsk: (on) => {
+    try {
+      localStorage.setItem(AUTO_RETRIEVE_KEY, on ? 'on' : 'off');
+    } catch {
+      /* ignore */
+    }
+    set({ autoRetrieveBeforeAsk: on });
+  },
+
+  refreshStatus: async () => {
+    if (!IN_OBSIDIAN) return null;
+    set({ loading: true });
+    try {
+      const status = await fetchVaultStatus();
+      set({
+        status,
+        loading: false,
+        tierPreset: status.tierPreset,
+        backendPreference: status.backendPreference,
+      });
+      return status;
+    } catch {
+      set({ loading: false });
+      return null;
+    }
+  },
+
+  setTierPreset: (preset) => {
+    set((s) => ({
+      tierPreset: preset,
+      status: s.status ? { ...s.status, tierPreset: preset } : s.status,
+    }));
+    postVaultPrefsToHost({ tierPreset: preset });
+  },
+
+  setBackendPreference: (pref) => {
+    set((s) => ({
+      backendPreference: pref,
+      status: s.status ? { ...s.status, backendPreference: pref } : s.status,
+    }));
+    postVaultPrefsToHost({ backendPreference: pref });
+  },
+
+  checkCanvasMtimes: async () => {
+    if (!IN_OBSIDIAN) return;
+    const nodes = useStore.getState().nodes;
+    const paths = Array.from(
+      new Set(
+        nodes
+          .map((n) => n.data.vaultSource?.path)
+          .filter((p): p is string => typeof p === 'string' && p.length > 0),
+      ),
+    );
+    if (paths.length === 0) {
+      if (Object.keys(get().staleByPath).length > 0) set({ staleByPath: {} });
+      return;
+    }
+    try {
+      const mtimes = await checkVaultMtimes(paths);
+      const nextStale: Record<string, { exists: boolean; mtime: number }> = {};
+      for (const n of nodes) {
+        const vs = n.data.vaultSource;
+        if (!vs?.path) continue;
+        const live = mtimes[vs.path];
+        if (!live) continue;
+        if (!live.exists || live.mtime > vs.mtime) {
+          nextStale[vs.path] = live;
+        }
+      }
+      set({ staleByPath: nextStale });
+    } catch {
+      /* transient poll errors stay silent */
+    }
+  },
+
+  triggerReindex: async (full = false) => {
+    if (!IN_OBSIDIAN) return;
+    set({ loading: true });
+    try {
+      const status = await reindexVault({ full });
+      set({
+        status,
+        loading: false,
+        tierPreset: status.tierPreset,
+        backendPreference: status.backendPreference,
+      });
+      toast('success', fmt(t('vault.syncDone'), { n: status.indexedCount }));
+    } catch (err) {
+      set({ loading: false });
+      toast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+}));
+
+export function tierBadgeClasses(tier: VaultSourceTier): { badgeCls: string; labelKey: Parameters<typeof t>[0] } {
+  switch (tier) {
+    case 'L1':
+      return { badgeCls: 'bg-green-500/15 text-green-700 border-green-500/30', labelKey: 'vault.tier.L1' };
+    case 'L2':
+      return { badgeCls: 'bg-blue-500/15 text-blue-700 border-blue-500/30', labelKey: 'vault.tier.L2' };
+    case 'L3':
+      return { badgeCls: 'bg-amber-500/15 text-amber-700 border-amber-500/30', labelKey: 'vault.tier.L3' };
+    case 'unverified':
+      return { badgeCls: 'bg-wash text-ink-muted border-line', labelKey: 'vault.tier.unverified' };
+    case 'ignore':
+      return { badgeCls: 'bg-red-500/10 text-red-600 border-red-500/20', labelKey: 'vault.tier.ignore' };
+  }
+}
+
+function findNonOverlappingPos(
+  anchor: { x: number; y: number },
+  nodes: ThoughtNode[],
+  offsets: Array<{ dx: number; dy: number }>,
+): { x: number; y: number } {
+  const CARD_W = 420;
+  const CARD_H = 300;
+  const overlaps = (x: number, y: number) =>
+    nodes.some((n) => {
+      const nw = n.measured?.width ?? n.width ?? 440;
+      const nh = n.measured?.height ?? n.height ?? 280;
+      return x < n.position.x + nw + 24 && x + CARD_W + 24 > n.position.x && y < n.position.y + nh + 24 && y + CARD_H + 24 > n.position.y;
+    });
+
+  for (const off of offsets) {
+    const cx = anchor.x + off.dx;
+    const cy = anchor.y + off.dy;
+    if (!overlaps(cx, cy)) return { x: cx, y: cy };
+  }
+  const fallbackIdx = offsets.length;
+  return { x: anchor.x + 480, y: anchor.y + fallbackIdx * 240 };
+}
+
+export function findCanvasNodeByVaultPath(notePath: string): ThoughtNode | undefined {
+  return useStore.getState().nodes.find((n) => n.data.stepKind === 'note' && n.data.vaultSource?.path === notePath);
+}
+
+/**
+ * Create a vault-backed material card or reuse an existing card with the same path.
+ */
+export function upsertVaultNoteCard(
+  note: {
+    path: string;
+    title: string;
+    cleanMarkdown: string;
+    mtime: number;
+    startLine?: number;
+    endLine?: number;
+    sourceTier: VaultSourceTier;
+    authorship?: string;
+  },
+  pos: { x: number; y: number },
+  opts?: { reuseExisting?: boolean },
+): { nodeId: string; reused: boolean } {
+  if (opts?.reuseExisting !== false) {
+    const existing = findCanvasNodeByVaultPath(note.path);
+    if (existing) {
+      return { nodeId: existing.id, reused: true };
+    }
+  }
+
+  const { markdown } = formatObsidianNote(note.title, note.path, note.cleanMarkdown);
+  const baseNode = buildContentNode('note', pos, { question: markdown });
+  baseNode.data.vaultSource = {
+    path: note.path,
+    title: note.title,
+    mtime: note.mtime,
+    ...(note.startLine ? { startLine: note.startLine } : {}),
+    ...(note.endLine ? { endLine: note.endLine } : {}),
+    sourceTier: note.sourceTier,
+    authorship: note.authorship,
+    syncedAt: new Date().toISOString(),
+  };
+
+  const st = useStore.getState();
+  st.pushHistory();
+  st.setNodes([...st.nodes, baseNode]);
+  st.pushHistory();
+  return { nodeId: baseNode.id, reused: false };
+}
+
+/**
+ * Refresh an existing vault material card in-place without disturbing any edges or downstream nodes.
+ */
+export async function refreshVaultNoteCard(nodeId: string): Promise<boolean> {
+  const st = useStore.getState();
+  const target = st.nodes.find((n) => n.id === nodeId);
+  const vaultPath = target?.data.vaultSource?.path;
+  if (!target || !vaultPath) return false;
+
+  const fresh = await fetchVaultNote(vaultPath);
+  const { markdown } = formatObsidianNote(fresh.title, fresh.path, fresh.cleanMarkdown);
+
+  st.pushHistory();
+  useStore.setState((s) => ({
+    nodes: s.nodes.map((n) =>
+      n.id === nodeId
+        ? {
+            ...n,
+            data: {
+              ...n.data,
+              question: markdown,
+              tokenCount: countTokens(markdown),
+              vaultSource: {
+                ...(n.data.vaultSource ?? { path: fresh.path, title: fresh.title, mtime: fresh.mtime, sourceTier: fresh.sourceTier, syncedAt: '' }),
+                path: fresh.path,
+                title: fresh.title,
+                mtime: fresh.mtime,
+                sourceTier: fresh.sourceTier,
+                authorship: fresh.authorship,
+                syncedAt: new Date().toISOString(),
+              },
+            },
+          }
+        : n,
+    ),
+  }));
+  st.pushHistory();
+  useStore.getState().recomputeStaleness();
+
+  useVaultStore.setState((s) => {
+    const next = { ...s.staleByPath };
+    delete next[vaultPath];
+    return { staleByPath: next };
+  });
+
+  toast('success', fmt(t('vault.refreshDone'), { path: fresh.path }));
+  return true;
+}
+
+const FAN_OFFSETS: Array<{ dx: number; dy: number }> = [
+  { dx: 480, dy: -220 },
+  { dx: 480, dy: 80 },
+  { dx: 480, dy: 380 },
+  { dx: -480, dy: -220 },
+  { dx: -480, dy: 80 },
+  { dx: -480, dy: 380 },
+  { dx: 0, dy: 360 },
+  { dx: 0, dy: -360 },
+  { dx: 920, dy: -140 },
+  { dx: 920, dy: 220 },
+];
+
+/**
+ * Play 1 (Graph Expand): expand outlinks, backlinks, and semantic neighbors around a vault card,
+ * reusing existing canvas cards for the same note path and drawing labeled relation edges.
+ */
+export async function expandVaultNeighborsOnCanvas(
+  sourceNodeId: string,
+  neighbors: VaultNeighborHit[],
+): Promise<{ added: number; reused: number; edgesAdded: number }> {
+  const sourceNode = useStore.getState().nodes.find((n) => n.id === sourceNodeId);
+  if (!sourceNode || neighbors.length === 0) return { added: 0, reused: 0, edgesAdded: 0 };
+
+  let added = 0;
+  let reused = 0;
+  let edgesAdded = 0;
+
+  for (let i = 0; i < neighbors.length; i++) {
+    const nb = neighbors[i];
+    const currentNodes = useStore.getState().nodes;
+    let targetNodeId: string;
+    const existing = findCanvasNodeByVaultPath(nb.path);
+
+    if (existing) {
+      targetNodeId = existing.id;
+      reused++;
+    } else {
+      const note = await fetchVaultNote(nb.path).catch(() => null);
+      const pos = findNonOverlappingPos(
+        sourceNode.position,
+        currentNodes,
+        [...FAN_OFFSETS.slice(i), ...FAN_OFFSETS, { dx: 480 + i * 60, dy: i * 320 }],
+      );
+      const res = upsertVaultNoteCard(
+        {
+          path: nb.path,
+          title: note?.title ?? nb.title,
+          cleanMarkdown: note?.cleanMarkdown ?? nb.snippet,
+          mtime: note?.mtime ?? nb.mtime,
+          startLine: nb.lineRange[0],
+          endLine: nb.lineRange[1],
+          sourceTier: note?.sourceTier ?? nb.sourceTier,
+          authorship: note?.authorship ?? nb.authorship,
+        },
+        pos,
+        { reuseExisting: true },
+      );
+      targetNodeId = res.nodeId;
+      if (res.reused) reused++;
+      else added++;
+    }
+
+    const fromId = nb.relation === 'backlink' ? targetNodeId : sourceNodeId;
+    const toId = nb.relation === 'backlink' ? sourceNodeId : targetNodeId;
+    const existingEdges = useStore.getState().edges;
+    const dup = existingEdges.some(
+      (e) =>
+        ((e.source === fromId && e.target === toId) || (nb.relation === 'both' && e.source === toId && e.target === fromId)) &&
+        e.data?.vaultRelation === nb.relation,
+    );
+
+    if (!dup && fromId !== toId) {
+      const color = nb.relation === 'semantic' ? COLORS.warm : COLORS.accent;
+      const newEdge: ThoughtEdge = {
+        id: `vault-rel-${nb.relation}-${fromId}-${toId}`,
+        source: fromId,
+        target: toId,
+        sourceHandle: 'branch',
+        targetHandle: 'vault-in',
+        type: 'smoothstep',
+        style: { stroke: color, strokeDasharray: nb.relation === 'semantic' ? '5 5' : '7 4', strokeWidth: 2 },
+        animated: false,
+        markerEnd: { type: 'arrowclosed' as const, color, width: 16, height: 16 },
+        ...(nb.relation === 'both' ? { markerStart: { type: 'arrowclosed' as const, color, width: 16, height: 16 } } : {}),
+        data: {
+          isCrossLink: true,
+          vaultRelation: nb.relation,
+          createdAt: new Date().toISOString(),
+        },
+      };
+      useStore.getState().setEdges([...useStore.getState().edges, newEdge]);
+      edgesAdded++;
+    }
+  }
+
+  toast('success', fmt(t('vault.expandDone'), { added, reused, edges: edgesAdded }));
+  return { added, reused, edgesAdded };
+}
+
+/**
+ * Play 3 (Evidence Retrieval): place selected hits beside an anchor node (or canvas center)
+ * and optionally wire them to the anchor Q&A node.
+ */
+export async function placeEvidenceCardsOnCanvas(
+  hits: VaultSearchHit[],
+  anchorNodeId?: string,
+  wireToAnchor = true,
+): Promise<string[]> {
+  if (hits.length === 0) return [];
+  const state = useStore.getState();
+  const anchor = anchorNodeId ? state.nodes.find((n) => n.id === anchorNodeId) : undefined;
+  const basePos = anchor?.position ?? { x: 160, y: 120 };
+  const placedIds: string[] = [];
+
+  for (let i = 0; i < hits.length; i++) {
+    const hit = hits[i];
+    let cardId: string;
+    const existing = findCanvasNodeByVaultPath(hit.path);
+    if (existing) {
+      cardId = existing.id;
+    } else {
+      const note = await fetchVaultNote(hit.path).catch(() => null);
+      const pos = findNonOverlappingPos(
+        basePos,
+        useStore.getState().nodes,
+        [
+          { dx: -480, dy: i * 300 },
+          { dx: 560, dy: i * 300 },
+          { dx: -480, dy: -320 },
+          { dx: 560, dy: -320 },
+        ],
+      );
+      const res = upsertVaultNoteCard(
+        {
+          path: hit.path,
+          title: note?.title ?? hit.title,
+          cleanMarkdown: note?.cleanMarkdown ?? hit.snippet,
+          mtime: note?.mtime ?? hit.mtime,
+          startLine: hit.lineRange[0],
+          endLine: hit.lineRange[1],
+          sourceTier: note?.sourceTier ?? hit.sourceTier,
+          authorship: note?.authorship ?? hit.authorship,
+        },
+        pos,
+        { reuseExisting: true },
+      );
+      cardId = res.nodeId;
+    }
+    placedIds.push(cardId);
+
+    if (wireToAnchor && anchor && !['note', 'file', 'link', 'frame'].includes(anchor.data.stepKind ?? '')) {
+      const alreadyWired = useStore.getState().edges.some((e) => e.source === cardId && e.target === anchor.id && !e.data?.vaultRelation);
+      if (!alreadyWired && cardId !== anchor.id) {
+        useStore.getState().addCrossLink(cardId, anchor.id);
+      }
+    }
+  }
+
+  return placedIds;
+}
+
+/**
+ * Optional Play 3 auto-retrieve: fetch top matching notes under current preset, place/reuse cards,
+ * and wire them visibly into the question node before building prompt context.
+ */
+export async function autoRetrieveVaultCardsForQuestion(
+  questionNodeId: string,
+  questionText: string,
+): Promise<number> {
+  if (!IN_OBSIDIAN || !questionText.trim()) return 0;
+  try {
+    const preset = useVaultStore.getState().tierPreset;
+    const res = await searchVaultNotes({
+      query: questionText.trim(),
+      mode: 'hybrid',
+      tierPreset: preset,
+      limit: 3,
+    });
+    if (res.results.length === 0) return 0;
+    const placed = await placeEvidenceCardsOnCanvas(res.results, questionNodeId, true);
+    return placed.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Collect unique upstream vault note paths feeding a set of selected/target nodes for Play 2 wikilinks.
+ */
+export function collectUpstreamVaultPaths(nodeIds: string[]): string[] {
+  const { nodes, edges } = useStore.getState();
+  const { ordered } = walkUpAncestors(
+    nodeIds,
+    nodes,
+    edges.filter((e) => !e.data?.vaultRelation),
+  );
+  const paths = new Set<string>();
+  for (const n of ordered) {
+    const p = n.data.vaultSource?.path;
+    if (p) paths.add(p);
+  }
+  return [...paths];
+}

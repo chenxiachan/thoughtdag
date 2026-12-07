@@ -16,7 +16,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import 'highlight.js/styles/github.css';
-import { ArrowRight, BookOpen, Bot, Brain, CircleHelp, Download, Drama, Eye, FileText, FolderSync, Frame, GitBranch, Hand, Highlighter, History as HistoryIcon, ImageDown, KeyRound, LayoutGrid, ListRestart, Loader2, MessageCircleQuestion, Minimize2, MoreHorizontal, Paperclip, Redo2, Rewind, Scissors, Search, Share2, SquareTerminal, Star, Stethoscope, StickyNote, Trash2, Undo2, Workflow, X } from 'lucide-react';
+import { ArrowRight, BookOpen, Bot, Brain, CircleHelp, Compass, Download, Drama, Eye, FileText, FolderSync, Frame, GitBranch, Hand, Highlighter, History as HistoryIcon, ImageDown, KeyRound, LayoutGrid, ListRestart, Loader2, MessageCircleQuestion, Minimize2, MoreHorizontal, Paperclip, Redo2, Rewind, Scissors, Search, Share2, SquareTerminal, Star, Stethoscope, StickyNote, Trash2, Undo2, Workflow, X } from 'lucide-react';
 import './index.css';
 import ThoughtNode from './components/ThoughtNode';
 import ParadigmNode from './components/ParadigmNode';
@@ -62,6 +62,12 @@ import { consumeOpenRouterCallback, handMintedKeyToModal, startOpenRouterOAuth }
 import { bootDesktopUpdateUI } from './lib/desktop-update-ui';
 import { IN_OBSIDIAN } from './lib/embedded';
 import { installObsidianBridge } from './lib/obsidian-bridge';
+import { useVaultStore } from './lib/obsidian-vault';
+import VaultBadge from './components/obsidian/VaultBadge';
+import VaultQuickSearchModal from './components/obsidian/VaultQuickSearchModal';
+import VaultExpandModal from './components/obsidian/VaultExpandModal';
+import VaultSaveBackModal from './components/obsidian/VaultSaveBackModal';
+import VaultEvidenceDrawer from './components/obsidian/VaultEvidenceDrawer';
 import { confirmDialog, toast, useUiStore } from './lib/ui-store';
 import ConfirmDialog from './components/ui/ConfirmDialog';
 import Toaster from './components/ui/Toaster';
@@ -519,6 +525,31 @@ function Canvas() {
 
   useEffect(() => installObsidianBridge(flowPosAt), [flowPosAt]);
 
+  useEffect(() => {
+    if (!IN_OBSIDIAN || isViewerMode) return;
+    useVaultStore.getState().setLocateNode((nid) => {
+      const target = useStore.getState().nodes.find((x) => x.id === nid);
+      if (target) {
+        setSelectedNodeId(nid);
+        centerNode(target, { zoom: 1 });
+      }
+    });
+    void useVaultStore.getState().refreshStatus();
+    void useVaultStore.getState().checkCanvasMtimes();
+    const onFocus = () => {
+      void useVaultStore.getState().checkCanvasMtimes();
+    };
+    window.addEventListener('focus', onFocus);
+    const poll = window.setInterval(() => {
+      void useVaultStore.getState().checkCanvasMtimes();
+    }, 15_000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(poll);
+      useVaultStore.getState().setLocateNode(null);
+    };
+  }, [centerNode, setSelectedNodeId]);
+
   const instantiate = useCallback(async () => {
     const st = useStore.getState();
     if (st.nodes.length === 0) return;
@@ -733,12 +764,29 @@ function Canvas() {
   const multiSelected = selectedNodeIds.length > 1;
   const batchDelete = useStore((s) => s.batchDelete);
 
+  const lastBracketAt = useRef(0);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // While the confirm dialog is open it owns the keyboard
       if (useUiStore.getState().confirmRequest) return;
       // Viewer: only Cmd+F search survives; every mutating shortcut is inert
       if (isViewerMode && !((e.metaKey || e.ctrlKey) && e.key === 'f')) return;
+      // Double `[[` outside editable fields opens Obsidian vault note quick search
+      if (IN_OBSIDIAN && !isViewerMode && e.key === '[' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const inField = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+        if (!inField) {
+          const now = Date.now();
+          if (now - lastBracketAt.current <= 450) {
+            e.preventDefault();
+            lastBracketAt.current = 0;
+            useVaultStore.getState().setQuickSearchOpen(true);
+            return;
+          }
+          lastBracketAt.current = now;
+        }
+      }
       // Undo belongs to a text field while it has focus: the field takes back
       // its own typing, and the canvas steps once the edit is committed.
       // Redo answers to Shift+Cmd/Ctrl+Z (the key reads 'Z' with Shift held
@@ -1658,8 +1706,13 @@ function Canvas() {
           is open it slides left instead of hiding underneath. */}
       {!isViewerMode && (
       <div
-        className="absolute top-4 z-10 flex gap-1.5 items-center transition-[right] duration-200"
-        style={{ right: panelOpen ? livePanelWidth + PANEL_INSET + 12 : 16 }}
+        className="absolute top-4 z-10 flex flex-wrap justify-end gap-1.5 items-center transition-[right] duration-200"
+        style={{
+          right: panelOpen ? livePanelWidth + PANEL_INSET + 12 : 16,
+          maxWidth: panelOpen
+            ? `calc(100% - ${livePanelWidth + PANEL_INSET + 216}px)`
+            : 'calc(100% - 216px)',
+        }}
         data-top-toolbar
       >
         {isParadigm && (
@@ -1688,6 +1741,29 @@ function Canvas() {
         {!isParadigm && <WaitingPill />}
         {!isParadigm && <AgentCwdChip />}
         {!isParadigm && <AgentPermissionChip />}
+        {IN_OBSIDIAN && !isParadigm && (
+          <>
+            <VaultBadge />
+            <button
+              type="button"
+              onClick={() => useVaultStore.getState().setQuickSearchOpen(true)}
+              className="bg-card/90 backdrop-blur border border-line rounded-lg w-8 h-8 flex items-center justify-center shadow-sm hover:bg-wash transition-colors text-ink-faint hover:text-accent"
+              title={t('vault.insertNote')}
+              data-vault-quick-entry
+            >
+              <BookOpen size={15} strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              onClick={() => useVaultStore.getState().setEvidenceTarget({})}
+              className="bg-card/90 backdrop-blur border border-line rounded-lg w-8 h-8 flex items-center justify-center shadow-sm hover:bg-wash transition-colors text-ink-faint hover:text-accent"
+              title={t('vault.findEvidence')}
+              data-vault-evidence-entry
+            >
+              <Compass size={15} strokeWidth={1.75} />
+            </button>
+          </>
+        )}
         {!isParadigm && <ModelPicker />}
         {/* Landing convenience only: inside the canvas the picker's own
             empty state (Connect a model) is the door — no twin key icon. */}
@@ -2139,6 +2215,14 @@ function Canvas() {
           centerNode(n, { zoom: 1 });
         }
       }} />
+      {IN_OBSIDIAN && !isViewerMode && (
+        <>
+          <VaultQuickSearchModal getDropPosition={() => flowPosAt(lastMouse.current)} />
+          <VaultExpandModal />
+          <VaultSaveBackModal />
+          <VaultEvidenceDrawer />
+        </>
+      )}
     </div>
   );
 }
