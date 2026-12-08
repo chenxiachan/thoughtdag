@@ -671,11 +671,131 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
   private runtimeBusy = false;
   private activeDownloadCatalogId: string | null = null;
   private activeDownloadProgress: ModelDownloadProgress | null = null;
+  private renderEpoch = 0;
+  private pendingScrollRestore: {
+    epoch: number;
+    targets: Array<{ el: HTMLElement; scrollTop: number; scrollLeft: number }>;
+    cleanup: () => void;
+  } | null = null;
 
   constructor(app: App, plugin: SettingsHostPlugin) {
     // @ts-expect-error PluginSettingTab expects full Plugin at runtime; interface keeps test coupling slim.
     super(app, plugin);
     this.plugin = plugin;
+  }
+
+  private clearPendingScrollRestore(): void {
+    this.pendingScrollRestore?.cleanup();
+    this.pendingScrollRestore = null;
+  }
+
+  private captureScrollPositions(): Array<{ el: HTMLElement; scrollTop: number; scrollLeft: number }> {
+    const targets: Array<{ el: HTMLElement; scrollTop: number; scrollLeft: number }> = [];
+    const seen = new Set<HTMLElement>();
+    let cur: HTMLElement | null = this.containerEl ?? null;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const isTabContent = Boolean(cur.classList?.contains?.('vertical-tab-content'));
+      const scrollTop = typeof cur.scrollTop === 'number' ? cur.scrollTop : 0;
+      const scrollLeft = typeof cur.scrollLeft === 'number' ? cur.scrollLeft : 0;
+      if (cur === this.containerEl || isTabContent || scrollTop > 0 || scrollLeft > 0) {
+        targets.push({ el: cur, scrollTop, scrollLeft });
+      }
+      cur = cur.parentElement ?? null;
+    }
+    return targets;
+  }
+
+  private restoreScrollPositions(targets: Array<{ el: HTMLElement; scrollTop: number; scrollLeft: number }>): void {
+    for (const item of targets) {
+      item.el.scrollTop = item.scrollTop;
+      item.el.scrollLeft = item.scrollLeft;
+    }
+  }
+
+  private beginLocalScrollPreservation(): () => void {
+    const localScroll = !this.pendingScrollRestore ? this.captureScrollPositions() : null;
+    if (!localScroll) return () => {};
+    return () => {
+      this.restoreScrollPositions(localScroll);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          this.restoreScrollPositions(localScroll);
+        });
+      }
+    };
+  }
+
+  private runWithLocalScrollPreserved(fn: () => void): void {
+    const finishScroll = this.beginLocalScrollPreservation();
+    try {
+      fn();
+    } finally {
+      finishScroll();
+    }
+  }
+
+  private reapplyPendingScroll(epoch: number, finalize = false): void {
+    if (!this.pendingScrollRestore || this.pendingScrollRestore.epoch !== epoch) return;
+    const targets = this.pendingScrollRestore.targets;
+    this.restoreScrollPositions(targets);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (this.pendingScrollRestore?.epoch !== epoch) return;
+        this.restoreScrollPositions(targets);
+        if (finalize) this.clearPendingScrollRestore();
+      });
+    } else if (finalize) {
+      this.clearPendingScrollRestore();
+    }
+  }
+
+  rerenderPreservingScroll(): void {
+    this.clearPendingScrollRestore();
+    const targets = this.captureScrollPositions();
+    const nextEpoch = this.renderEpoch + 1;
+    const cancelOnUserScroll = () => {
+      if (this.pendingScrollRestore?.epoch === nextEpoch) {
+        this.clearPendingScrollRestore();
+      }
+    };
+    const detachListeners: Array<() => void> = [];
+    for (const item of targets) {
+      if (typeof item.el.addEventListener === 'function') {
+        item.el.addEventListener('wheel', cancelOnUserScroll, { once: true, passive: true });
+        item.el.addEventListener('touchstart', cancelOnUserScroll, { once: true, passive: true });
+        detachListeners.push(() => {
+          item.el.removeEventListener('wheel', cancelOnUserScroll);
+          item.el.removeEventListener('touchstart', cancelOnUserScroll);
+        });
+      }
+    }
+    this.pendingScrollRestore = {
+      epoch: nextEpoch,
+      targets,
+      cleanup: () => {
+        for (const detach of detachListeners) detach();
+      },
+    };
+
+    this.display();
+    this.restoreScrollPositions(targets);
+
+    const hasAsyncHydration = Boolean(
+      this.plugin.getKnowledge() ||
+        (this.plugin.getSearchRouter() && this.plugin.settings.search.agentReach.enabled),
+    );
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (this.pendingScrollRestore?.epoch !== nextEpoch) return;
+        this.restoreScrollPositions(targets);
+        if (!hasAsyncHydration) {
+          this.clearPendingScrollRestore();
+        }
+      });
+    } else if (!hasAsyncHydration) {
+      this.clearPendingScrollRestore();
+    }
   }
 
   private async persistSearch(next: SearchSettings): Promise<void> {
@@ -686,6 +806,10 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
   }
 
   display(): void {
+    const epoch = ++this.renderEpoch;
+    if (this.pendingScrollRestore && this.pendingScrollRestore.epoch !== epoch) {
+      this.clearPendingScrollRestore();
+    }
     const { containerEl } = this;
     containerEl.empty();
     const lang = detectObsidianLang();
@@ -696,30 +820,50 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     this.renderPolicySection(containerEl, L);
     const searchRefs = this.renderSearchSection(containerEl, lang, L);
 
+    const asyncTasks: Array<Promise<unknown>> = [];
     const km = this.plugin.getKnowledge();
     if (km) {
-      void km.getStatus().then((status) => {
-        if (!containerEl.isConnected) return;
-        this.hydrateKnowledgeWorkbench(status, workbenchRefs, lang, L);
-      });
-      void Promise.all([
-        km.getLocalModels({ rescan: false }),
-        km.getOnnxRuntimeStatus().catch(() => null),
-      ]).then(([snap, rtStatus]) => {
-        if (!containerEl.isConnected) return;
-        if (rtStatus) this.runtimeStatus = rtStatus;
-        this.renderLocalModelsPanel(workbenchRefs.localModelsEl, snap, lang, L);
-      });
+      asyncTasks.push(
+        km.getStatus().then((status) => {
+          if (!containerEl.isConnected) return;
+          this.hydrateKnowledgeWorkbench(status, workbenchRefs, lang, L);
+          this.reapplyPendingScroll(epoch);
+        }),
+      );
+      asyncTasks.push(
+        Promise.all([
+          km.getLocalModels({ rescan: false }),
+          km.getOnnxRuntimeStatus().catch(() => null),
+        ]).then(([snap, rtStatus]) => {
+          if (!containerEl.isConnected) return;
+          if (rtStatus) this.runtimeStatus = rtStatus;
+          this.renderLocalModelsPanel(workbenchRefs.localModelsEl, snap, lang, L);
+          this.reapplyPendingScroll(epoch);
+        }),
+      );
     }
 
     const searchRouter = this.plugin.getSearchRouter();
     if (searchRouter && this.plugin.settings.search.agentReach.enabled) {
-      void searchRouter.listAgentReachChannels(false).then((payload) => {
-        if (!containerEl.isConnected) return;
-        this.renderAgentReachStatus(searchRefs.agentReachStatusEl, payload, L);
-      });
+      asyncTasks.push(
+        searchRouter.listAgentReachChannels(false).then((payload) => {
+          if (!containerEl.isConnected) return;
+          this.renderAgentReachStatus(searchRefs.agentReachStatusEl, payload, L);
+          this.reapplyPendingScroll(epoch);
+        }),
+      );
     } else if (!this.plugin.settings.search.agentReach.enabled) {
       searchRefs.agentReachStatusEl.empty();
+    }
+
+    if (asyncTasks.length > 0) {
+      void Promise.allSettled(asyncTasks).finally(() => {
+        if (!containerEl.isConnected) {
+          if (this.pendingScrollRestore?.epoch === epoch) this.clearPendingScrollRestore();
+          return;
+        }
+        this.reapplyPendingScroll(epoch, true);
+      });
     }
   }
 
@@ -799,7 +943,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
             this.plugin.settings.port = parsed;
             await this.plugin.saveSettings();
             await this.plugin.restartBridge();
-            this.display();
+            this.rerenderPreservingScroll();
           }),
       );
   }
@@ -837,7 +981,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
           this.plugin.getKnowledge()?.updateSettings({ retrieval: nextRetrieval });
           await this.plugin.saveSettings();
           this.plugin.notifyViewsVaultChanged();
-          this.display();
+          this.rerenderPreservingScroll();
         });
       });
     autoRow.addButton((btn) => {
@@ -849,7 +993,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await km.reindex({ action: 'sync' });
         this.plugin.notifyViewsVaultChanged();
         new Notice(L.syncDoneNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     });
     autoRow.addButton((btn) => {
@@ -862,7 +1006,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await km.reindex({ action: 'rebuild' });
         this.plugin.notifyViewsVaultChanged();
         new Notice(L.rebuildDoneNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     });
     autoRow.addButton((btn) => {
@@ -874,7 +1018,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await km.reindex({ action: 'clear' });
         this.plugin.notifyViewsVaultChanged();
         new Notice(L.clearDoneNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     });
 
@@ -901,7 +1045,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         excludeFolders: '',
         writeWhitelistFolders: '',
       };
-      this.display();
+      this.rerenderPreservingScroll();
     });
 
     const presetRow = s2.createDiv({ cls: 'thoughtdag-preset-row' });
@@ -930,7 +1074,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.notifyViewsVaultChanged();
         new Notice(L.kbSavedNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     }
 
@@ -954,7 +1098,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
           this.plugin.getKnowledge()?.updateSettings({ backendPreference: pref });
           await this.plugin.saveSettings();
           this.plugin.notifyViewsVaultChanged();
-          this.display();
+          this.rerenderPreservingScroll();
         });
       });
 
@@ -971,7 +1115,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
           this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding, enabled: val } });
           await this.plugin.saveSettings();
           this.plugin.notifyViewsVaultChanged();
-          this.display();
+          this.rerenderPreservingScroll();
         });
       });
 
@@ -1151,6 +1295,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     L: Record<keyof typeof EN_LABELS, string>,
   ): void {
     const km = this.plugin.getKnowledge();
+    const finishLocalScroll = this.beginLocalScrollPreservation();
     hostEl.empty();
 
     const headRow = hostEl.createDiv({ cls: 'thoughtdag-kb-header-row' });
@@ -1259,7 +1404,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       await this.plugin.saveSettings();
       this.plugin.notifyViewsVaultChanged();
       new Notice(`${L.lmSelectedNotice} ${result.model.name} — ${result.guidance}`, 6000);
-      this.display();
+      this.rerenderPreservingScroll();
     };
 
     const deleteManagedAndRefresh = async (target: { modelId?: string; localDir?: string; name?: string }) => {
@@ -1535,6 +1680,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         row.createDiv({ cls: 'thoughtdag-kb-scope', text: inc.localDir });
       }
     }
+    finishLocalScroll();
   }
 
   private renderDiscoveredReusableCard(
@@ -1729,7 +1875,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.notifyViewsVaultChanged();
         new Notice(`${L.importPolicyOk} (${res.ruleCount})`);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     }
 
@@ -1755,7 +1901,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       cancelBtn.addEventListener('click', () => {
         km.cancelIndex();
         new Notice(L.cancelDoneNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     }
 
@@ -1804,7 +1950,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
               km.updateSettings({ yoloEnabled: val });
               await this.plugin.saveSettings();
               this.plugin.notifyViewsVaultChanged();
-              this.display();
+              this.rerenderPreservingScroll();
             });
           });
 
@@ -1905,7 +2051,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.notifyViewsVaultChanged();
         new Notice(L.kbActivatedNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     }
 
@@ -1926,7 +2072,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         excludeFolders: cfg.excludeFolders.join(', '),
         writeWhitelistFolders: (cfg.writeWhitelistFolders ?? []).join(', '),
       };
-      this.display();
+      this.rerenderPreservingScroll();
     });
 
     if (totalCount > 1) {
@@ -1943,7 +2089,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.notifyViewsVaultChanged();
         new Notice(L.kbDeletedNotice);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     }
   }
@@ -1984,7 +2130,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       dd.setValue(draft.sourceMode);
       dd.onChange((v) => {
         draft.sourceMode = v === 'yolo-mirror' ? 'yolo-mirror' : 'builtin';
-        this.display();
+        this.rerenderPreservingScroll();
       });
     });
 
@@ -2052,7 +2198,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       this.editingKbId = null;
       this.kbDraft = null;
       new Notice(L.kbSavedNotice);
-      this.display();
+      this.rerenderPreservingScroll();
     });
 
     const cancelBtn = footer.createEl('button', {
@@ -2063,7 +2209,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     cancelBtn.addEventListener('click', () => {
       this.editingKbId = null;
       this.kbDraft = null;
-      this.display();
+      this.rerenderPreservingScroll();
     });
   }
 
@@ -2114,7 +2260,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
         this.plugin.notifyViewsVaultChanged();
         new Notice(`${L.importPolicyOk} (${res.ruleCount})`);
-        this.display();
+        this.rerenderPreservingScroll();
       });
     });
 
@@ -2242,7 +2388,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         toggle.setValue(ss.agentReach.enabled).onChange(async (val) => {
           const cur = this.plugin.settings.search;
           await this.persistSearch({ ...cur, agentReach: { ...cur.agentReach, enabled: val } });
-          this.display();
+          this.rerenderPreservingScroll();
         });
       });
 
@@ -2281,8 +2427,10 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       btn.onClick(async () => {
         const router = this.plugin.getSearchRouter();
         if (!router) return;
-        agentReachStatusEl.empty();
-        agentReachStatusEl.createSpan({ cls: 'thoughtdag-kb-muted', text: L.arDetecting });
+        this.runWithLocalScrollPreserved(() => {
+          agentReachStatusEl.empty();
+          agentReachStatusEl.createSpan({ cls: 'thoughtdag-kb-muted', text: L.arDetecting });
+        });
         const payload = await router.listAgentReachChannels(true);
         this.renderAgentReachStatus(agentReachStatusEl, payload, L);
         this.plugin.notifyViewsVaultChanged();
@@ -2337,19 +2485,41 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         ids.splice(toIdx, 0, fromId);
         const nextEngines = resequenceEngines(this.plugin.settings.search.engines, ids);
         await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
-        this.display();
+        this.rerenderPreservingScroll();
       });
     }
 
     const header = card.createDiv({ cls: 'thoughtdag-search-card-head' });
     const titleWrap = header.createDiv({ cls: 'thoughtdag-search-title-wrap' });
+    if (isEnabledGroup) {
+      const dragHandle = titleWrap.createSpan({
+        cls: 'tdag-drag-handle',
+        attr: { 'aria-hidden': 'true' },
+      });
+      const gripSvg = dragHandle.createSvg('svg', {
+        attr: { viewBox: '0 0 10 14', width: '10', height: '14', fill: 'currentColor' },
+      });
+      for (const cy of [2.5, 7, 11.5]) {
+        for (const cx of [2.5, 7.5]) {
+          gripSvg.createSvg('circle', { attr: { cx: String(cx), cy: String(cy), r: '1.2' } });
+        }
+      }
+      titleWrap.createSpan({
+        cls: 'thoughtdag-search-rank-badge',
+        text: String(idx + 1),
+        attr: { 'data-tdag-search-rank': String(idx + 1) },
+      });
+    }
     titleWrap.createSpan({
       cls: 'thoughtdag-kb-title',
-      text: isEnabledGroup ? `#${idx + 1} · ${lang === 'zh' ? meta.nameZh : meta.name}` : lang === 'zh' ? meta.nameZh : meta.name,
+      text: lang === 'zh' ? meta.nameZh : meta.name,
     });
-    if (cfg.apiKey.trim()) {
-      titleWrap.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-ready', text: L.searchKeyConfigured });
-    }
+    const configuredBadge = titleWrap.createSpan({
+      cls: 'thoughtdag-badge thoughtdag-badge-ready',
+      text: L.searchKeyConfigured,
+      attr: { 'data-tdag-key-badge': cfg.id },
+    });
+    configuredBadge.style.display = cfg.apiKey.trim() ? '' : 'none';
 
     const controls = header.createDiv({ cls: 'thoughtdag-kb-actions' });
     if (isEnabledGroup) {
@@ -2360,7 +2530,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
           [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
           const nextEngines = resequenceEngines(this.plugin.settings.search.engines, ids);
           await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
-          this.display();
+          this.rerenderPreservingScroll();
         });
       }
       if (idx < enabledEngines.length - 1) {
@@ -2370,7 +2540,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
           [ids[idx + 1], ids[idx]] = [ids[idx], ids[idx + 1]];
           const nextEngines = resequenceEngines(this.plugin.settings.search.engines, ids);
           await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
-          this.display();
+          this.rerenderPreservingScroll();
         });
       }
     }
@@ -2389,7 +2559,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         .map((x) => x.id);
       const nextEngines = resequenceEngines(updated, enabledIds);
       await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
-      this.display();
+      this.rerenderPreservingScroll();
     });
 
     card.createDiv({ cls: 'thoughtdag-kb-muted', text: lang === 'zh' ? meta.descZh : meta.descEn });
@@ -2404,14 +2574,6 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       },
     });
     keyInput.value = cfg.apiKey;
-    keyInput.addEventListener('change', async () => {
-      const nextVal = keyInput.value.trim();
-      const cur = this.plugin.settings.search;
-      const nextEngines = cur.engines.map((x) => (x.id === cfg.id ? { ...x, apiKey: nextVal } : x));
-      await this.persistSearch({ ...cur, engines: nextEngines });
-      delete this.searchTestResults[cfg.id];
-      this.display();
-    });
 
     const eyeBtn = keyRow.createEl('button', {
       cls: 'thoughtdag-btn-sm',
@@ -2419,9 +2581,16 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       attr: { type: 'button' },
     });
     eyeBtn.addEventListener('click', () => {
-      if (this.revealedKeys.has(cfg.id)) this.revealedKeys.delete(cfg.id);
-      else this.revealedKeys.add(cfg.id);
-      this.display();
+      let nowRevealed: boolean;
+      if (this.revealedKeys.has(cfg.id)) {
+        this.revealedKeys.delete(cfg.id);
+        nowRevealed = false;
+      } else {
+        this.revealedKeys.add(cfg.id);
+        nowRevealed = true;
+      }
+      keyInput.type = nowRevealed ? 'text' : 'password';
+      eyeBtn.textContent = nowRevealed ? L.searchHideKey : L.searchShowKey;
     });
 
     keyRow.createEl('a', {
@@ -2434,34 +2603,95 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       },
     });
 
-    const testState = this.searchTestResults[cfg.id];
+    const initialTestState = this.searchTestResults[cfg.id];
     const testBtn = keyRow.createEl('button', {
       cls: 'thoughtdag-btn-sm',
-      text: testState?.testing ? L.searchTesting : L.searchTestBtn,
+      text: initialTestState?.testing ? L.searchTesting : L.searchTestBtn,
       attr: { type: 'button', 'data-tdag-test-engine': cfg.id },
     });
-    testBtn.disabled = Boolean(testState?.testing);
+    testBtn.disabled = Boolean(initialTestState?.testing);
+
+    const testResultEl = card.createDiv({
+      cls: 'thoughtdag-test-result',
+      attr: { 'data-tdag-test-result': cfg.id },
+    });
+
+    const applyTestStateToElements = (
+      btnEl: HTMLButtonElement | null,
+      resEl: HTMLElement | null,
+      state: { ok: boolean; msg: string; testing?: boolean } | undefined,
+    ) => {
+      if (btnEl) {
+        btnEl.disabled = Boolean(state?.testing);
+        btnEl.textContent = state?.testing ? L.searchTesting : L.searchTestBtn;
+      }
+      if (!resEl) return;
+      resEl.removeClass('is-ok');
+      resEl.removeClass('is-fail');
+      resEl.removeClass('is-testing');
+      if (!state) {
+        resEl.textContent = '';
+        resEl.style.display = 'none';
+        return;
+      }
+      resEl.style.display = '';
+      resEl.textContent = state.msg;
+      if (state.testing) resEl.addClass('is-testing');
+      else resEl.addClass(state.ok ? 'is-ok' : 'is-fail');
+    };
+    applyTestStateToElements(testBtn, testResultEl, initialTestState);
+
+    const commitApiKey = async (clearTestResult: boolean) => {
+      const nextVal = keyInput.value.trim();
+      configuredBadge.style.display = nextVal ? '' : 'none';
+      const cur = this.plugin.settings.search;
+      const existing = cur.engines.find((x) => x.id === cfg.id)?.apiKey ?? '';
+      if (nextVal === existing) return;
+      if (clearTestResult) {
+        delete this.searchTestResults[cfg.id];
+        applyTestStateToElements(testBtn, testResultEl, undefined);
+      }
+      const nextEngines = cur.engines.map((x) => (x.id === cfg.id ? { ...x, apiKey: nextVal } : x));
+      await this.persistSearch({ ...cur, engines: nextEngines });
+    };
+
+    keyInput.addEventListener('input', () => {
+      configuredBadge.style.display = keyInput.value.trim() ? '' : 'none';
+    });
+    keyInput.addEventListener('change', async () => {
+      await commitApiKey(true);
+    });
+
     testBtn.addEventListener('click', async () => {
       const router = this.plugin.getSearchRouter();
       if (!router) return;
-      this.searchTestResults[cfg.id] = { ok: false, msg: L.searchTesting, testing: true };
-      this.display();
-      const res = await router.testEngine(cfg.id);
-      this.searchTestResults[cfg.id] = {
-        ok: res.ok,
-        msg: res.ok
-          ? `${L.searchTestOk} (${res.count} hit, ${res.durationMs}ms)`
-          : `${L.searchTestFail}: ${res.error ?? 'error'}`,
-      };
-      this.display();
+      const pendingState = { ok: false, msg: L.searchTesting, testing: true };
+      this.searchTestResults[cfg.id] = pendingState;
+      applyTestStateToElements(testBtn, testResultEl, pendingState);
+      try {
+        await commitApiKey(false);
+        const res = await router.testEngine(cfg.id);
+        this.searchTestResults[cfg.id] = {
+          ok: res.ok,
+          msg: res.ok
+            ? `${L.searchTestOk} (${res.count} hit, ${res.durationMs}ms)`
+            : `${L.searchTestFail}: ${res.error ?? 'error'}`,
+        };
+      } catch (err) {
+        this.searchTestResults[cfg.id] = {
+          ok: false,
+          msg: `${L.searchTestFail}: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const finalState = this.searchTestResults[cfg.id];
+      const liveBtn = testBtn.isConnected
+        ? testBtn
+        : (this.containerEl.querySelector(`button[data-tdag-test-engine="${cfg.id}"]`) as HTMLButtonElement | null);
+      const liveResEl = testResultEl.isConnected
+        ? testResultEl
+        : (this.containerEl.querySelector(`[data-tdag-test-result="${cfg.id}"]`) as HTMLElement | null);
+      applyTestStateToElements(liveBtn, liveResEl, finalState);
     });
-
-    if (testState && !testState.testing) {
-      card.createDiv({
-        cls: `thoughtdag-test-result ${testState.ok ? 'is-ok' : 'is-fail'}`,
-        text: testState.msg,
-      });
-    }
   }
 
   private renderAgentReachStatus(
@@ -2469,43 +2699,45 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     payload: AgentReachChannelsPayload,
     L: Record<keyof typeof EN_LABELS, string>,
   ): void {
-    hostEl.empty();
-    if (!payload.installed) {
-      hostEl.createDiv({
-        cls: 'thoughtdag-kb-muted',
-        text: payload.error ? `${L.arNotInstalled} (${payload.error})` : L.arNotInstalled,
-      });
-      return;
-    }
-
-    const ver = payload.version ? ` ${payload.version}` : '';
-    hostEl.createDiv({ cls: 'thoughtdag-ar-summary', text: `${L.arInstalled}${ver}` });
-
-    const ready = payload.channels.filter((c) => c.available);
-    const optional = payload.channels.filter((c) => !c.available);
-
-    if (ready.length > 0) {
-      hostEl.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.arReadyChannels });
-      const grid = hostEl.createDiv({ cls: 'thoughtdag-channel-grid' });
-      for (const ch of ready) {
-        grid.createSpan({
-          cls: 'thoughtdag-channel-pill is-ready',
-          text: `${ch.name} (${ch.actions.join('/')})`,
-          attr: { title: ch.description },
+    this.runWithLocalScrollPreserved(() => {
+      hostEl.empty();
+      if (!payload.installed) {
+        hostEl.createDiv({
+          cls: 'thoughtdag-kb-muted',
+          text: payload.error ? `${L.arNotInstalled} (${payload.error})` : L.arNotInstalled,
         });
+        return;
       }
-    }
 
-    if (optional.length > 0) {
-      hostEl.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.arOptionalChannels });
-      const grid = hostEl.createDiv({ cls: 'thoughtdag-channel-grid' });
-      for (const ch of optional) {
-        grid.createSpan({
-          cls: 'thoughtdag-channel-pill is-optional',
-          text: `${ch.name} [${ch.status}]`,
-          attr: { title: ch.hint || ch.description },
-        });
+      const ver = payload.version ? ` ${payload.version}` : '';
+      hostEl.createDiv({ cls: 'thoughtdag-ar-summary', text: `${L.arInstalled}${ver}` });
+
+      const ready = payload.channels.filter((c) => c.available);
+      const optional = payload.channels.filter((c) => !c.available);
+
+      if (ready.length > 0) {
+        hostEl.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.arReadyChannels });
+        const grid = hostEl.createDiv({ cls: 'thoughtdag-channel-grid' });
+        for (const ch of ready) {
+          grid.createSpan({
+            cls: 'thoughtdag-channel-pill is-ready',
+            text: `${ch.name} (${ch.actions.join('/')})`,
+            attr: { title: ch.description },
+          });
+        }
       }
-    }
+
+      if (optional.length > 0) {
+        hostEl.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.arOptionalChannels });
+        const grid = hostEl.createDiv({ cls: 'thoughtdag-channel-grid' });
+        for (const ch of optional) {
+          grid.createSpan({
+            cls: 'thoughtdag-channel-pill is-optional',
+            text: `${ch.name} [${ch.status}]`,
+            attr: { title: ch.hint || ch.description },
+          });
+        }
+      }
+    });
   }
 }

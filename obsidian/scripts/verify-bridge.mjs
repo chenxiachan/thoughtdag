@@ -6200,6 +6200,621 @@ try {
     }
   }
 
+  // 5t. Slice 20 (Item 73): Settings tab search card UI (6-dot handle + clean rank badge, no '#'),
+  //     in-place API key / show-hide / test updates (no display() rerender or swallowed click),
+  //     and rerenderPreservingScroll() across structural rerenders & async hydration.
+  {
+    const settingsBundle20 = resolve(tmpWork, 'settings-tab-s20.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/settings-tab.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: settingsBundle20,
+      external: ['obsidian'],
+      plugins: [
+        {
+          name: 'mock-obsidian-settings-s20',
+          setup(build) {
+            build.onResolve({ filter: /^obsidian$/ }, () => ({
+              path: 'mock-obsidian-settings-s20',
+              namespace: 'mock-obsidian-s20',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'mock-obsidian-s20' }, () => ({
+              contents: `
+                export class PluginSettingTab {
+                  constructor(app, plugin) {
+                    this.app = app;
+                    this.plugin = plugin;
+                    this.containerEl = null;
+                  }
+                }
+                export class Setting {
+                  constructor(containerEl) { this.containerEl = containerEl; }
+                  setName() { return this; }
+                  setDesc() { return this; }
+                  setHeading() { return this; }
+                  addText(cb) {
+                    cb?.({
+                      inputEl: { type: 'text', min: '', max: '', step: '', setAttr() {} },
+                      setPlaceholder() { return this; },
+                      setValue() { return this; },
+                      onChange() { return this; },
+                    });
+                    return this;
+                  }
+                  addButton(cb) {
+                    cb?.({
+                      buttonEl: { dataset: {} },
+                      setButtonText() { return this; },
+                      setCta() { return this; },
+                      onClick() { return this; },
+                    });
+                    return this;
+                  }
+                  addToggle(cb) {
+                    cb?.({
+                      setValue() { return this; },
+                      onChange() { return this; },
+                    });
+                    return this;
+                  }
+                  addDropdown(cb) {
+                    cb?.({
+                      selectEl: { setAttr() {} },
+                      addOption() { return this; },
+                      setValue() { return this; },
+                      onChange() { return this; },
+                    });
+                    return this;
+                  }
+                }
+                export const s20Notices = [];
+                export class Notice {
+                  constructor(msg) { s20Notices.push(String(msg)); }
+                }
+              `,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+      logLevel: 'warning',
+    });
+
+    const typesBundle20 = resolve(tmpWork, 'types-s20.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/types.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: typesBundle20,
+      logLevel: 'warning',
+    });
+    const searchTypesBundle20 = resolve(tmpWork, 'search-types-s20.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/search/types.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: searchTypesBundle20,
+      logLevel: 'warning',
+    });
+
+    const { ThoughtDAGSettingTab } = await import(pathToFileURL(settingsBundle20).href);
+    const { DEFAULT_KNOWLEDGE_SETTINGS } = await import(pathToFileURL(typesBundle20).href);
+    const { DEFAULT_SEARCH_SETTINGS } = await import(pathToFileURL(searchTypesBundle20).href);
+
+    const toKebab = (s) => s.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+    const toCamel = (s) => s.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+
+    class FakeElement {
+      constructor(tagName = 'div') {
+        this.tagName = String(tagName).toLowerCase();
+        this.className = '';
+        this.attributes = {};
+        this._datasetRaw = {};
+        this.style = {};
+        this.textContent = '';
+        this.children = [];
+        this.parentElement = null;
+        this._isRoot = false;
+        this.value = '';
+        this.type = '';
+        this.checked = false;
+        this.disabled = false;
+        this.draggable = false;
+        this.scrollTop = 0;
+        this.scrollLeft = 0;
+        this._listeners = new Map();
+        const self = this;
+        this.dataset = new Proxy(this._datasetRaw, {
+          set(target, prop, val) {
+            const key = String(prop);
+            target[key] = String(val);
+            self.attributes[`data-${toKebab(key)}`] = String(val);
+            return true;
+          },
+          deleteProperty(target, prop) {
+            const key = String(prop);
+            delete target[key];
+            delete self.attributes[`data-${toKebab(key)}`];
+            return true;
+          },
+        });
+        this.classList = {
+          add(...tokens) {
+            const cur = new Set(self.className.split(/\s+/).filter(Boolean));
+            for (const t of tokens) {
+              for (const part of String(t).split(/\s+/).filter(Boolean)) cur.add(part);
+            }
+            self.className = [...cur].join(' ');
+          },
+          remove(...tokens) {
+            const drop = new Set(tokens.flatMap((t) => String(t).split(/\s+/).filter(Boolean)));
+            self.className = self.className.split(/\s+/).filter((c) => c && !drop.has(c)).join(' ');
+          },
+          contains(token) {
+            return self.className.split(/\s+/).filter(Boolean).includes(token);
+          },
+        };
+      }
+
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur._isRoot) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+
+      empty() {
+        for (const ch of this.children) ch.parentElement = null;
+        this.children = [];
+        this.textContent = '';
+        // Simulate real browser scrollTop collapse when container height momentarily drops to 0
+        this.scrollTop = 0;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.classList.contains('vertical-tab-content')) cur.scrollTop = 0;
+          cur = cur.parentElement;
+        }
+      }
+
+      setText(text) {
+        this.textContent = String(text ?? '');
+      }
+
+      setAttr(k, v) {
+        if (v === null || v === undefined || v === false) {
+          delete this.attributes[k];
+          if (k.startsWith('data-')) delete this._datasetRaw[toCamel(k.slice(5))];
+          return;
+        }
+        const str = v === true ? '' : String(v);
+        this.attributes[k] = str;
+        if (k.startsWith('data-')) this._datasetRaw[toCamel(k.slice(5))] = str;
+        if (k === 'type') this.type = str;
+      }
+
+      addClass(cls) {
+        this.classList.add(cls);
+      }
+
+      removeClass(cls) {
+        this.classList.remove(cls);
+      }
+
+      createEl(tag, opts, cb) {
+        const el = new FakeElement(tag);
+        const o = typeof opts === 'string' ? { cls: opts } : (opts ?? {});
+        if (o.cls) el.classList.add(...(Array.isArray(o.cls) ? o.cls : [o.cls]));
+        if (o.text !== undefined) el.textContent = String(o.text);
+        if (o.value !== undefined) el.value = String(o.value);
+        if (o.type !== undefined) el.type = String(o.type);
+        if (o.placeholder !== undefined) el.setAttr('placeholder', o.placeholder);
+        if (o.href !== undefined) el.setAttr('href', o.href);
+        if (o.attr) {
+          for (const [ak, av] of Object.entries(o.attr)) el.setAttr(ak, av);
+        }
+        if (o.prepend && this.children.length > 0) {
+          el.parentElement = this;
+          this.children.unshift(el);
+        } else {
+          this.appendChild(el);
+        }
+        if (typeof cb === 'function') cb(el);
+        return el;
+      }
+
+      createDiv(opts, cb) {
+        return this.createEl('div', opts, cb);
+      }
+
+      createSpan(opts, cb) {
+        return this.createEl('span', opts, cb);
+      }
+
+      createSvg(tag, opts, cb) {
+        return this.createEl(tag, opts, cb);
+      }
+
+      addEventListener(type, fn, opts) {
+        if (!this._listeners.has(type)) this._listeners.set(type, []);
+        this._listeners.get(type).push({ fn, once: Boolean(opts && typeof opts === 'object' && opts.once) });
+      }
+
+      removeEventListener(type, fn) {
+        const list = this._listeners.get(type);
+        if (!list) return;
+        this._listeners.set(type, list.filter((entry) => entry.fn !== fn));
+      }
+
+      async dispatchEvent(type, eventObj = {}) {
+        const list = [...(this._listeners.get(type) ?? [])];
+        const evt = {
+          type,
+          target: this,
+          currentTarget: this,
+          preventDefault() {},
+          stopPropagation() {},
+          ...eventObj,
+        };
+        for (const entry of list) {
+          if (entry.once) this.removeEventListener(type, entry.fn);
+          await entry.fn.call(this, evt);
+        }
+      }
+
+      _matchesSimple(sel) {
+        let rest = sel.trim();
+        if (!rest) return false;
+        const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
+        if (tagMatch) {
+          if (this.tagName !== tagMatch[0].toLowerCase()) return false;
+          rest = rest.slice(tagMatch[0].length);
+        }
+        const attrRegex = /\[([^\]=]+)(?:="([^"]*)")?\]/g;
+        let m;
+        while ((m = attrRegex.exec(rest)) !== null) {
+          const attrName = m[1].trim();
+          const expected = m[2];
+          if (!(attrName in this.attributes)) return false;
+          if (expected !== undefined && this.attributes[attrName] !== expected) return false;
+        }
+        rest = rest.replace(attrRegex, '');
+        for (const clsPart of rest.split('.').filter(Boolean)) {
+          if (!this.classList.contains(clsPart)) return false;
+        }
+        return true;
+      }
+
+      querySelectorAll(selector) {
+        const parts = selector.trim().split(/\s+/).filter(Boolean);
+        const collect = (node, partIdx, out) => {
+          for (const ch of node.children) {
+            if (ch._matchesSimple(parts[partIdx])) {
+              if (partIdx === parts.length - 1) out.push(ch);
+              else collect(ch, partIdx + 1, out);
+            }
+            collect(ch, partIdx, out);
+          }
+        };
+        const out = [];
+        collect(this, 0, out);
+        return out;
+      }
+
+      querySelector(selector) {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+    }
+
+    const prevLocalStorage = globalThis.localStorage;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const rafQueue = [];
+    const flushRaf = () => {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const cb of pending) cb(performance.now());
+    };
+
+    try {
+      globalThis.localStorage = { getItem: (k) => (k === 'language' ? 'zh' : null) };
+      globalThis.requestAnimationFrame = (cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      };
+
+      const scrollHost = new FakeElement('div');
+      scrollHost._isRoot = true;
+      scrollHost.classList.add('vertical-tab-content');
+      const containerEl = scrollHost.createDiv();
+
+      const knowledgeSettings = structuredClone(DEFAULT_KNOWLEDGE_SETTINGS);
+      const searchSettings = structuredClone(DEFAULT_SEARCH_SETTINGS);
+      let saveCalls = 0;
+      const routerUpdates = [];
+      let pendingTestResolver = null;
+      let lastTestedEngine = null;
+
+      const mockKnowledge = {
+        getSettings: () => knowledgeSettings,
+        updateSettings: () => {},
+        getStatus: async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          return {
+            vaultName: 'VerifyVault',
+            mounted: true,
+            activeBackend: 'builtin-bm25',
+            tierPreset: 'l1-only',
+            backendPreference: 'auto',
+            activeKbId: 'default',
+            knowledgeBases: [
+              {
+                config: knowledgeSettings.knowledgeBases[0],
+                active: true,
+                status: 'ready',
+                indexedDocs: 3,
+                vectorChunks: 0,
+                estimatedMb: 0.1,
+                pendingChanges: 0,
+                lastUpdatedAt: null,
+              },
+            ],
+            activeModelLabel: 'BM25',
+            activeModelDimension: null,
+            activeModelSource: 'builtin-bm25',
+            autoUpdateEnabled: true,
+            indexing: false,
+            pendingChanges: 0,
+            lastUpdatedAt: null,
+            indexedCount: 3,
+            vectorIndexedCount: 0,
+            cacheBytes: 0,
+            policyLoaded: false,
+            policyFileDetected: false,
+            policySourcePath: null,
+            yoloDetected: { present: false },
+            yoloEnabled: false,
+            yoloKbId: '',
+            degradedReason: null,
+            defaultWriteFolder: '01_Inbox',
+            folders: [],
+            retrieval: knowledgeSettings.retrieval,
+            chunkSize: 1000,
+            chunkOverlap: 200,
+          };
+        },
+        getLocalModels: async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          return {
+            scannedAt: null,
+            reusable: [],
+            incompatible: [],
+            catalog: [],
+            sharedModelDirs: [],
+            downloadSource: 'huggingface',
+            customDownloadUrl: '',
+            downloadTarget: 'managed',
+            preferredSharedDownloadDir: '',
+            device: 'cpu',
+            selectedModelId: '',
+            localOnnxModelPath: '',
+            yoloRuntimeReady: false,
+            yoloRuntimeDir: null,
+          };
+        },
+        getOnnxRuntimeStatus: async () => ({
+          ready: false,
+          source: 'none',
+          runtimeDir: null,
+          installing: false,
+          canUninstall: false,
+          webgpuSupported: false,
+          shaderF16: false,
+        }),
+      };
+
+      const mockRouter = {
+        updateSettings: (next) => {
+          routerUpdates.push(structuredClone(next));
+        },
+        testEngine: (engineId) => {
+          lastTestedEngine = engineId;
+          return new Promise((res) => {
+            pendingTestResolver = res;
+          });
+        },
+        listAgentReachChannels: async () => ({ installed: false, channels: [] }),
+      };
+
+      const mockPlugin = {
+        settings: { port: 42310, knowledge: knowledgeSettings, search: searchSettings },
+        getBridgeInfo: () => ({ port: 42310, url: 'http://127.0.0.1:42310', origin: 'http://127.0.0.1:42310', token: 'tok' }),
+        getBridgeError: () => null,
+        getKnowledge: () => mockKnowledge,
+        getSearchRouter: () => mockRouter,
+        saveSettings: async () => { saveCalls++; },
+        restartBridge: async () => {},
+        activateView: async () => {},
+        openCanvasApiKeys: async () => {},
+        notifyViewsVaultChanged: () => {},
+      };
+
+      const tab = new ThoughtDAGSettingTab({}, mockPlugin);
+      tab.containerEl = containerEl;
+      tab.display();
+      await new Promise((r) => setTimeout(r, 30));
+      flushRaf();
+
+      // A. Search cards: 6-dot drag handle + clean rank badge (1..4) without '#' or '·'
+      const lists = containerEl.querySelectorAll('.thoughtdag-search-list');
+      assert.equal(lists.length, 2, 'Expected Enabled Services list and Available Services list');
+      const enabledCards = lists[0].querySelectorAll('.thoughtdag-search-card');
+      const availCards = lists[1].querySelectorAll('.thoughtdag-search-card');
+      assert.equal(enabledCards.length, 4);
+      assert.equal(availCards.length, 2);
+
+      const enabledTitles = enabledCards.map((c) => c.querySelector('.thoughtdag-kb-title')?.textContent);
+      assert.deepEqual(enabledTitles, ['Tavily', 'Exa', '秘塔搜索 (Metaso)', 'Firecrawl']);
+      for (const title of enabledTitles) {
+        assert.ok(!title.includes('#') && !title.includes('·'), `Enabled card title must not contain '#' or '·': ${title}`);
+      }
+
+      const rankTexts = enabledCards.map((c) => c.querySelector('.thoughtdag-search-rank-badge')?.textContent);
+      assert.deepEqual(rankTexts, ['1', '2', '3', '4']);
+      for (const c of enabledCards) {
+        const handle = c.querySelector('.tdag-drag-handle');
+        assert.ok(handle, 'Enabled card must render .tdag-drag-handle');
+        const dots = handle.querySelectorAll('circle');
+        assert.equal(dots.length, 6, 'Drag handle SVG must render 6 grip dots');
+      }
+
+      const availTitles = availCards.map((c) => c.querySelector('.thoughtdag-kb-title')?.textContent);
+      assert.deepEqual(availTitles, ['Brave Search', 'Serper']);
+      for (const c of availCards) {
+        assert.equal(c.querySelector('.tdag-drag-handle'), null, 'Available cards must not show drag handle');
+        assert.equal(c.querySelector('.thoughtdag-search-rank-badge'), null, 'Available cards must not show rank badge');
+      }
+
+      const stylesSrc = readFileSync(resolve(obsidianDir, 'styles.css'), 'utf8');
+      assert.ok(stylesSrc.includes('.tdag-drag-handle') && stylesSrc.includes('cursor: grab'), 'styles.css must style .tdag-drag-handle with cursor: grab');
+      assert.ok(stylesSrc.includes('.thoughtdag-search-rank-badge'), 'styles.css must style .thoughtdag-search-rank-badge');
+
+      // B. Layer 1: In-place key edit/blur, show/hide, and test click (0 display() calls, 0 scroll reset, 0 swallowed click)
+      let displayCalls = 0;
+      const origDisplay = tab.display.bind(tab);
+      tab.display = function (...args) {
+        displayCalls++;
+        return origDisplay(...args);
+      };
+
+      scrollHost.scrollTop = 1480;
+      containerEl.scrollTop = 220;
+
+      const tavilyCard = enabledCards[0];
+      const keyInput = tavilyCard.querySelector('.thoughtdag-search-key-input');
+      const keyBadge = tavilyCard.querySelector('[data-tdag-key-badge="tavily"]');
+      const testBtn = tavilyCard.querySelector('button[data-tdag-test-engine="tavily"]');
+      const eyeBtn = tavilyCard.querySelectorAll('.thoughtdag-search-key-row button').find((b) => b !== testBtn);
+      const testResultEl = tavilyCard.querySelector('[data-tdag-test-result="tavily"]');
+      assert.ok(keyInput && keyBadge && testBtn && eyeBtn && testResultEl, 'Tavily card must expose key input, badge, eye button, test button, and result container');
+      assert.equal(keyBadge.style.display, 'none', 'Empty API key badge must initially be hidden');
+
+      // 1) Key change / blur must NOT call display() or destroy testBtn
+      keyInput.value = 'tvly-key-1';
+      await keyInput.dispatchEvent('change');
+      assert.equal(displayCalls, 0, 'API key change/blur must not trigger display()');
+      assert.equal(scrollHost.scrollTop, 1480, 'ScrollTop must stay untouched on key change');
+      assert.equal(testBtn.isConnected, true, 'Test button DOM node must survive key change/blur');
+      assert.notEqual(keyBadge.style.display, 'none', 'Configured key badge must appear in-place');
+      assert.equal(mockPlugin.settings.search.engines.find((e) => e.id === 'tavily')?.apiKey, 'tvly-key-1');
+      assert.equal(routerUpdates.at(-1)?.engines.find((e) => e.id === 'tavily')?.apiKey, 'tvly-key-1');
+
+      // 2) Show / Hide key button must update in-place without display()
+      assert.equal(keyInput.type, 'password');
+      await eyeBtn.dispatchEvent('click');
+      assert.equal(keyInput.type, 'text');
+      assert.equal(eyeBtn.textContent, '隐藏');
+      assert.equal(displayCalls, 0, 'Show/Hide toggle must not trigger display()');
+      assert.equal(scrollHost.scrollTop, 1480);
+      await eyeBtn.dispatchEvent('click');
+      assert.equal(keyInput.type, 'password');
+      assert.equal(eyeBtn.textContent, '显示');
+      assert.equal(displayCalls, 0);
+
+      // 3) Edit key and click Test directly (even without prior change): syncs key, updates testing state in-place, resolves green/red
+      keyInput.value = 'tvly-key-2';
+      const clickPromise1 = testBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(displayCalls, 0, 'Clicking Test must not trigger display()');
+      assert.equal(scrollHost.scrollTop, 1480);
+      assert.equal(lastTestedEngine, 'tavily');
+      assert.equal(routerUpdates.at(-1)?.engines.find((e) => e.id === 'tavily')?.apiKey, 'tvly-key-2');
+      assert.equal(testBtn.disabled, true);
+      assert.equal(testBtn.textContent, '测试中…');
+      assert.equal(testResultEl.textContent, '测试中…');
+
+      pendingTestResolver({ ok: true, count: 3, durationMs: 142 });
+      pendingTestResolver = null;
+      await clickPromise1;
+      assert.equal(displayCalls, 0);
+      assert.equal(scrollHost.scrollTop, 1480);
+      assert.equal(testBtn.disabled, false);
+      assert.equal(testBtn.textContent, '测试');
+      assert.ok(testResultEl.classList.contains('is-ok'), 'Successful test must render .is-ok result badge');
+      assert.ok(testResultEl.textContent.includes('连通正常') && testResultEl.textContent.includes('142ms'));
+
+      // 4) Failure test updates red badge in-place
+      const clickPromise2 = testBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 0));
+      pendingTestResolver({ ok: false, count: 0, durationMs: 55, error: 'Unauthorized' });
+      pendingTestResolver = null;
+      await clickPromise2;
+      assert.equal(displayCalls, 0);
+      assert.equal(scrollHost.scrollTop, 1480);
+      assert.equal(testBtn.disabled, false);
+      assert.ok(testResultEl.classList.contains('is-fail'), 'Failed test must render .is-fail result badge');
+      assert.ok(testResultEl.textContent.includes('Unauthorized'));
+
+      // C. Layer 2: Structural rerender (move down) preserves scrollTop synchronously and after async hydration
+      scrollHost.scrollTop = 1620;
+      containerEl.scrollTop = 180;
+      const downBtn = tavilyCard.querySelectorAll('.thoughtdag-kb-actions button').find((b) => b.textContent === '下移');
+      assert.ok(downBtn, 'First enabled card must expose 下移 button');
+      await downBtn.dispatchEvent('click');
+      assert.equal(scrollHost.scrollTop, 1620, 'ScrollTop must be restored synchronously after rerenderPreservingScroll');
+      assert.equal(containerEl.scrollTop, 180);
+      flushRaf();
+      assert.equal(scrollHost.scrollTop, 1620, 'ScrollTop must remain preserved after initial rAF');
+      await new Promise((r) => setTimeout(r, 30));
+      flushRaf();
+      assert.equal(scrollHost.scrollTop, 1620, 'ScrollTop must remain preserved after async hydration & rAF');
+      assert.equal(containerEl.scrollTop, 180);
+
+      const reorderedLists = containerEl.querySelectorAll('.thoughtdag-search-list');
+      const reorderedCards = reorderedLists[0].querySelectorAll('.thoughtdag-search-card');
+      assert.deepEqual(
+        reorderedCards.map((c) => c.querySelector('.thoughtdag-kb-title')?.textContent),
+        ['Exa', 'Tavily', '秘塔搜索 (Metaso)', 'Firecrawl'],
+      );
+      assert.deepEqual(
+        reorderedCards.map((c) => c.querySelector('.thoughtdag-search-rank-badge')?.textContent),
+        ['1', '2', '3', '4'],
+      );
+      assert.ok(saveCalls >= 3, 'Expected settings persisted across key edits and reorder');
+
+      // D. Static audit on obsidian/src/settings-tab.ts
+      const settingsTabSrc = readFileSync(resolve(obsidianDir, 'src/settings-tab.ts'), 'utf8');
+      const displayCallMatches = settingsTabSrc.match(/\bthis\.display\s*\(/g) ?? [];
+      assert.equal(
+        displayCallMatches.length,
+        1,
+        `settings-tab.ts must call this.display() ONLY inside rerenderPreservingScroll() (found ${displayCallMatches.length})`,
+      );
+      assert.equal(
+        /#\$\{\s*idx\s*\+\s*1\s*\}/.test(settingsTabSrc),
+        false,
+        'settings-tab.ts must not contain #${idx + 1} prefix',
+      );
+
+      recordPass('Settings tab search card UI, in-place key/test/toggle & scroll preservation (Slice 20)', '6-dot handle + rank badge 1..4 without #, in-place key/show-hide/test, rerenderPreservingScroll across async hydration, static audit');
+    } finally {
+      globalThis.localStorage = prevLocalStorage;
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+  }
+
   console.log(`\nALL ${results.length} VERIFICATION CHECKS PASSED`);
 } finally {
   rmSync(tmpWork, { recursive: true, force: true });

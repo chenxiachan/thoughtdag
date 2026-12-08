@@ -372,6 +372,46 @@
   flex-wrap: wrap;
 }
 
+.tdag-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 18px;
+  color: var(--text-faint);
+  cursor: grab;
+  flex-shrink: 0;
+  transition: color 120ms ease;
+}
+
+.thoughtdag-search-card:hover .tdag-drag-handle,
+.tdag-drag-handle:hover {
+  color: var(--text-muted);
+}
+
+.thoughtdag-search-card.is-dragging .tdag-drag-handle,
+.tdag-drag-handle:active {
+  cursor: grabbing;
+}
+
+.thoughtdag-search-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  background: var(--background-modifier-hover);
+  border: 1px solid var(--background-modifier-border);
+  flex-shrink: 0;
+}
+
 .thoughtdag-search-key-row {
   display: flex;
   align-items: center;
@@ -388,6 +428,10 @@
 
 .thoughtdag-test-result {
   font-size: 12px;
+}
+
+.thoughtdag-test-result.is-testing {
+  color: var(--text-muted);
 }
 
 .thoughtdag-test-result.is-ok {
