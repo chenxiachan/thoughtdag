@@ -91,6 +91,13 @@
   --color-amber-600: #E2B558;
   --color-amber-700: #EAC272;
   --color-amber-800: #F2D18C;
+  --color-amber-900: #F7DFA8;
+  --color-rose-500: #F47290;
+  --color-rose-600: #FB7185;
+  --color-rose-700: #FDA4AF;
+  --color-blue-500: #60A5FA;
+  --color-blue-600: #7BB8FC;
+  --color-blue-700: #93C5FD;
 }
 
 /* code highlighting flips with the theme (github.css is light-only) */

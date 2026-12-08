@@ -245,7 +245,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
                       }}
                       title={t('vault.openPdfPageInObsidian')}
                       data-vault-pdf-badge
-                      className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 hover:bg-rose-500/20 font-medium shrink-0 whitespace-nowrap transition-colors"
+                      className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-700 border-rose-500/35 hover:bg-rose-500/25 font-medium shrink-0 whitespace-nowrap transition-colors"
                     >
                       {typeof vaultSource.page === 'number'
                         ? fmt(t('vault.pdfPageBadge'), { page: vaultSource.page })

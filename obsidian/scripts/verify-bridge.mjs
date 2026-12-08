@@ -2567,6 +2567,7 @@ try {
         buildSaveBackDraft,
         buildSaveBackPreview,
         computeEvidenceCardPosition,
+        findNonOverlappingPos,
       } = await import(pathToFileURL(vaultHelpersBundle).href);
 
       const nL2 = {
@@ -2701,6 +2702,15 @@ try {
         assert.ok(pos.y <= placedAnchor.y, `Evidence card ${i} y=${pos.y} must be <= anchor y=${placedAnchor.y}`);
         simNodes.push({ ...qaAnswered, id: `ev-${i}`, position: pos });
       }
+
+      const occupiedAnchor = { x: 400, y: 500 };
+      const avoidedPos = findNonOverlappingPos(
+        occupiedAnchor,
+        [{ ...qaAnswered, id: 'occ-1', position: occupiedAnchor }],
+        [{ dx: 0, dy: 0 }, { dx: 480, dy: 0 }],
+      );
+      assert.notDeepEqual(avoidedPos, occupiedAnchor, 'findNonOverlappingPos must avoid occupied drop anchor');
+      assert.deepEqual(avoidedPos, { x: 880, y: 500 });
 
       recordPass('Context anti-pollution isolation (Slice 8)', 'L2/L3 external reference prefix in context & canvas-chat; vaultRelation non-leaking; anti-laundering & preview parity; non-downward evidence layout');
     } finally {
@@ -4070,7 +4080,7 @@ try {
     const msCacheDir = resolve(fixRoot, 'ms-cache');
     const ollamaModelsDir = resolve(fixRoot, 'ollama-models');
     const openwhisprDir = resolve(fixRoot, 'openwhispr');
-    const nmemDir = resolve(fixRoot, 'nmem-rs');
+    const nmemDir = resolve(fixRoot, 'nmem-rs/models');
     const sharedRootDir = resolve(fixRoot, 'shared-models');
 
     // 1) YOLO bge-m3-fp16 + runtime
@@ -4111,9 +4121,10 @@ try {
     writeFileSync(resolve(owDir, 'tokenizer.json'), '{}', 'utf8');
     writeFileSync(resolve(owDir, 'model.onnx'), 'mock-minilm-onnx', 'utf8');
 
-    // 5) nmem-rs standalone GGUF (incompatible-format)
+    // 5) nmem-rs standalone GGUF (incompatible-format, loose files inside models/ folder)
     mkdirSync(nmemDir, { recursive: true });
     writeFileSync(resolve(nmemDir, 'Qwen3-Embedding-0.6B-Q4_K_M-imat.gguf'), 'mock-gguf', 'utf8');
+    writeFileSync(resolve(nmemDir, 'bge-small-en-v1.5-q8_0.gguf'), 'mock-gguf-2', 'utf8');
 
     // 6) Custom shared root bge-small-zh-v1.5 INT8 ONNX (onnx-reusable)
     const sharedZhDir = resolve(sharedRootDir, 'bge-small-zh-v1.5');
@@ -4189,7 +4200,23 @@ try {
       assert.ok(kompressHit && kompressHit.category === 'incompatible-format', 'kompress-v2-base must be excluded from onnx-reusable');
       assert.ok(!snap.reusable.some((m) => m.modelId.includes('kompress')));
       assert.ok(snap.incompatible.some((m) => m.source === 'huggingface' && m.quantization === 'safetensors'));
-      assert.ok(snap.incompatible.some((m) => m.source === 'nmem-rs' && m.quantization === 'gguf'));
+      const nmemQwen = snap.incompatible.find(
+        (m) => m.source === 'nmem-rs' && m.name === 'Qwen3-Embedding-0.6B-Q4_K_M-imat',
+      );
+      assert.ok(
+        nmemQwen && nmemQwen.quantization === 'gguf' && nmemQwen.dimension === 1024,
+        `Standalone GGUF must use real model filename and dimension, got: ${JSON.stringify(snap.incompatible.filter((m) => m.source === 'nmem-rs'))}`,
+      );
+      assert.ok(
+        !snap.incompatible.some((m) => m.source === 'nmem-rs' && m.name === 'models'),
+        'Loose GGUF root dir must never be displayed as "models"',
+      );
+      assert.ok(
+        snap.incompatible.some(
+          (m) => m.source === 'nmem-rs' && m.name === 'bge-small-en-v1.5-q8_0' && m.dimension === 384,
+        ),
+        'Each standalone GGUF in nmem-rs/models must be scanned individually',
+      );
 
       // Curated catalog zero-duplicate badges
       const bgeM3Cat = snap.catalog.find((c) => c.id === 'Xenova/bge-m3');
@@ -4352,9 +4379,21 @@ try {
       logLevel: 'warning',
     });
 
+    const pfBundle15 = resolve(tmpWork, 'policy-filter-s15.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/policy-filter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: pfBundle15,
+      logLevel: 'warning',
+    });
+
     const { PdfTextExtractor } = await import(pathToFileURL(pdfExtBundle15).href);
     const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle15).href);
     const { canNodeSaveBackAsL1Body } = await import(pathToFileURL(vhBundle15).href);
+    const { parseVaultPolicyJson, classifyNote } = await import(pathToFileURL(pfBundle15).href);
     const prevLocalStorage15 = globalThis.localStorage;
     const prevSessionStorage15 = globalThis.sessionStorage;
     const prevWindow15 = globalThis.window;
@@ -4492,14 +4531,29 @@ try {
     mkdirSync(pdfOutside, { recursive: true });
 
     const archPdfBuf = buildTwoPageEnglishPdf('Quantum Graph Architecture PageOneMarker', 'Bayesian Inference PageTwoMarker');
+    const inboxPdfBuf = buildTwoPageEnglishPdf('InboxPdfForceL3Token L1 Directory Test Page 1', 'InboxPdfForceL3Token Page 2');
     const zhPdfBuf = buildChineseToUnicodePdf('知识图谱检索');
     const ignorePdfBuf = buildTwoPageEnglishPdf('IGNORE_PDF_LEAK_TOKEN hidden archive', 'second ignored page');
     const outsidePdfBuf = buildTwoPageEnglishPdf('OUTSIDE_SYMLINK_PDF_LEAK', 'outside page 2');
 
     writeFileSync(resolve(pdfVault, '30_Resources/arch-paper.pdf'), archPdfBuf);
+    writeFileSync(resolve(pdfVault, '01_Inbox/test.pdf'), inboxPdfBuf);
     writeFileSync(resolve(pdfVault, '30_Resources/zh-guide.pdf'), zhPdfBuf);
     writeFileSync(resolve(pdfVault, '40_Archives/secret-paper.pdf'), ignorePdfBuf);
     writeFileSync(resolve(pdfOutside, 'outside.pdf'), outsidePdfBuf);
+    const l1PdfPolicyJson = JSON.stringify({
+      version: '1.1',
+      fail_closed: true,
+      required_yaml_keys: ['source_tier', 'authorship', 'profile_eligible'],
+      ignore_paths: ['40_Archives'],
+      directory_defaults: {
+        '01_Inbox': { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+        '02_Zettelkasten': 'L1',
+        '10_Projects': 'L1',
+        '30_Resources': 'L3',
+      },
+    });
+    writeFileSync(resolve(pdfVault, 'vault-policy.json'), l1PdfPolicyJson, 'utf8');
 
     let pdfSymlinkCreated = false;
     try {
@@ -4575,6 +4629,10 @@ try {
         path: '30_Resources/arch-paper.pdf', basename: 'arch-paper', mtime: 1000, size: archPdfBuf.length,
         aliases: [], tags: [], headings: [], frontmatter: {}, buf: archPdfBuf,
       }],
+      ['01_Inbox/test.pdf', {
+        path: '01_Inbox/test.pdf', basename: 'test', mtime: 1000, size: inboxPdfBuf.length,
+        aliases: [], tags: [], headings: [], frontmatter: { source_tier: 'L1', authorship: 'user_original', profile_eligible: true }, buf: inboxPdfBuf,
+      }],
       ['30_Resources/zh-guide.pdf', {
         path: '30_Resources/zh-guide.pdf', basename: 'zh-guide', mtime: 1000, size: zhPdfBuf.length,
         aliases: [], tags: [], headings: [], frontmatter: {}, buf: zhPdfBuf,
@@ -4611,7 +4669,7 @@ try {
       openNote: async (p, line, page) => { openedCalls.push({ p, line, page }); },
       createFile: async () => ({ mtime: 1000 }),
       appendFile: async () => ({ mtime: 1000 }),
-      readVaultPolicyFile: async () => null,
+      readVaultPolicyFile: async () => ({ path: 'vault-policy.json', raw: l1PdfPolicyJson }),
       getYoloPlugin: () => null,
     };
 
@@ -4630,9 +4688,41 @@ try {
     await assert.rejects(() => kmPdf.getNote('30_Resources/arch-paper.pdf'), (e) => e && e.status === 403);
     await assert.rejects(() => kmPdf.openNote('30_Resources/arch-paper.pdf', undefined, 1), (e) => e && e.status === 403);
 
+    const l1DirPolicy = parseVaultPolicyJson(l1PdfPolicyJson);
+    const forcedL3InboxPdf = classifyNote(
+      { path: '01_Inbox/test.pdf', frontmatter: { source_tier: 'L1', authorship: 'user_original', profile_eligible: true }, tags: [] },
+      l1DirPolicy,
+    );
+    assert.equal(forcedL3InboxPdf.sourceTier, 'L3', 'PDF under L1 directory must force sourceTier L3');
+    assert.equal(forcedL3InboxPdf.authorship, 'external_reference');
+    assert.equal(forcedL3InboxPdf.profileEligible, false, 'PDF under L1 directory must lock profileEligible=false');
+    assert.equal(forcedL3InboxPdf.ignored, false);
+
+    const ignoredDirPdf = classifyNote(
+      { path: '99_IgnoredDir/test.pdf', frontmatter: {}, tags: [] },
+      { ...l1DirPolicy, directoryDefaults: { ...l1DirPolicy.directoryDefaults, '99_IgnoredDir': { sourceTier: 'ignore', authorship: 'ignored', profileEligible: false } } },
+    );
+    assert.equal(ignoredDirPdf.ignored, true, 'PDF in ignore directoryDefault must stay ignored');
+    assert.equal(ignoredDirPdf.sourceTier, 'ignore');
+
+    await kmPdf.importVaultPolicy();
     // indexPdf = true: multi-page English & ToUnicode Chinese PDF indexed with exact pages
     kmPdf.updateSettings({ retrieval: { ...kmPdf.getSettings().retrieval, indexPdf: true } });
     await kmPdf.reindex({ action: 'rebuild' });
+
+    const inboxPdfL1Blocked = await kmPdf.search({ query: 'InboxPdfForceL3Token', tierPreset: 'l1-only' });
+    assert.equal(inboxPdfL1Blocked.results.length, 0, 'l1-only search must exclude 01_Inbox/test.pdf even when 01_Inbox maps to L1');
+
+    const inboxPdfAllHits = await kmPdf.search({ query: 'InboxPdfForceL3Token', tierPreset: 'all' });
+    const inboxPdfHit = inboxPdfAllHits.results.find((r) => r.path === '01_Inbox/test.pdf');
+    assert.ok(inboxPdfHit, 'tierPreset=all must still find 01_Inbox/test.pdf');
+    assert.equal(inboxPdfHit.sourceTier, 'L3');
+    assert.equal(inboxPdfHit.authorship, 'external_reference');
+
+    const inboxPdfPayload = await kmPdf.getNote('01_Inbox/test.pdf', { page: 1 });
+    assert.equal(inboxPdfPayload.sourceTier, 'L3');
+    assert.equal(inboxPdfPayload.authorship, 'external_reference');
+    assert.equal(inboxPdfPayload.profileEligible, false);
 
     const p1Hits = await kmPdf.search({ query: 'PageOneMarker', tierPreset: 'all' });
     assert.equal(p1Hits.results[0]?.path, '30_Resources/arch-paper.pdf');
@@ -4738,6 +4828,28 @@ try {
     assert.ok(
       pdfCtxMsg && pdfCtxMsg.content.startsWith("[Source Tier: External Reference — Do not attribute as user's own opinion]"),
       'buildContext must isolate PDF evidence card with External Reference header',
+    );
+
+    const tamperedInboxPdfCard = {
+      ...pdfCardNode,
+      id: 'pdf-inbox-card',
+      data: {
+        ...pdfCardNode.data,
+        question: '> PDF · Page 1 / 2\n\nInboxPdfForceL3Token tampered card',
+        vaultSource: {
+          ...pdfCardNode.data.vaultSource,
+          path: '01_Inbox/test.pdf',
+          sourceTier: 'L1',
+          profileEligible: true,
+        },
+      },
+    };
+    assert.equal(canNodeSaveBackAsL1Body(tamperedInboxPdfCard), false, 'L1-dir PDF card remains blocked from L1 save-back even if tampered');
+    const inboxPdfCtx = buildContext('ask-pdf', [tamperedInboxPdfCard, askPdfNode], [{ id: 'e-pdf-inbox', source: 'pdf-inbox-card', target: 'ask-pdf', data: { isCrossLink: true } }]);
+    const inboxPdfCtxMsg = inboxPdfCtx.messages.find((m) => m.content.includes('InboxPdfForceL3Token'));
+    assert.ok(
+      inboxPdfCtxMsg && inboxPdfCtxMsg.content.startsWith("[Source Tier: External Reference — Do not attribute as user's own opinion]"),
+      'buildContext must isolate L1-dir PDF card with External Reference header even if metadata tampered',
     );
 
     kmPdf.dispose();
@@ -4849,7 +4961,7 @@ try {
       openNote: async () => {},
       createFile: async () => ({ mtime: 1000 }),
       appendFile: async () => ({ mtime: 1000 }),
-      readVaultPolicyFile: async () => null,
+      readVaultPolicyFile: async () => ({ path: 'vault-policy.json', raw: l1PdfPolicyJson }),
       getYoloPlugin: () => null,
     };
 
@@ -4982,9 +5094,20 @@ try {
       logLevel: 'warning',
     });
 
-    const { OnnxRuntimeManager, assertSafeDownloadUrl } = await import(pathToFileURL(rtBundle17).href);
+    const { OnnxRuntimeManager, assertSafeDownloadUrl, DEFAULT_RUNTIME_BASE_URL, DEFAULT_RUNTIME_FILES } = await import(pathToFileURL(rtBundle17).href);
     const { ModelDownloader } = await import(pathToFileURL(dlBundle17).href);
     const { LocalModelRegistry } = await import(pathToFileURL(lmBundle17).href);
+
+    assert.equal(
+      DEFAULT_RUNTIME_BASE_URL,
+      'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/dist',
+      'Default ONNX runtime base URL must point to @huggingface/transformers@3.5.1/dist (zero 404)',
+    );
+    assert.deepEqual(
+      DEFAULT_RUNTIME_FILES.map((f) => f.relPath),
+      ['transformers.min.js', 'ort-wasm-simd-threaded.jsep.mjs', 'ort-wasm-simd-threaded.jsep.wasm'],
+      'Default runtime files must use real jsDelivr filenames without entry.js or assets/ subpaths',
+    );
 
     const shaHex = (bufOrStr) => createHash('sha256').update(bufOrStr).digest('hex');
 
@@ -5015,6 +5138,21 @@ try {
         return;
       }
       if (url === '/runtime/assets/ort-wasm-simd-threaded.asyncify.wasm') {
+        res.writeHead(200, { 'Content-Type': 'application/wasm', 'Content-Length': rtWasmBytes.length });
+        res.end(rtWasmBytes);
+        return;
+      }
+      if (url === '/runtime-tf/transformers.min.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript', 'Content-Length': rtEntryBytes.length });
+        res.end(rtEntryBytes);
+        return;
+      }
+      if (url === '/runtime-tf/ort-wasm-simd-threaded.jsep.mjs') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript', 'Content-Length': rtGlueBytes.length });
+        res.end(rtGlueBytes);
+        return;
+      }
+      if (url === '/runtime-tf/ort-wasm-simd-threaded.jsep.wasm') {
         res.writeHead(200, { 'Content-Type': 'application/wasm', 'Content-Length': rtWasmBytes.length });
         res.end(rtWasmBytes);
         return;
@@ -5060,6 +5198,7 @@ try {
       const s17Root = resolve(tmpWork, 's17-root');
       const s17Vault = resolve(s17Root, 'vault');
       const yoloRtDir = resolve(s17Vault, '.obsidian/plugins/yolo/runtime/components/embedding-engine/yhash1');
+      const yoloStagingDir = resolve(s17Vault, '.obsidian/plugins/yolo/runtime/components/embedding-engine/.repair-staging-999');
       const yoloModelsDir = resolve(s17Vault, '.obsidian/plugins/yolo/runtime/embedding-models');
       const yoloBgeDir = resolve(yoloModelsDir, 'bge-m3-fp16/rev1');
       const owDir = resolve(s17Root, 'home/.cache/openwhispr/embedding-models/all-MiniLM-L6-v2');
@@ -5068,6 +5207,7 @@ try {
       const pluginRtDir = resolve(s17Root, 'plugin-runtime');
 
       mkdirSync(resolve(yoloRtDir, 'assets'), { recursive: true });
+      mkdirSync(yoloStagingDir, { recursive: true });
       writeFileSync(resolve(yoloRtDir, 'entry.js'), '// real-like yolo runtime', 'utf8');
       writeFileSync(resolve(yoloRtDir, 'assets/ort-wasm-simd-threaded.asyncify.wasm'), rtWasmBytes);
       mkdirSync(resolve(yoloBgeDir, 'onnx'), { recursive: true });
@@ -5094,6 +5234,8 @@ try {
       const stYolo = await rtWithYolo.getStatus();
       assert.equal(stYolo.ready, true);
       assert.equal(stYolo.source, 'yolo-reused');
+      assert.equal(stYolo.runtimeKind, 'yolo-component');
+      assert.equal(stYolo.runtimeDir, yoloRtDir, 'Must skip dot-prefixed .repair-staging-* dirs');
       assert.equal(stYolo.canUninstall, false);
       assert.equal(stYolo.managedByThoughtdag, false);
       assert.equal(stYolo.yoloRuntimeDetected, true);
@@ -5136,19 +5278,13 @@ try {
 
       const rtEvents = [];
       const installedSt = await rtSelf.install({
-        baseUrl: `${mirrorBase}/runtime`,
-        manifest: {
-          version: '1.21.0-mock',
-          files: [
-            { relPath: 'entry.js', sha256: shaHex(rtEntryBytes) },
-            { relPath: 'assets/ort-wasm-simd-threaded.asyncify.mjs', sha256: shaHex(rtGlueBytes) },
-            { relPath: 'assets/ort-wasm-simd-threaded.asyncify.wasm', sha256: shaHex(rtWasmBytes) },
-          ],
-        },
+        baseUrl: `${mirrorBase}/runtime-tf`,
         onProgress: (p) => rtEvents.push(p),
       });
       assert.equal(installedSt.ready, true);
       assert.equal(installedSt.source, 'thoughtdag-managed');
+      assert.equal(installedSt.runtimeKind, 'transformers-esm');
+      assert.ok(installedSt.entryFile.endsWith('transformers.min.js'));
       assert.equal(installedSt.managedByThoughtdag, true);
       assert.equal(installedSt.canUninstall, true);
       assert.equal(installedSt.webgpuSupported, true);
@@ -5325,9 +5461,15 @@ try {
       logLevel: 'warning',
     });
 
-    const { OnnxEmbeddingAdapter, poolTokenEmbeddings, l2NormalizeVector, buildWorkerBootstrapSource } = await import(
-      pathToFileURL(onnxBundle18).href
-    );
+    const {
+      OnnxEmbeddingAdapter,
+      poolTokenEmbeddings,
+      l2NormalizeVector,
+      buildWorkerBootstrapSource,
+      buildStandaloneTransformersWorkerSource,
+      createBrowserOnnxWorkerSession,
+    } = await import(pathToFileURL(onnxBundle18).href);
+    const { OnnxRuntimeManager } = await import(pathToFileURL(resolve(tmpWork, 'onnx-rt-s17.mjs')).href);
     const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle18).href);
 
     // 1) Pure pooling + L2 math against independent hand-computed values
@@ -5340,6 +5482,224 @@ try {
     const pLast = l2NormalizeVector(poolTokenEmbeddings(hidden, 3, 2, mask, 'last-token'));
     assert.ok(Math.abs(pLast[0] - 1 / Math.sqrt(10)) < 1e-5 && Math.abs(pLast[1] - 3 / Math.sqrt(10)) < 1e-5);
     assert.ok(buildWorkerBootstrapSource('console.log(1);').includes('delete globalThis.process'));
+    const standaloneSrc = buildStandaloneTransformersWorkerSource();
+    assert.ok(standaloneSrc.includes('delete globalThis.process'), 'Standalone worker must strip globalThis.process');
+    assert.ok(standaloneSrc.includes('useCustomCache') && standaloneSrc.includes('allowRemoteModels = false'));
+    assert.ok(standaloneSrc.includes('wasmPaths') && standaloneSrc.includes('AutoTokenizer') && standaloneSrc.includes('AutoModel'));
+
+    // 1b) Real YOLO v1.7.0 component protocol contract + in-memory metadata synthesis + transformers-esm Worker protocol
+    {
+      const protoRoot = resolve(tmpWork, 's18-proto');
+      const yoloRtProtoDir = resolve(protoRoot, 'yolo-rt/h1');
+      const owProtoDir = resolve(protoRoot, 'ow-no-cfg/all-MiniLM-L6-v2');
+      const fp16ProtoDir = resolve(protoRoot, 'yolo-fp16/bge-m3-fp16');
+      const tfRtDir = resolve(protoRoot, 'tf-rt/embedding-engine');
+      mkdirSync(resolve(yoloRtProtoDir, 'assets'), { recursive: true });
+      mkdirSync(owProtoDir, { recursive: true });
+      mkdirSync(resolve(fp16ProtoDir, 'onnx'), { recursive: true });
+      mkdirSync(tfRtDir, { recursive: true });
+
+      const owOnnxBytes = Buffer.from('OW_FAKE_ONNX_BYTES');
+      const owTokBytes = Buffer.from(JSON.stringify({ version: '1.0', model: { type: 'WordPiece', vocab: { '[CLS]': 101 } } }), 'utf8');
+      writeFileSync(resolve(owProtoDir, 'model.onnx'), owOnnxBytes);
+      writeFileSync(resolve(owProtoDir, 'tokenizer.json'), owTokBytes);
+
+      const fp16OnnxBytes = Buffer.from('FP16_FAKE_ONNX_BYTES');
+      writeFileSync(resolve(fp16ProtoDir, 'config.json'), JSON.stringify({ model_type: 'xlm-roberta', hidden_size: 1024, architectures: ['XLMRobertaModel'] }), 'utf8');
+      writeFileSync(resolve(fp16ProtoDir, 'tokenizer.json'), JSON.stringify({ version: '1.0' }), 'utf8');
+      writeFileSync(resolve(fp16ProtoDir, 'tokenizer_config.json'), JSON.stringify({ tokenizer_class: 'XLMRobertaTokenizer' }), 'utf8');
+      writeFileSync(resolve(fp16ProtoDir, 'onnx/model_fp16.onnx'), fp16OnnxBytes);
+
+      writeFileSync(resolve(yoloRtProtoDir, 'assets/ort-wasm-simd-threaded.asyncify.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+      writeFileSync(resolve(yoloRtProtoDir, 'assets/ort-wasm-simd-threaded.asyncify.mjs'), Buffer.from('// ort glue', 'utf8'));
+      const yoloComponentEntry = [
+        'globalThis.__yolo_register_runtime_component__({',
+        "  id: 'embedding-engine',",
+        '  create() {',
+        '    return {',
+        '      probeEnvironment() { return { ok: true, webgpu: false, threads: 1 }; },',
+        '      async createSession(opts) {',
+        '        globalThis.__capturedYoloCalls = globalThis.__capturedYoloCalls || [];',
+        '        const wasmBin = await opts.loadWasm("ort-wasm-simd-threaded.asyncify.wasm");',
+        '        const wasmMjs = await opts.loadWasm("ort-wasm-simd-threaded.asyncify.mjs");',
+        '        const cfgBytes = await opts.loadModelFile("config.json");',
+        '        const tokBytes = await opts.loadModelFile("tokenizer.json");',
+        '        const tokCfgBytes = await opts.loadModelFile("tokenizer_config.json");',
+        '        const onnxKey = opts.spec.dtype === "fp16" ? "onnx/model_fp16.onnx" : "onnx/model_quantized.onnx";',
+        '        const onnxBytes = await opts.loadModelFile(onnxKey);',
+        '        let optMissing = false;',
+        '        try { await opts.loadModelFile("onnx/model_fp16.onnx_data"); } catch { optMissing = true; }',
+        '        globalThis.__capturedYoloCalls.push({',
+        '          device: opts.device,',
+        '          spec: opts.spec,',
+        '          wasmIsU8: wasmBin instanceof Uint8Array && wasmMjs instanceof Uint8Array,',
+        '          cfg: JSON.parse(new TextDecoder().decode(cfgBytes)),',
+        '          tokCfg: JSON.parse(new TextDecoder().decode(tokCfgBytes)),',
+        '          tokLen: tokBytes.byteLength,',
+        '          onnxText: new TextDecoder().decode(onnxBytes),',
+        '          optMissing,',
+        '        });',
+        '        return {',
+        '          async embed(texts) {',
+        '            return texts.map(() => { const v = new Float32Array(opts.spec.dimension); v[0] = 3; v[1] = 4; return v; });',
+        '          },',
+        '          async dispose() {},',
+        '        };',
+        '      },',
+        '      async dispose() {},',
+        '    };',
+        '  },',
+        '});',
+      ].join('\n');
+      writeFileSync(resolve(yoloRtProtoDir, 'entry.js'), yoloComponentEntry, 'utf8');
+
+      const sentinelFn = () => {};
+      globalThis.__yolo_register_runtime_component__ = sentinelFn;
+      globalThis.__capturedYoloCalls = [];
+      try {
+        const rtProtoYolo = new OnnxRuntimeManager({
+          pluginRuntimeDir: resolve(protoRoot, 'no-managed'),
+          yoloRuntimeDirOverride: resolve(protoRoot, 'yolo-rt'),
+          probeWebGpu: async () => ({ supported: false, shaderF16: false }),
+        });
+
+        const owAdapter = new OnnxEmbeddingAdapter({
+          target: {
+            modelId: 'all-MiniLM-L6-v2',
+            localDir: owProtoDir,
+            onnxFile: resolve(owProtoDir, 'model.onnx'),
+            tokenizerFile: resolve(owProtoDir, 'tokenizer.json'),
+            configFile: null,
+            dimension: 384,
+            quantization: 'fp32',
+            pooling: 'mean',
+          },
+          device: 'cpu',
+          runtimeManager: rtProtoYolo,
+        });
+        const owVecs = await owAdapter.embed(['hello yolo component protocol']);
+        assert.equal(owVecs.length, 1);
+        assert.equal(owVecs[0].length, 384);
+        assert.ok(Math.abs(owVecs[0][0] - 0.6) < 1e-5 && Math.abs(owVecs[0][1] - 0.8) < 1e-5);
+        assert.equal(existsSync(resolve(owProtoDir, 'config.json')), false, 'Must NEVER write synthesized config.json to OpenWhispr dir');
+        assert.equal(existsSync(resolve(owProtoDir, 'tokenizer_config.json')), false, 'Must NEVER write synthesized tokenizer_config.json');
+        await owAdapter.dispose();
+
+        const fp16Adapter = new OnnxEmbeddingAdapter({
+          target: {
+            modelId: 'bge-m3-fp16',
+            localDir: fp16ProtoDir,
+            onnxFile: resolve(fp16ProtoDir, 'onnx/model_fp16.onnx'),
+            tokenizerFile: resolve(fp16ProtoDir, 'tokenizer.json'),
+            configFile: resolve(fp16ProtoDir, 'config.json'),
+            dimension: 1024,
+            quantization: 'fp16',
+            pooling: 'cls',
+          },
+          device: 'cpu',
+          runtimeManager: rtProtoYolo,
+        });
+        const fp16Vecs = await fp16Adapter.embed(['hello fp16']);
+        assert.equal(fp16Vecs[0].length, 1024);
+        await fp16Adapter.dispose();
+
+        assert.equal(globalThis.__yolo_register_runtime_component__, sentinelFn, 'Must restore pre-existing global hook');
+        assert.equal(globalThis.__capturedYoloCalls.length, 2);
+        const owCall = globalThis.__capturedYoloCalls[0];
+        assert.equal(owCall.device, 'wasm');
+        assert.equal(owCall.spec.dtype, 'q8');
+        assert.equal(owCall.spec.pooling, 'mean');
+        assert.equal(owCall.spec.normalize, true);
+        assert.equal(owCall.wasmIsU8, true);
+        assert.equal(owCall.cfg.model_type, 'bert');
+        assert.equal(owCall.tokCfg.tokenizer_class, 'BertTokenizer');
+        assert.equal(owCall.onnxText, 'OW_FAKE_ONNX_BYTES');
+        assert.equal(owCall.optMissing, true);
+
+        const fp16Call = globalThis.__capturedYoloCalls[1];
+        assert.equal(fp16Call.spec.dtype, 'fp16');
+        assert.equal(fp16Call.onnxText, 'FP16_FAKE_ONNX_BYTES');
+      } finally {
+        delete globalThis.__yolo_register_runtime_component__;
+        delete globalThis.__capturedYoloCalls;
+      }
+
+      // Test standalone transformers-esm Worker protocol dispatch
+      writeFileSync(resolve(tfRtDir, 'transformers.min.js'), '// mock transformers bundle', 'utf8');
+      writeFileSync(resolve(tfRtDir, 'ort-wasm-simd-threaded.jsep.mjs'), '// mock ort jsep mjs', 'utf8');
+      writeFileSync(resolve(tfRtDir, 'ort-wasm-simd-threaded.jsep.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+      writeFileSync(resolve(tfRtDir, 'manifest.json'), JSON.stringify({ version: '3.5.1', managedBy: 'thoughtdag' }), 'utf8');
+
+      const prevWorker = globalThis.Worker;
+      const prevBlob = globalThis.Blob;
+      const prevCreateUrl = globalThis.URL?.createObjectURL;
+      const prevRevokeUrl = globalThis.URL?.revokeObjectURL;
+      const workerMsgs = [];
+      class MockWorker {
+        constructor() {
+          this.onmessage = null;
+          this.onerror = null;
+        }
+        postMessage(msg) {
+          workerMsgs.push(msg);
+          if (msg.type === 'init') {
+            queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ready: true } } }));
+          } else if (msg.type === 'embed') {
+            const vec = new Float32Array([0.6, 0.8, 0, 0]);
+            queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { vectors: [vec.buffer] } } }));
+          }
+        }
+        terminate() {}
+      }
+      globalThis.Worker = MockWorker;
+      globalThis.Blob = class { constructor(parts) { this.parts = parts; } };
+      if (globalThis.URL) {
+        globalThis.URL.createObjectURL = () => 'blob:mock-tf-worker';
+        globalThis.URL.revokeObjectURL = () => {};
+      }
+      try {
+        const tfSess = await createBrowserOnnxWorkerSession({
+          modelId: 'all-MiniLM-L6-v2',
+          localDir: owProtoDir,
+          onnxFile: resolve(owProtoDir, 'model.onnx'),
+          tokenizerFile: resolve(owProtoDir, 'tokenizer.json'),
+          configFile: null,
+          quantization: 'fp32',
+          pooling: 'mean',
+          requestedDevice: 'cpu',
+          executionProvider: 'wasm',
+          dimension: 4,
+          onnxBuffer: owOnnxBytes.buffer.slice(owOnnxBytes.byteOffset, owOnnxBytes.byteOffset + owOnnxBytes.byteLength),
+          tokenizerBuffer: owTokBytes.buffer.slice(owTokBytes.byteOffset, owTokBytes.byteOffset + owTokBytes.byteLength),
+          configBuffer: null,
+          entryFile: resolve(tfRtDir, 'transformers.min.js'),
+          runtimeKind: 'transformers-esm',
+          wasmDir: tfRtDir,
+          wasmBuffers: {
+            'ort-wasm-simd-threaded.jsep.mjs': new Uint8Array([1, 2]).buffer,
+            'ort-wasm-simd-threaded.jsep.wasm': new Uint8Array([3, 4]).buffer,
+          },
+        });
+        const tfOut = await tfSess.embed(['standalone worker check']);
+        assert.equal(tfOut.embeddings?.length, 1);
+        assert.equal(tfOut.embeddings[0].length, 4);
+        assert.equal(workerMsgs[0]?.type, 'init');
+        assert.ok(workerMsgs[0]?.transformersBuffer instanceof ArrayBuffer);
+        assert.ok(workerMsgs[0]?.modelFiles?.['config.json'] instanceof ArrayBuffer);
+        assert.ok(workerMsgs[0]?.modelFiles?.['tokenizer_config.json'] instanceof ArrayBuffer);
+        assert.ok(workerMsgs[0]?.modelFiles?.['onnx/model_quantized.onnx'] instanceof ArrayBuffer);
+        await tfSess.dispose();
+      } finally {
+        if (prevWorker === undefined) delete globalThis.Worker;
+        else globalThis.Worker = prevWorker;
+        if (prevBlob === undefined) delete globalThis.Blob;
+        else globalThis.Blob = prevBlob;
+        if (globalThis.URL) {
+          globalThis.URL.createObjectURL = prevCreateUrl;
+          globalThis.URL.revokeObjectURL = prevRevokeUrl;
+        }
+      }
+    }
 
     // 2) 0-byte in-place load from external OpenWhispr-style directory + GPU->WASM fallback + Idle TTL
     const s18Root = resolve(tmpWork, 's18-root');
@@ -5538,7 +5898,7 @@ try {
       openNote: async () => {},
       createFile: async () => ({ mtime: 1000 }),
       appendFile: async () => ({ mtime: 1000 }),
-      readVaultPolicyFile: async () => null,
+      readVaultPolicyFile: async () => ({ path: 'vault-policy.json', raw: l1PdfPolicyJson }),
       getYoloPlugin: () => null,
     };
 
@@ -5635,9 +5995,9 @@ try {
     const srv19 = http.createServer((req, res) => {
       const u = (req.url || '').split('?')[0];
       const map = {
-        '/rt/entry.js': rtEntry19,
-        '/rt/assets/ort-wasm-simd-threaded.asyncify.mjs': rtMjs19,
-        '/rt/assets/ort-wasm-simd-threaded.asyncify.wasm': rtWasm19,
+        '/rt/transformers.min.js': rtEntry19,
+        '/rt/ort-wasm-simd-threaded.jsep.mjs': rtMjs19,
+        '/rt/ort-wasm-simd-threaded.jsep.wasm': rtWasm19,
         '/Xenova/bge-small-zh-v1.5/resolve/main/config.json': cfg19,
         '/Xenova/bge-small-zh-v1.5/resolve/main/tokenizer.json': tok19,
         '/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx': onnx19,

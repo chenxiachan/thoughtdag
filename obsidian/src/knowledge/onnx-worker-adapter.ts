@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import type { OnnxRuntimeManager, WebGpuCapability } from './onnx-runtime-manager';
+import type { OnnxRuntimeKind, OnnxRuntimeManager, WebGpuCapability } from './onnx-runtime-manager';
 import {
   VaultSecurityError,
   type EmbeddingEnginePort,
@@ -37,6 +37,7 @@ export interface OnnxWorkerInitPayload {
   tokenizerBuffer: ArrayBuffer;
   configBuffer: ArrayBuffer | null;
   entryFile: string | null;
+  runtimeKind?: OnnxRuntimeKind | null;
   wasmDir: string | null;
   wasmBuffers: Record<string, ArrayBuffer>;
 }
@@ -194,7 +195,9 @@ function collectWasmBuffers(wasmDir: string | null): Record<string, ArrayBuffer>
   if (!wasmDir || !existsSync(wasmDir)) return out;
   try {
     for (const name of readdirSync(wasmDir)) {
-      if (!/\.(wasm|mjs|js)$/i.test(name)) continue;
+      const lower = name.toLowerCase();
+      if (lower === 'entry.js' || lower === 'transformers.min.js') continue;
+      if (!lower.endsWith('.wasm') && !(lower.startsWith('ort-') && /\.(mjs|js)$/.test(lower))) continue;
       const full = path.join(wasmDir, name);
       if (!statSync(full).isFile()) continue;
       out[name] = safeReadFileBuffer(full);
@@ -205,37 +208,498 @@ function collectWasmBuffers(wasmDir: string | null): Record<string, ArrayBuffer>
   return out;
 }
 
-async function defaultProbeWebGpu(): Promise<WebGpuCapability> {
+interface YoloRuntimeSession {
+  embed(texts: string[], signal?: AbortSignal): Promise<Float32Array[]>;
+  dispose(): Promise<void>;
+}
+
+interface YoloRuntimeComponentInstance {
+  probeEnvironment(): { ok: boolean; reason?: string; webgpu?: boolean; threads?: number };
+  createSession(opts: {
+    loadWasm: (assetName: string, signal?: AbortSignal) => Promise<Uint8Array>;
+    loadModelFile: (relPath: string, signal?: AbortSignal) => Promise<Uint8Array>;
+    spec: {
+      dimension: number;
+      pooling: LocalModelPooling;
+      normalize: boolean;
+      maxTokens: number;
+      dtype: 'fp16' | 'q8';
+    };
+    device: 'webgpu' | 'wasm';
+    signal?: AbortSignal;
+  }): Promise<YoloRuntimeSession>;
+  dispose(): Promise<void>;
+}
+
+interface YoloRuntimeComponentDescriptor {
+  id: string;
+  create(): YoloRuntimeComponentInstance;
+}
+
+interface PreparedOnnxModelBundle {
+  files: Map<string, Uint8Array>;
+  spec: {
+    dimension: number;
+    pooling: LocalModelPooling;
+    normalize: boolean;
+    maxTokens: number;
+    dtype: 'fp16' | 'q8';
+  };
+}
+
+function parseJsonBufferSafe(buf: ArrayBuffer | null): Record<string, unknown> | null {
+  if (!buf) return null;
   try {
-    const nav = globalThis.navigator as {
-      gpu?: { requestAdapter?: () => Promise<{ features?: { has?: (feat: string) => boolean } } | null> };
-    } | undefined;
-    if (!nav?.gpu?.requestAdapter) return { supported: false, shaderF16: false };
-    const adapter = await nav.gpu.requestAdapter();
-    if (!adapter) return { supported: false, shaderF16: false };
-    return { supported: true, shaderF16: Boolean(adapter.features?.has?.('shader-f16')) };
+    const raw = Buffer.from(buf).toString('utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
-    return { supported: false, shaderF16: false };
+    return null;
   }
 }
 
-export async function createBrowserOnnxWorkerSession(
+function readOptionalDiskJson(filePath: string): { bytes: Uint8Array; json: Record<string, unknown> | null } | null {
+  try {
+    if (!existsSync(filePath) || !statSync(filePath).isFile()) return null;
+    const raw = readFileSync(filePath);
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const obj = JSON.parse(raw.toString('utf8')) as unknown;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        parsed = obj as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+    return { bytes: new Uint8Array(raw), json: parsed };
+  } catch {
+    return null;
+  }
+}
+
+function extractNumericField(obj: Record<string, unknown> | null, keys: string[]): number | null {
+  if (!obj) return null;
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.round(v);
+  }
+  return null;
+}
+
+function detectModelFamily(
+  modelId: string,
+  configJson: Record<string, unknown> | null,
+  tokenizerJson: Record<string, unknown> | null,
+): 'xlm-roberta' | 'qwen3' | 'bert' {
+  const mt = typeof configJson?.model_type === 'string' ? configJson.model_type.toLowerCase() : '';
+  if (mt.includes('xlm-roberta') || /bge-m3/i.test(modelId)) return 'xlm-roberta';
+  if (mt.includes('qwen3') || /qwen3/i.test(modelId)) return 'qwen3';
+  const added = Array.isArray(tokenizerJson?.added_tokens) ? tokenizerJson.added_tokens : [];
+  if (added.some((t) => t && typeof t === 'object' && (t as { content?: unknown }).content === '<s>')) {
+    return 'xlm-roberta';
+  }
+  return 'bert';
+}
+
+function buildPreparedModelBundle(payload: OnnxWorkerInitPayload): PreparedOnnxModelBundle {
+  const files = new Map<string, Uint8Array>();
+  const configJson = parseJsonBufferSafe(payload.configBuffer);
+  const tokenizerJson = parseJsonBufferSafe(payload.tokenizerBuffer);
+  const tokCfgDisk = payload.localDir ? readOptionalDiskJson(path.join(payload.localDir, 'tokenizer_config.json')) : null;
+  const specialTokDisk = payload.localDir ? readOptionalDiskJson(path.join(payload.localDir, 'special_tokens_map.json')) : null;
+
+  const family = detectModelFamily(payload.modelId, configJson, tokenizerJson);
+  const dimension =
+    (typeof payload.dimension === 'number' && Number.isFinite(payload.dimension) && payload.dimension > 0
+      ? Math.round(payload.dimension)
+      : null) ??
+    extractNumericField(configJson, ['hidden_size', 'd_model', 'dim', 'n_embd', 'embedding_size']) ??
+    384;
+
+  const rawMaxLen =
+    extractNumericField(tokCfgDisk?.json ?? null, ['model_max_length']) ??
+    extractNumericField(configJson, ['max_position_embeddings']) ??
+    512;
+  const maxTokens = Math.max(64, Math.min(2048, rawMaxLen));
+
+  const vocabObj =
+    tokenizerJson?.model && typeof tokenizerJson.model === 'object'
+      ? (tokenizerJson.model as { vocab?: unknown }).vocab
+      : null;
+  const inferredVocabSize =
+    vocabObj && typeof vocabObj === 'object' && !Array.isArray(vocabObj)
+      ? Math.max(1000, Object.keys(vocabObj).length)
+      : Array.isArray(vocabObj)
+        ? Math.max(1000, vocabObj.length)
+        : undefined;
+
+  if (payload.configBuffer) {
+    files.set('config.json', new Uint8Array(payload.configBuffer));
+  } else {
+    const synthCfg =
+      family === 'xlm-roberta'
+        ? {
+            model_type: 'xlm-roberta',
+            architectures: ['XLMRobertaModel'],
+            hidden_size: dimension,
+            max_position_embeddings: 8194,
+            type_vocab_size: 1,
+            ...(inferredVocabSize ? { vocab_size: inferredVocabSize } : {}),
+          }
+        : family === 'qwen3'
+          ? {
+              model_type: 'qwen3',
+              architectures: ['Qwen3Model'],
+              hidden_size: dimension,
+              max_position_embeddings: 32768,
+            }
+          : {
+              model_type: 'bert',
+              architectures: ['BertModel'],
+              hidden_size: dimension,
+              max_position_embeddings: 512,
+              type_vocab_size: 2,
+              ...(inferredVocabSize ? { vocab_size: inferredVocabSize } : {}),
+            };
+    files.set('config.json', Buffer.from(JSON.stringify(synthCfg), 'utf8'));
+  }
+
+  files.set('tokenizer.json', new Uint8Array(payload.tokenizerBuffer));
+
+  if (tokCfgDisk) {
+    files.set('tokenizer_config.json', tokCfgDisk.bytes);
+  } else {
+    const synthTokCfg =
+      family === 'xlm-roberta'
+        ? {
+            tokenizer_class: 'XLMRobertaTokenizer',
+            model_max_length: maxTokens,
+            bos_token: '<s>',
+            cls_token: '<s>',
+            eos_token: '</s>',
+            sep_token: '</s>',
+            pad_token: '<pad>',
+            unk_token: '<unk>',
+            mask_token: '<mask>',
+          }
+        : family === 'qwen3'
+          ? {
+              tokenizer_class: 'Qwen2Tokenizer',
+              model_max_length: maxTokens,
+            }
+          : {
+              tokenizer_class: 'BertTokenizer',
+              model_max_length: maxTokens,
+              do_lower_case: true,
+              cls_token: '[CLS]',
+              sep_token: '[SEP]',
+              pad_token: '[PAD]',
+              unk_token: '[UNK]',
+              mask_token: '[MASK]',
+            };
+    files.set('tokenizer_config.json', Buffer.from(JSON.stringify(synthTokCfg), 'utf8'));
+  }
+
+  if (specialTokDisk) {
+    files.set('special_tokens_map.json', specialTokDisk.bytes);
+  }
+
+  const onnxBase = path.basename(payload.onnxFile || '').toLowerCase();
+  const isFp16 = payload.quantization === 'fp16' || onnxBase.includes('fp16');
+  const dtype: 'fp16' | 'q8' = isFp16 ? 'fp16' : 'q8';
+  const virtualOnnxKey = isFp16 ? 'onnx/model_fp16.onnx' : 'onnx/model_quantized.onnx';
+  files.set(virtualOnnxKey, new Uint8Array(payload.onnxBuffer));
+
+  const externalDataCandidates = [
+    payload.onnxFile ? `${payload.onnxFile}_data` : '',
+    payload.localDir ? path.join(payload.localDir, `${virtualOnnxKey}_data`) : '',
+  ].filter(Boolean);
+  for (const dataPath of externalDataCandidates) {
+    try {
+      if (existsSync(dataPath) && statSync(dataPath).isFile()) {
+        files.set(`${virtualOnnxKey}_data`, new Uint8Array(readFileSync(dataPath)));
+        break;
+      }
+    } catch {
+      /* ignore optional external data errors */
+    }
+  }
+
+  return {
+    files,
+    spec: {
+      dimension,
+      pooling: payload.pooling,
+      normalize: true,
+      maxTokens,
+      dtype,
+    },
+  };
+}
+
+let yoloRegisterChain: Promise<void> = Promise.resolve();
+
+async function loadYoloComponentDescriptor(
+  entrySource: string,
+  signal?: AbortSignal,
+): Promise<YoloRuntimeComponentDescriptor> {
+  const run = async (): Promise<YoloRuntimeComponentDescriptor> => {
+    if (signal?.aborted) {
+      throw new VaultSecurityError(499, 'YOLO component load aborted');
+    }
+    const g = globalThis as Record<string, unknown>;
+    const hookKey = '__yolo_register_runtime_component__';
+    const hadHook = Object.prototype.hasOwnProperty.call(g, hookKey);
+    const prevHook = g[hookKey];
+    let captured: YoloRuntimeComponentDescriptor | null = null;
+    let regCount = 0;
+
+    g[hookKey] = (desc: unknown) => {
+      regCount++;
+      const d = desc as Partial<YoloRuntimeComponentDescriptor> | null;
+      if (!d || d.id !== 'embedding-engine' || typeof d.create !== 'function') {
+        throw new Error('Invalid YOLO embedding-engine runtime component descriptor');
+      }
+      captured = d as YoloRuntimeComponentDescriptor;
+    };
+
+    try {
+      let evalSucceeded = false;
+      try {
+        const fn = new Function(entrySource) as () => void;
+        fn();
+        evalSucceeded = true;
+      } catch (evalErr) {
+        if (typeof document === 'undefined' || !document.head || typeof Blob === 'undefined' || typeof URL?.createObjectURL !== 'function') {
+          throw evalErr;
+        }
+      }
+
+      if (!evalSucceeded) {
+        const blobUrl = URL.createObjectURL(new Blob([entrySource], { type: 'text/javascript' }));
+        const script = document.createElement('script');
+        try {
+          await new Promise<void>((resolve, reject) => {
+            script.src = blobUrl;
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error('Failed to load YOLO runtime component script'));
+            document.head.appendChild(script);
+          });
+        } finally {
+          script.remove();
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      if (regCount !== 1 || !captured) {
+        throw new Error('YOLO runtime entry.js did not register embedding-engine component');
+      }
+      return captured;
+    } finally {
+      if (hadHook) g[hookKey] = prevHook;
+      else delete g[hookKey];
+    }
+  };
+
+  const next = yoloRegisterChain.then(run, run);
+  yoloRegisterChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+async function createYoloComponentOnnxSession(
+  payload: OnnxWorkerInitPayload,
+  entrySource: string,
+  signal?: AbortSignal,
+): Promise<OnnxWorkerSession> {
+  const bundle = buildPreparedModelBundle(payload);
+  const descriptor = await loadYoloComponentDescriptor(entrySource, signal);
+  const component = descriptor.create();
+
+  try {
+    const probe = component.probeEnvironment();
+    if (!probe?.ok) {
+      throw new VaultSecurityError(501, `YOLO embedding runtime environment unsupported: ${probe?.reason || 'unknown'}`);
+    }
+
+    const session = await component.createSession({
+      device: payload.executionProvider,
+      signal,
+      spec: bundle.spec,
+      loadWasm: async (assetName: string) => {
+        const buf = payload.wasmBuffers[assetName];
+        if (!buf) {
+          throw new VaultSecurityError(404, `Missing YOLO runtime WASM asset: ${assetName}`);
+        }
+        return new Uint8Array(buf.slice(0));
+      },
+      loadModelFile: async (relPath: string) => {
+        const bytes = bundle.files.get(relPath);
+        if (!bytes) {
+          throw new VaultSecurityError(404, `Optional/missing model file: ${relPath}`);
+        }
+        return new Uint8Array(bytes);
+      },
+    });
+
+    return {
+      embed: async (texts: string[], embedSignal?: AbortSignal) => {
+        const vectors = await session.embed(texts, embedSignal);
+        return { embeddings: vectors };
+      },
+      dispose: async () => {
+        await Promise.resolve(session.dispose()).catch(() => {});
+        await Promise.resolve(component.dispose()).catch(() => {});
+      },
+    };
+  } catch (err) {
+    await Promise.resolve(component.dispose()).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Build the self-contained module Web Worker source for ThoughtDAG-managed `@huggingface/transformers` ESM runtimes.
+ */
+export function buildStandaloneTransformersWorkerSource(): string {
+  const body = [
+    'let tfMod = null;',
+    'let tokenizer = null;',
+    'let model = null;',
+    'let activeSpec = null;',
+    'const blobUrls = [];',
+    'function resolveCacheKey(rawUrl, keys) {',
+    '  const clean = String(rawUrl || "").split("#", 1)[0].split("?", 1)[0];',
+    '  let decoded = clean;',
+    '  try { decoded = decodeURIComponent(clean); } catch {}',
+    '  for (const k of keys) {',
+    '    if (decoded === k || decoded.endsWith("/" + k)) return k;',
+    '  }',
+    '  return undefined;',
+    '}',
+    'function findWasmAsset(wasmBuffers, suffix) {',
+    '  for (const [k, v] of Object.entries(wasmBuffers || {})) {',
+    '    if (k.toLowerCase().endsWith(suffix)) return v;',
+    '  }',
+    '  return null;',
+    '}',
+    'self.onmessage = async (ev) => {',
+    '  const msg = ev.data || {};',
+    '  const id = msg.id;',
+    '  try {',
+    '    if (msg.type === "init") {',
+    '      const tfBlob = new Blob([msg.transformersBuffer], { type: "text/javascript" });',
+    '      const tfUrl = URL.createObjectURL(tfBlob);',
+    '      blobUrls.push(tfUrl);',
+    '      tfMod = await import(tfUrl);',
+    '      const fileMap = new Map(Object.entries(msg.modelFiles || {}).map(([k, buf]) => [k, new Uint8Array(buf)]));',
+    '      const env = tfMod.env;',
+    '      env.allowRemoteModels = false;',
+    '      env.allowLocalModels = true;',
+    '      env.useBrowserCache = false;',
+    '      env.useFSCache = false;',
+    '      env.useFS = false;',
+    '      env.useCustomCache = true;',
+    '      env.customCache = {',
+    '        async match(req) {',
+    '          const url = typeof req === "string" ? req : req.url;',
+    '          const key = resolveCacheKey(url, fileMap.keys());',
+    '          if (!key) return undefined;',
+    '          const bytes = fileMap.get(key);',
+    '          return bytes ? new Response(bytes) : undefined;',
+    '        },',
+    '        async put() {},',
+    '      };',
+    '      const mjsBuf = findWasmAsset(msg.wasmBuffers, ".mjs");',
+    '      const wasmBuf = findWasmAsset(msg.wasmBuffers, ".wasm");',
+    '      if (!mjsBuf || !wasmBuf) throw new Error("Missing ORT JSEP WASM runtime assets");',
+    '      const mjsUrl = URL.createObjectURL(new Blob([mjsBuf], { type: "text/javascript" }));',
+    '      const wasmUrl = URL.createObjectURL(new Blob([wasmBuf], { type: "application/wasm" }));',
+    '      blobUrls.push(mjsUrl, wasmUrl);',
+    '      if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {',
+    '        env.backends.onnx.wasm.wasmPaths = { mjs: mjsUrl, wasm: wasmUrl };',
+    '        env.backends.onnx.wasm.proxy = false;',
+    '        env.backends.onnx.wasm.simd = true;',
+    '        env.backends.onnx.wasm.numThreads = globalThis.crossOriginIsolated === true ? Math.max(1, Math.min(4, navigator.hardwareConcurrency || 1)) : 1;',
+    '      }',
+    '      activeSpec = msg.spec || { pooling: "mean", maxTokens: 512, dtype: "q8" };',
+    '      const modelId = "thoughtdag-local-embedding";',
+    '      tokenizer = await tfMod.AutoTokenizer.from_pretrained(modelId);',
+    '      model = await tfMod.AutoModel.from_pretrained(modelId, { device: msg.executionProvider || "wasm", dtype: activeSpec.dtype || "q8" });',
+    '      self.postMessage({ id, ok: true, result: { ready: true } });',
+    '      return;',
+    '    }',
+    '    if (msg.type === "embed") {',
+    '      if (!tokenizer || !model || !tfMod) throw new Error("Transformers ONNX worker is not initialized");',
+    '      const texts = Array.isArray(msg.texts) ? msg.texts : [];',
+    '      const maxLen = (msg.maxTokens || activeSpec?.maxTokens || 512);',
+    '      const pooling = msg.pooling || activeSpec?.pooling || "mean";',
+    '      const encoded = tokenizer([...texts], { padding: true, truncation: true, max_length: maxLen });',
+    '      const out = await model(encoded);',
+    '      let tensor = out.last_hidden_state ?? out.token_embeddings ?? out.logits ?? out.sentence_embedding;',
+    '      if (!tensor) throw new Error("ONNX model produced no usable embedding tensor");',
+    '      if (Array.isArray(tensor.dims) && tensor.dims.length === 3) {',
+    '        if (pooling === "mean") tensor = tfMod.mean_pooling(tensor, encoded.attention_mask);',
+    '        else if (pooling === "last-token") tensor = tensor.slice(null, -1);',
+    '        else tensor = tensor.slice(null, 0);',
+    '      }',
+    '      tensor = tensor.normalize(2, -1);',
+    '      const rows = tensor.tolist();',
+    '      const buffers = rows.map((row) => Float32Array.from(row).buffer);',
+    '      self.postMessage({ id, ok: true, result: { vectors: buffers } }, buffers);',
+    '      return;',
+    '    }',
+    '    if (msg.type === "dispose") {',
+    '      try { if (model && typeof model.dispose === "function") await model.dispose(); } catch {}',
+    '      model = null;',
+    '      tokenizer = null;',
+    '      for (const u of blobUrls.splice(0)) { try { URL.revokeObjectURL(u); } catch {} }',
+    '      self.postMessage({ id, ok: true, result: { disposed: true } });',
+    '      return;',
+    '    }',
+    '    throw new Error("Unsupported ONNX worker command: " + String(msg.type));',
+    '  } catch (err) {',
+    '    self.postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err) });',
+    '  }',
+    '};',
+  ].join('\n');
+  return buildWorkerBootstrapSource(body);
+}
+
+async function createStandaloneTransformersWorkerSession(
   payload: OnnxWorkerInitPayload,
   signal?: AbortSignal,
 ): Promise<OnnxWorkerSession> {
-  if (signal?.aborted) {
-    throw new VaultSecurityError(499, 'ONNX worker initialization aborted');
-  }
   if (!payload.entryFile || !existsSync(payload.entryFile)) {
-    throw new VaultSecurityError(503, 'ONNX Web Worker runtime entry.js is not installed');
+    throw new VaultSecurityError(503, 'ThoughtDAG transformers.min.js runtime is not installed');
   }
   if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL?.createObjectURL !== 'function') {
     throw new VaultSecurityError(501, 'Browser Web Worker API is unavailable in this runtime');
   }
+  const bundle = buildPreparedModelBundle(payload);
+  const transformersBuffer = safeReadFileBuffer(payload.entryFile);
+  const modelFilesRecord: Record<string, ArrayBuffer> = {};
+  const transferables: Transferable[] = [transformersBuffer];
 
-  const entrySource = readFileSync(payload.entryFile, 'utf8');
-  const wrappedSource = buildWorkerBootstrapSource(entrySource);
-  const blobUrl = URL.createObjectURL(new Blob([wrappedSource], { type: 'text/javascript' }));
+  for (const [k, bytes] of bundle.files.entries()) {
+    const ab = new Uint8Array(bytes).buffer;
+    modelFilesRecord[k] = ab;
+    transferables.push(ab);
+  }
+  const wasmBuffersRecord: Record<string, ArrayBuffer> = {};
+  for (const [k, buf] of Object.entries(payload.wasmBuffers)) {
+    const ab = new Uint8Array(buf).buffer;
+    wasmBuffersRecord[k] = ab;
+    transferables.push(ab);
+  }
+
+  const workerSource = buildStandaloneTransformersWorkerSource();
+  const blobUrl = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
   const worker = new Worker(blobUrl, { type: 'module' });
 
   let reqSeq = 1;
@@ -304,24 +768,15 @@ export async function createBrowserOnnxWorkerSession(
   };
 
   try {
-    const transferables: Transferable[] = [payload.onnxBuffer, payload.tokenizerBuffer];
-    if (payload.configBuffer) transferables.push(payload.configBuffer);
-    for (const buf of Object.values(payload.wasmBuffers)) {
-      transferables.push(buf);
-    }
-
     await rpc(
       'init',
       {
         modelId: payload.modelId,
-        quantization: payload.quantization,
-        pooling: payload.pooling,
         executionProvider: payload.executionProvider,
-        dimension: payload.dimension,
-        onnxBuffer: payload.onnxBuffer,
-        tokenizerBuffer: payload.tokenizerBuffer,
-        configBuffer: payload.configBuffer,
-        wasmBuffers: payload.wasmBuffers,
+        spec: bundle.spec,
+        transformersBuffer,
+        modelFiles: modelFilesRecord,
+        wasmBuffers: wasmBuffersRecord,
       },
       transferables,
       signal,
@@ -333,8 +788,16 @@ export async function createBrowserOnnxWorkerSession(
 
   return {
     embed: async (texts: string[], embedSignal?: AbortSignal) => {
-      const result = (await rpc('embed', { texts, pooling: payload.pooling }, [], embedSignal)) as OnnxWorkerEmbedOutput;
-      return result;
+      const res = (await rpc(
+        'embed',
+        { texts, pooling: bundle.spec.pooling, maxTokens: bundle.spec.maxTokens },
+        [],
+        embedSignal,
+      )) as { vectors?: ArrayBuffer[] };
+      const buffers = Array.isArray(res?.vectors) ? res.vectors : [];
+      return {
+        embeddings: buffers.map((ab) => new Float32Array(ab)),
+      };
     },
     dispose: () => {
       try {
@@ -345,6 +808,47 @@ export async function createBrowserOnnxWorkerSession(
       cleanup();
     },
   };
+}
+
+async function defaultProbeWebGpu(): Promise<WebGpuCapability> {
+  try {
+    const nav = globalThis.navigator as {
+      gpu?: { requestAdapter?: () => Promise<{ features?: { has?: (feat: string) => boolean } } | null> };
+    } | undefined;
+    if (!nav?.gpu?.requestAdapter) return { supported: false, shaderF16: false };
+    const adapter = await nav.gpu.requestAdapter();
+    if (!adapter) return { supported: false, shaderF16: false };
+    return { supported: true, shaderF16: Boolean(adapter.features?.has?.('shader-f16')) };
+  } catch {
+    return { supported: false, shaderF16: false };
+  }
+}
+
+export async function createBrowserOnnxWorkerSession(
+  payload: OnnxWorkerInitPayload,
+  signal?: AbortSignal,
+): Promise<OnnxWorkerSession> {
+  if (signal?.aborted) {
+    throw new VaultSecurityError(499, 'ONNX worker initialization aborted');
+  }
+  if (!payload.entryFile || !existsSync(payload.entryFile)) {
+    throw new VaultSecurityError(503, 'ONNX Web Worker runtime entry is not installed');
+  }
+
+  const baseName = path.basename(payload.entryFile).toLowerCase();
+  if (payload.runtimeKind === 'transformers-esm' || baseName === 'transformers.min.js') {
+    return createStandaloneTransformersWorkerSession(payload, signal);
+  }
+
+  const entrySource = readFileSync(payload.entryFile, 'utf8');
+  if (payload.runtimeKind === 'yolo-component' || entrySource.includes('__yolo_register_runtime_component__')) {
+    return createYoloComponentOnnxSession(payload, entrySource, signal);
+  }
+
+  throw new VaultSecurityError(
+    500,
+    'Unsupported ONNX runtime entry format; reinstall ThoughtDAG runtime or reuse YOLO runtime',
+  );
 }
 
 /**
@@ -517,6 +1021,7 @@ export class OnnxEmbeddingAdapter implements EmbeddingEnginePort {
           tokenizerBuffer: buffers.tokenizerBuffer,
           configBuffer: buffers.configBuffer,
           entryFile: runtimeStatus?.entryFile ?? null,
+          runtimeKind: runtimeStatus?.runtimeKind ?? null,
           wasmDir,
           wasmBuffers: collectWasmBuffers(wasmDir),
         };

@@ -11,7 +11,25 @@ import {
   type VaultSearchHit,
 } from '../../lib/obsidian-vault';
 import { toast } from '../../lib/ui-store';
+import { findNonOverlappingPos } from '../../lib/vault-helpers';
+import { useStore } from '../../store';
 import { useT, fmt } from '../../i18n';
+
+const QUICK_INSERT_OFFSETS: Array<{ dx: number; dy: number }> = [
+  { dx: 0, dy: 0 },
+  { dx: 480, dy: 0 },
+  { dx: -480, dy: 0 },
+  { dx: 0, dy: 340 },
+  { dx: 0, dy: -340 },
+  { dx: 480, dy: 340 },
+  { dx: -480, dy: 340 },
+  { dx: 480, dy: -340 },
+  { dx: -480, dy: -340 },
+  { dx: 960, dy: 0 },
+  { dx: 960, dy: 340 },
+  { dx: -960, dy: 0 },
+  { dx: 0, dy: 680 },
+];
 
 export default function VaultQuickSearchModal({
   getDropPosition,
@@ -84,7 +102,16 @@ export default function VaultQuickSearchModal({
 
     try {
       const note = await fetchVaultNote(hit.path, hit.page);
-      const pos = getDropPosition();
+      const existingNodes = useStore.getState().nodes;
+      const pos = findNonOverlappingPos(
+        getDropPosition(),
+        existingNodes,
+        QUICK_INSERT_OFFSETS,
+        () => ({
+          dx: 480 * (Math.floor(existingNodes.length / 2) + 1),
+          dy: (existingNodes.length % 3) * 340,
+        }),
+      );
       const { nodeId } = upsertVaultNoteCard(
         {
           path: note.path,
@@ -182,7 +209,7 @@ export default function VaultQuickSearchModal({
                     {isPdfHit && (
                       <span
                         data-vault-pdf-page={hit.page ?? 1}
-                        className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 shrink-0 font-medium"
+                        className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-700 border-rose-500/35 shrink-0 font-medium"
                       >
                         {typeof hit.page === 'number'
                           ? fmt(t('vault.pdfPageBadge'), { page: hit.page })

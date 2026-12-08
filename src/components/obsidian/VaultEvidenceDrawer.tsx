@@ -173,7 +173,7 @@ function EvidenceDrawerBody({
                     {isPdfHit && (
                       <span
                         data-vault-pdf-page={hit.page ?? 1}
-                        className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 font-medium"
+                        className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-700 border-rose-500/35 font-medium"
                       >
                         {typeof hit.page === 'number'
                           ? fmt(t('vault.pdfPageBadge'), { page: hit.page })

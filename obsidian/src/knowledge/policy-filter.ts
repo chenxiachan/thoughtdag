@@ -117,6 +117,23 @@ export function extractTagsFromContent(rawContent: string, frontmatter?: Record<
   return [...tags];
 }
 
+function findBestDirectoryRule(
+  relPath: string,
+  directoryDefaults: Record<string, DirectoryPolicyRule>,
+): DirectoryPolicyRule | null {
+  let bestFolder = '';
+  let bestRule: DirectoryPolicyRule | null = null;
+  for (const [folder, rule] of Object.entries(directoryDefaults)) {
+    const cleaned = cleanFolder(folder);
+    if (!cleaned) continue;
+    if (pathMatchesPrefix(relPath, cleaned) && cleaned.length > bestFolder.length) {
+      bestFolder = cleaned;
+      bestRule = rule;
+    }
+  }
+  return bestRule;
+}
+
 /**
  * Check whether a vault-relative path is excluded by system ignores, policy ignore/exclude rules,
  * optional include folders, or directory-level ignore defaults.
@@ -132,17 +149,7 @@ export function isPathIgnoredByPolicy(
   if (!opts?.ignoreIncludeRules && policy.includeFolders.length > 0 && !policy.includeFolders.some((f) => pathMatchesPrefix(normalized, f))) {
     return true;
   }
-  let bestFolder = '';
-  let bestTier: SourceTier | null = null;
-  for (const [folder, rule] of Object.entries(policy.directoryDefaults)) {
-    const cleaned = cleanFolder(folder);
-    if (!cleaned) continue;
-    if (pathMatchesPrefix(normalized, cleaned) && cleaned.length > bestFolder.length) {
-      bestFolder = cleaned;
-      bestTier = rule.sourceTier;
-    }
-  }
-  return bestTier === 'ignore';
+  return findBestDirectoryRule(normalized, policy.directoryDefaults)?.sourceTier === 'ignore';
 }
 
 /**
@@ -401,6 +408,26 @@ export function classifyNote(
     }
   }
 
+  // Binary PDFs are external references regardless of folder defaults or frontmatter claims
+  if (relPath.toLowerCase().endsWith('.pdf')) {
+    if (findBestDirectoryRule(relPath, policy.directoryDefaults)?.sourceTier === 'ignore') {
+      return {
+        sourceTier: 'ignore',
+        authorship: 'ignored',
+        profileEligible: false,
+        ignored: true,
+        tags,
+      };
+    }
+    return {
+      sourceTier: 'L3',
+      authorship: 'external_reference',
+      profileEligible: false,
+      ignored: false,
+      tags,
+    };
+  }
+
   const fm = note.frontmatter ?? {};
   const explicitTier = parseSourceTier(fm.source_tier ?? fm.sourceTier);
   if (explicitTier) {
@@ -482,16 +509,7 @@ export function classifyNote(
     };
   }
 
-  let bestFolder = '';
-  let bestRule: DirectoryPolicyRule | null = null;
-  for (const [folder, rule] of Object.entries(policy.directoryDefaults)) {
-    const cleaned = cleanFolder(folder);
-    if (!cleaned) continue;
-    if (pathMatchesPrefix(relPath, cleaned) && cleaned.length > bestFolder.length) {
-      bestFolder = cleaned;
-      bestRule = rule;
-    }
-  }
+  const bestRule = findBestDirectoryRule(relPath, policy.directoryDefaults);
 
   if (bestRule) {
     if (bestRule.sourceTier === 'ignore') {
@@ -507,16 +525,6 @@ export function classifyNote(
       sourceTier: bestRule.sourceTier,
       authorship: bestRule.authorship ?? defaultAuthorshipForTier(bestRule.sourceTier),
       profileEligible: bestRule.profileEligible ?? bestRule.sourceTier === 'L1',
-      ignored: false,
-      tags,
-    };
-  }
-
-  if (relPath.toLowerCase().endsWith('.pdf')) {
-    return {
-      sourceTier: 'L3',
-      authorship: 'external_reference',
-      profileEligible: false,
       ignored: false,
       tags,
     };

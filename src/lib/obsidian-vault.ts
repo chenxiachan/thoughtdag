@@ -537,12 +537,12 @@ export function upsertVaultNoteCard(
     ...(note.startLine ? { startLine: note.startLine } : {}),
     ...(note.endLine ? { endLine: note.endLine } : {}),
     ...(typeof note.page === 'number' ? { page: note.page } : {}),
-    sourceTier: note.sourceTier,
-    authorship: note.authorship,
-    ...(note.profileEligible !== undefined
-      ? { profileEligible: note.profileEligible }
-      : isPdf
-        ? { profileEligible: false }
+    sourceTier: isPdf ? 'L3' : note.sourceTier,
+    authorship: isPdf ? 'external_reference' : note.authorship,
+    ...(isPdf
+      ? { profileEligible: false }
+      : note.profileEligible !== undefined
+        ? { profileEligible: note.profileEligible }
         : {}),
     syncedAt: new Date().toISOString(),
   };
@@ -565,6 +565,7 @@ export async function refreshVaultNoteCard(nodeId: string): Promise<boolean> {
 
   const targetPage = target.data.vaultSource?.page;
   const fresh = await fetchVaultNote(vaultPath, targetPage);
+  const isPdf = fresh.path.toLowerCase().endsWith('.pdf') || vaultPath.toLowerCase().endsWith('.pdf');
   const { markdown } = formatObsidianNote(fresh.title, fresh.path, fresh.cleanMarkdown);
 
   st.pushHistory();
@@ -583,9 +584,13 @@ export async function refreshVaultNoteCard(nodeId: string): Promise<boolean> {
                 title: fresh.title,
                 mtime: fresh.mtime,
                 ...(typeof (fresh.page ?? targetPage) === 'number' ? { page: fresh.page ?? targetPage } : {}),
-                sourceTier: fresh.sourceTier,
-                authorship: fresh.authorship,
-                ...(fresh.profileEligible !== undefined ? { profileEligible: fresh.profileEligible } : {}),
+                sourceTier: isPdf ? 'L3' : fresh.sourceTier,
+                authorship: isPdf ? 'external_reference' : fresh.authorship,
+                ...(isPdf
+                  ? { profileEligible: false }
+                  : fresh.profileEligible !== undefined
+                    ? { profileEligible: fresh.profileEligible }
+                    : {}),
                 syncedAt: new Date().toISOString(),
               },
             },

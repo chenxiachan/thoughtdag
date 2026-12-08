@@ -8,11 +8,13 @@ import { VaultSecurityError } from './types';
 
 export type OnnxRuntimeSource = 'yolo-reused' | 'thoughtdag-managed' | 'none';
 export type OnnxRuntimeState = 'ready' | 'installing' | 'not-installed' | 'error';
+export type OnnxRuntimeKind = 'yolo-component' | 'transformers-esm';
 
 export interface OnnxRuntimeStatus {
   ready: boolean;
   state: OnnxRuntimeState;
   source: OnnxRuntimeSource;
+  runtimeKind: OnnxRuntimeKind | null;
   runtimeDir: string | null;
   entryFile: string | null;
   wasmDir: string | null;
@@ -63,11 +65,11 @@ export interface OnnxRuntimeManagerOptions {
   probeWebGpu?: () => Promise<WebGpuCapability>;
 }
 
-const DEFAULT_RUNTIME_BASE_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist';
-const DEFAULT_RUNTIME_FILES: readonly RuntimeFileSpec[] = [
-  { relPath: 'entry.js' },
-  { relPath: 'assets/ort-wasm-simd-threaded.asyncify.mjs' },
-  { relPath: 'assets/ort-wasm-simd-threaded.asyncify.wasm' },
+export const DEFAULT_RUNTIME_BASE_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/dist';
+export const DEFAULT_RUNTIME_FILES: readonly RuntimeFileSpec[] = [
+  { relPath: 'transformers.min.js' },
+  { relPath: 'ort-wasm-simd-threaded.jsep.mjs' },
+  { relPath: 'ort-wasm-simd-threaded.jsep.wasm' },
 ];
 const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
 
@@ -378,24 +380,36 @@ function collectWasmFiles(baseDir: string): { wasmDir: string; wasmFiles: string
 function inspectRuntimeDir(
   dir: string | null,
   requireManifestAndWasm: boolean,
-): { runtimeDir: string; entryFile: string; wasmDir: string; wasmFiles: string[] } | null {
+): { runtimeDir: string; entryFile: string; runtimeKind: OnnxRuntimeKind; wasmDir: string; wasmFiles: string[] } | null {
   if (!dir || !safeStat(dir)?.isDirectory()) return null;
 
   const checkCandidate = (candidateDir: string) => {
-    const entryFile = path.join(candidateDir, 'entry.js');
-    if (!safeStat(entryFile)?.isFile()) return null;
+    const yoloEntry = path.join(candidateDir, 'entry.js');
+    const tfEntry = path.join(candidateDir, 'transformers.min.js');
+    let entryFile: string | null = null;
+    let runtimeKind: OnnxRuntimeKind | null = null;
+    if (safeStat(yoloEntry)?.isFile()) {
+      entryFile = yoloEntry;
+      runtimeKind = 'yolo-component';
+    } else if (safeStat(tfEntry)?.isFile()) {
+      entryFile = tfEntry;
+      runtimeKind = 'transformers-esm';
+    }
+    if (!entryFile || !runtimeKind) return null;
+
     const { wasmDir, wasmFiles } = collectWasmFiles(candidateDir);
     if (requireManifestAndWasm) {
       const manifestPath = path.join(candidateDir, 'manifest.json');
       if (!safeStat(manifestPath)?.isFile() || wasmFiles.length === 0) return null;
     }
-    return { runtimeDir: candidateDir, entryFile, wasmDir, wasmFiles };
+    return { runtimeDir: candidateDir, entryFile, runtimeKind, wasmDir, wasmFiles };
   };
 
   const direct = checkCandidate(dir);
   if (direct) return direct;
 
   for (const sub of safeReaddir(dir)) {
+    if (sub.startsWith('.')) continue;
     const subDir = path.join(dir, sub);
     if (!safeStat(subDir)?.isDirectory()) continue;
     const nested = checkCandidate(subDir);
@@ -495,6 +509,7 @@ export class OnnxRuntimeManager {
         ready: true,
         state: installing ? 'installing' : 'ready',
         source: 'yolo-reused',
+        runtimeKind: yoloHit.runtimeKind,
         runtimeDir: yoloHit.runtimeDir,
         entryFile: yoloHit.entryFile,
         wasmDir: yoloHit.wasmDir,
@@ -516,6 +531,7 @@ export class OnnxRuntimeManager {
         ready: true,
         state: installing ? 'installing' : 'ready',
         source: 'thoughtdag-managed',
+        runtimeKind: managedHit.runtimeKind,
         runtimeDir: managedHit.runtimeDir,
         entryFile: managedHit.entryFile,
         wasmDir: managedHit.wasmDir,
@@ -536,6 +552,7 @@ export class OnnxRuntimeManager {
       ready: false,
       state: installing ? 'installing' : this.lastError ? 'error' : 'not-installed',
       source: 'none',
+      runtimeKind: null,
       runtimeDir: null,
       entryFile: null,
       wasmDir: null,

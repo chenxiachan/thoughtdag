@@ -17,7 +17,7 @@ export function externalReferencePrefixForNode(node: ThoughtNode): string {
   return node.data.stepKind === 'note' &&
     (vs?.sourceTier === 'L2' ||
       vs?.sourceTier === 'L3' ||
-      (Boolean(vs?.path?.toLowerCase().endsWith('.pdf')) && vs?.profileEligible !== true))
+      Boolean(vs?.path?.toLowerCase().endsWith('.pdf')))
     ? `${EXTERNAL_REFERENCE_PREFIX}\n`
     : '';
 }

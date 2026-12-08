@@ -1127,6 +1127,13 @@ class LmStudioDiscoveryAdapter implements ModelDiscoveryAdapter {
   }
 }
 
+function isStructuredModelDirectory(dir: string): boolean {
+  if (collectOnnxCandidates(dir).length > 0) return true;
+  if (safeStat(path.join(dir, 'config.json'))?.isFile()) return true;
+  if (safeStat(path.join(dir, 'tokenizer.json'))?.isFile()) return true;
+  return false;
+}
+
 class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
   readonly id = 'known-apps-and-shared';
 
@@ -1138,20 +1145,22 @@ class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
   ): void {
     if (!dir || !safeStat(dir)?.isDirectory()) return;
 
-    const directMarker = safeReadJson(path.join(dir, '.thoughtdag-managed.json'));
-    const direct = inspectModelDirectory({
-      dir,
-      source,
-      modelId:
-        typeof directMarker?.catalogId === 'string' && directMarker.catalogId.trim()
-          ? directMarker.catalogId.trim()
-          : path.basename(dir),
-      displayName: typeof directMarker?.name === 'string' && directMarker.name.trim() ? directMarker.name.trim() : undefined,
-      isManagedDir,
-    });
-    if (direct) {
-      out.push(direct);
-      return;
+    if (isStructuredModelDirectory(dir)) {
+      const directMarker = safeReadJson(path.join(dir, '.thoughtdag-managed.json'));
+      const direct = inspectModelDirectory({
+        dir,
+        source,
+        modelId:
+          typeof directMarker?.catalogId === 'string' && directMarker.catalogId.trim()
+            ? directMarker.catalogId.trim()
+            : path.basename(dir),
+        displayName: typeof directMarker?.name === 'string' && directMarker.name.trim() ? directMarker.name.trim() : undefined,
+        isManagedDir,
+      });
+      if (direct) {
+        out.push(direct);
+        return;
+      }
     }
 
     for (const entry of safeReaddir(dir)) {
@@ -1164,16 +1173,18 @@ class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
         if (fileModel) out.push(fileModel);
       } else if (st.isDirectory()) {
         const nestedMarker = safeReadJson(path.join(full, '.thoughtdag-managed.json'));
-        const nested = inspectModelDirectory({
-          dir: full,
-          source,
-          modelId:
-            typeof nestedMarker?.catalogId === 'string' && nestedMarker.catalogId.trim()
-              ? nestedMarker.catalogId.trim()
-              : entry,
-          displayName: typeof nestedMarker?.name === 'string' && nestedMarker.name.trim() ? nestedMarker.name.trim() : undefined,
-          isManagedDir,
-        });
+        const nested = isStructuredModelDirectory(full)
+          ? inspectModelDirectory({
+              dir: full,
+              source,
+              modelId:
+                typeof nestedMarker?.catalogId === 'string' && nestedMarker.catalogId.trim()
+                  ? nestedMarker.catalogId.trim()
+                  : entry,
+              displayName: typeof nestedMarker?.name === 'string' && nestedMarker.name.trim() ? nestedMarker.name.trim() : undefined,
+              isManagedDir,
+            })
+          : null;
         if (nested) {
           out.push(nested);
         } else {

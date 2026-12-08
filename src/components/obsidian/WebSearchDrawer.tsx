@@ -540,7 +540,7 @@ function WebSearchDrawerBody({
 
               {platformError && (
                 <div
-                  className="text-2xs text-amber-900 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5 space-y-1.5"
+                  className="text-2xs text-amber-800 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5 space-y-1.5"
                   data-ar-guidance
                 >
                   <div className="font-medium flex items-center gap-1.5">

@@ -523,7 +523,7 @@ const ZH_LABELS: Record<keyof typeof EN_LABELS, string> = {
   includeTagsName: '包含标签（逗号分隔）',
   excludeTagsName: '排除标签（逗号分隔）',
 
-  s4Title: '4. 联网搜索服务与 Agent Reach 接入（New Max 风格）',
+  s4Title: '4. 联网与多平台搜索中心',
   s4Desc: '配置网页 AI 搜索回退队列、免 Key 学术引擎与本机 Agent Reach 多平台连接。所有 API Key 仅存插件 data.json。',
   preferNativeName: '优先使用模型自带搜索',
   preferNativeDesc: '模型支持联网搜索时优先用自带搜索；不支持或关闭时按下方启用队列的优先级自动回退。',

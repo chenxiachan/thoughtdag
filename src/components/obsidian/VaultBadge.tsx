@@ -149,7 +149,7 @@ export default function VaultBadge() {
                 disabled={loading}
                 onClick={() => void importPolicy()}
                 data-vault-import-policy-btn
-                className="text-2xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 px-2 py-1 rounded-md transition-colors disabled:opacity-40"
+                className="text-2xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 px-2 py-1 rounded-md transition-colors disabled:opacity-40"
               >
                 {t('vault.policyImportBtn')}
               </button>
