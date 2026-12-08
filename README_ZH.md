@@ -86,6 +86,7 @@ ThoughtDAG 沿着节点的入边找到相关的上游内容，排好顺序，组
 <a href="https://github.com/lumiai101" title="@lumiai101"><img src="https://github.com/lumiai101.png?size=80" width="40" height="40" alt="@lumiai101" /></a>
 <a href="https://github.com/Zhang-Ranxu" title="@Zhang-Ranxu"><img src="https://github.com/Zhang-Ranxu.png?size=80" width="40" height="40" alt="@Zhang-Ranxu" /></a>
 <a href="https://github.com/ymt200120" title="@ymt200120"><img src="https://github.com/ymt200120.png?size=80" width="40" height="40" alt="@ymt200120" /></a>
+<a href="https://github.com/mcardZH" title="@mcardZH"><img src="https://github.com/mcardZH.png?size=80" width="40" height="40" alt="@mcardZH" /></a>
 
 欢迎参与贡献，从 [CONTRIBUTING_ZH.md](./CONTRIBUTING_ZH.md) 开始。
 
