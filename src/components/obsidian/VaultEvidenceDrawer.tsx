@@ -15,6 +15,10 @@ import { useT, fmt } from '../../i18n';
 
 const EVIDENCE_SCOPES: VaultTierPreset[] = ['l1-only', 'l1-l2', 'all'];
 
+function hitSelectionKey(hit: VaultSearchHit): string {
+  return typeof hit.page === 'number' ? `${hit.path}#page=${hit.page}` : hit.path;
+}
+
 function EvidenceDrawerBody({
   anchorNodeId,
   initialQuery,
@@ -53,7 +57,7 @@ function EvidenceDrawerBody({
         .then((res) => {
           if (cancelled) return;
           setHits(res.results);
-          setSelectedPaths(new Set(res.results.slice(0, 3).map((h) => h.path)));
+          setSelectedPaths(new Set(res.results.slice(0, 3).map(hitSelectionKey)));
         })
         .catch(() => {
           if (!cancelled) setHits([]);
@@ -68,17 +72,17 @@ function EvidenceDrawerBody({
     };
   }, [query, localScope, activeKbId, topK]);
 
-  const toggle = (p: string) => {
+  const toggle = (key: string) => {
     setSelectedPaths((prev) => {
       const next = new Set(prev);
-      if (next.has(p)) next.delete(p);
-      else next.add(p);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
 
   const place = async (wire: boolean) => {
-    const picked = hits.filter((h) => selectedPaths.has(h.path));
+    const picked = hits.filter((h) => selectedPaths.has(hitSelectionKey(h)));
     if (picked.length === 0) return;
     const placed = await placeEvidenceCardsOnCanvas(picked, anchorNodeId, wire && canWire);
     if (placed.length > 0) {
@@ -149,21 +153,33 @@ function EvidenceDrawerBody({
         ) : (
           hits.map((hit) => {
             const badge = tierBadgeClasses(hit.sourceTier);
+            const selKey = hitSelectionKey(hit);
+            const isPdfHit = hit.path.toLowerCase().endsWith('.pdf') || typeof hit.page === 'number';
             return (
               <label
-                key={hit.path}
+                key={selKey}
                 data-vault-evidence-item={hit.path}
                 className="flex items-start gap-2.5 px-4 py-2.5 hover:bg-wash cursor-pointer transition-colors"
               >
                 <input
                   type="checkbox"
-                  checked={selectedPaths.has(hit.path)}
-                  onChange={() => toggle(hit.path)}
+                  checked={selectedPaths.has(selKey)}
+                  onChange={() => toggle(selKey)}
                   className="mt-1 rounded border-line text-accent focus:ring-accent"
                 />
                 <div className="flex-1 min-w-0 space-y-1">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-xs font-semibold text-ink">{hit.title}</span>
+                    {isPdfHit && (
+                      <span
+                        data-vault-pdf-page={hit.page ?? 1}
+                        className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 font-medium"
+                      >
+                        {typeof hit.page === 'number'
+                          ? fmt(t('vault.pdfPageBadge'), { page: hit.page })
+                          : t('vault.pdfBadge')}
+                      </span>
+                    )}
                     <span className={`text-2xs px-1.5 py-0.5 rounded border ${badge.badgeCls}`}>
                       {t(badge.labelKey)}
                     </span>

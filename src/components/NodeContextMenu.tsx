@@ -89,8 +89,8 @@ export default function NodeContextMenu({ x, y, nodeId, onClose }: {
           <button className={item} onClick={run(() => useVaultStore.getState().setExpandTargetNodeId(nodeId))}>
             <GitFork size={14} strokeWidth={1.75} className={icon} /> {t('vault.expandRelated')}
           </button>
-          <button className={item} onClick={run(() => { void openVaultNote(node.data.vaultSource!.path, node.data.vaultSource!.startLine); })}>
-            <ExternalLink size={14} strokeWidth={1.75} className={icon} /> {t('vault.openInObsidian')}
+          <button className={item} onClick={run(() => { void openVaultNote(node.data.vaultSource!.path, node.data.vaultSource!.startLine, node.data.vaultSource!.page); })}>
+            <ExternalLink size={14} strokeWidth={1.75} className={icon} /> {typeof node.data.vaultSource!.page === 'number' ? t('vault.openPdfPageInObsidian') : t('vault.openInObsidian')}
           </button>
           <button className={item} onClick={run(() => { void refreshVaultNoteCard(nodeId); })}>
             <RefreshCw size={14} strokeWidth={1.75} className={icon} /> {t('vault.refreshNote')}

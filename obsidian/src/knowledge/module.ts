@@ -1,5 +1,11 @@
 import { stripFrontmatter, BuiltInLexicalAdapter } from './lexical-adapter';
 import {
+  LocalModelRegistry,
+  type DiscoveredLocalModel,
+  type LocalModelRegistryOptions,
+  type LocalModelsSnapshot,
+} from './local-models';
+import {
   assertMarkdownPath,
   assertNoExplicitNonMdExtension,
   assertWithinVaultRoot,
@@ -7,6 +13,7 @@ import {
   normalizeVaultRelPath,
   sanitizeNoteFileName,
 } from './path-guard';
+import { PdfTextExtractor, type PdfTextExtractorOptions } from './pdf-extractor';
 import {
   buildScopeForPreset,
   classifyNote,
@@ -23,11 +30,13 @@ import {
   VaultSecurityError,
   mergeKnowledgeSettings,
   type ActiveBackend,
+  type EmbeddingConfig,
   type KnowledgeBaseConfig,
   type KnowledgeBaseRuntimeInfo,
   type KnowledgeBaseSourceMode,
   type KnowledgeBaseStatusBadge,
   type KnowledgeSettings,
+  type LocalModelsSettings,
   type NeighborHit,
   type NeighborRelation,
   type NeighborsRequest,
@@ -147,14 +156,32 @@ function slugifyKbId(name: string, existingIds: Set<string>): string {
   return `kb-${Date.now()}`;
 }
 
+export interface LocalModelSelectResult {
+  ok: true;
+  kind: 'onnx-reusable' | 'service-reusable';
+  model: DiscoveredLocalModel;
+  serviceOnline?: boolean;
+  appliedEmbedding?: EmbeddingConfig;
+  localOnnxModelPath?: string;
+  onnxFile?: string;
+  dimension?: number | null;
+  quantization?: string;
+  pooling?: string;
+  runtimeReadyForWave3?: boolean;
+  guidance: string;
+  snapshot: LocalModelsSnapshot;
+}
+
 /**
  * Deep module encapsulating vault knowledge indexing, Multi-KB policy boundaries,
  * fail-closed filtering, multi-adapter RRF retrieval, graph-neighbor resolution,
- * debounced auto-updates, and safe note write-back.
+ * debounced auto-updates, PDF extraction, local model discovery, and safe note write-back.
  */
 export class VaultKnowledgeModule {
   private host: VaultHostPort;
   private settings: KnowledgeSettings;
+  private pdfExtractor: PdfTextExtractor;
+  private localModels: LocalModelRegistry;
   private lexical: BuiltInLexicalAdapter;
   private vector: BuiltInVectorAdapter;
   private yolo: YoloPluginAdapter;
@@ -175,17 +202,36 @@ export class VaultKnowledgeModule {
     opts?: {
       onSettingsChanged?: (next: KnowledgeSettings) => void | Promise<void>;
       vectorRetryBaseDelayMs?: number;
+      localModelsOpts?: LocalModelRegistryOptions;
+      pdfExtractorOpts?: PdfTextExtractorOptions;
     },
   ) {
     this.host = host;
     this.settings = mergeKnowledgeSettings(initialSettings ?? DEFAULT_KNOWLEDGE_SETTINGS);
     this.onSettingsChanged = opts?.onSettingsChanged;
-    this.lexical = new BuiltInLexicalAdapter(host);
+    this.pdfExtractor = new PdfTextExtractor({
+      cacheDir: host.getPluginCacheDir(),
+      ...opts?.pdfExtractorOpts,
+    });
+    this.localModels = new LocalModelRegistry({
+      vaultBasePath: host.getVaultBasePath(),
+      initialPreferences: this.settings.localModels,
+      ...opts?.localModelsOpts,
+    });
+    this.lexical = new BuiltInLexicalAdapter(host, {
+      isPdfEnabled: () => this.settings.retrieval.indexPdf,
+      pdfExtractor: this.pdfExtractor,
+      getPolicy: () => this.settings.policy,
+    });
     this.vector = new BuiltInVectorAdapter(
       host,
       () => this.settings.embedding,
       () => this.settings.policy,
-      { retryBaseDelayMs: opts?.vectorRetryBaseDelayMs },
+      {
+        retryBaseDelayMs: opts?.vectorRetryBaseDelayMs,
+        isPdfEnabled: () => this.settings.retrieval.indexPdf,
+        pdfExtractor: this.pdfExtractor,
+      },
     );
     this.yolo = new YoloPluginAdapter(() => this.host.getYoloPlugin(), {
       getQueryTimeoutMs: () => this.settings.retrieval.yoloQueryTimeoutMs,
@@ -224,6 +270,10 @@ export class VaultKnowledgeModule {
         ...this.settings.embedding,
         ...(patch.embedding ?? {}),
       },
+      localModels: {
+        ...this.settings.localModels,
+        ...(patch.localModels ?? {}),
+      },
       retrieval: {
         ...this.settings.retrieval,
         ...(patch.retrieval ?? {}),
@@ -233,6 +283,7 @@ export class VaultKnowledgeModule {
         ...(patch.policy ?? {}),
       },
     });
+    this.localModels.updatePreferences(this.settings.localModels);
     return this.settings;
   }
 
@@ -244,6 +295,115 @@ export class VaultKnowledgeModule {
     this.activeIndexAbort?.abort();
     this.activeIndexAbort = null;
     this.lexical.dispose();
+    void this.pdfExtractor.dispose();
+  }
+
+  async getLocalModels(opts?: { rescan?: boolean; probeServices?: boolean }): Promise<LocalModelsSnapshot> {
+    const snap = this.localModels.getSnapshot();
+    if (opts?.rescan || !snap.scannedAt) {
+      return this.localModels.scanAll({ probeServices: opts?.probeServices });
+    }
+    return snap;
+  }
+
+  async scanLocalModels(opts?: { sharedModelDirs?: string[]; probeServices?: boolean }): Promise<LocalModelsSnapshot> {
+    if (opts?.sharedModelDirs !== undefined) {
+      const nextDirs = this.localModels.setSharedModelDirs(opts.sharedModelDirs);
+      this.settings = mergeKnowledgeSettings({
+        ...this.settings,
+        localModels: {
+          ...this.settings.localModels,
+          sharedModelDirs: nextDirs,
+        },
+      });
+      await this.emitSettingsChanged();
+    }
+    return this.localModels.scanAll({ probeServices: opts?.probeServices });
+  }
+
+  async updateLocalModelPreferences(patch: Partial<LocalModelsSettings>): Promise<LocalModelsSnapshot> {
+    this.settings = mergeKnowledgeSettings({
+      ...this.settings,
+      localModels: {
+        ...this.settings.localModels,
+        ...patch,
+      },
+    });
+    this.localModels.updatePreferences(this.settings.localModels);
+    await this.emitSettingsChanged();
+    return this.localModels.getSnapshot();
+  }
+
+  async selectLocalModel(modelId: string): Promise<LocalModelSelectResult> {
+    let target;
+    try {
+      target = await this.localModels.resolveRunnableTarget(modelId);
+    } catch (err) {
+      throw new VaultSecurityError(400, err instanceof Error ? err.message : String(err));
+    }
+    if (!target) {
+      throw new VaultSecurityError(404, `Local model not found: ${modelId}`);
+    }
+
+    if (target.kind === 'service-reusable') {
+      this.settings = mergeKnowledgeSettings({
+        ...this.settings,
+        embedding: {
+          ...this.settings.embedding,
+          enabled: true,
+          baseURL: target.baseUrl,
+          model: target.modelName,
+          apiKey: '',
+        },
+        localModels: {
+          ...this.settings.localModels,
+          selectedModelId: target.model.id,
+          localOnnxModelPath: '',
+          localOnnxFile: '',
+          localOnnxDimension: target.model.dimension,
+          localOnnxQuantization: target.model.quantization,
+        },
+      });
+      this.localModels.updatePreferences(this.settings.localModels);
+      await this.emitSettingsChanged();
+      return {
+        ok: true,
+        kind: 'service-reusable',
+        model: target.model,
+        serviceOnline: target.serviceOnline,
+        appliedEmbedding: { ...this.settings.embedding },
+        guidance: target.guidance,
+        snapshot: this.localModels.getSnapshot(),
+      };
+    }
+
+    this.settings = mergeKnowledgeSettings({
+      ...this.settings,
+      localModels: {
+        ...this.settings.localModels,
+        selectedModelId: target.model.id,
+        localOnnxModelPath: target.localDir,
+        localOnnxFile: target.onnxFile,
+        localOnnxDimension: target.dimension,
+        localOnnxQuantization: target.quantization,
+        localOnnxPooling: target.pooling,
+      },
+    });
+    this.localModels.updatePreferences(this.settings.localModels);
+    await this.emitSettingsChanged();
+    return {
+      ok: true,
+      kind: 'onnx-reusable',
+      model: target.model,
+      localOnnxModelPath: target.localDir,
+      onnxFile: target.onnxFile,
+      dimension: target.dimension,
+      quantization: target.quantization,
+      pooling: target.pooling,
+      runtimeReadyForWave3: true,
+      guidance: 'Local ONNX model registered for Wave 3 zero-copy runtime loading.',
+      snapshot: this.localModels.getSnapshot(),
+    };
   }
 
   private resolveKb(kbId?: string): KnowledgeBaseConfig {
@@ -324,10 +484,31 @@ export class VaultKnowledgeModule {
     return this.lastYoloDetection;
   }
 
+  private isIndexablePath(relPath: string): boolean {
+    const lower = relPath.toLowerCase();
+    return lower.endsWith('.md') || (lower.endsWith('.pdf') && this.settings.retrieval.indexPdf);
+  }
+
+  private assertReadableVaultPath(rawPath: string): string {
+    const norm = assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath);
+    const lower = norm.toLowerCase();
+    if (lower.endsWith('.md')) return norm;
+    if (lower.endsWith('.pdf')) {
+      if (!this.settings.retrieval.indexPdf) {
+        throw new VaultSecurityError(403, `PDF indexing is disabled: ${norm}`);
+      }
+      return norm;
+    }
+    throw new VaultSecurityError(403, `Only Markdown (.md) or enabled PDF (.pdf) files are allowed: ${norm}`);
+  }
+
   async onFileCreatedOrModified(relPath: string): Promise<void> {
     try {
       const normalized = normalizeVaultRelPath(relPath);
-      if (!normalized.toLowerCase().endsWith('.md')) return;
+      if (!this.isIndexablePath(normalized)) return;
+      if (normalized.toLowerCase().endsWith('.pdf')) {
+        this.pdfExtractor.invalidate(normalized);
+      }
       await this.lexical.upsertPath(normalized);
       if (this.settings.embedding.enabled) {
         void this.vector.upsertPath(normalized).catch(() => {});
@@ -341,6 +522,9 @@ export class VaultKnowledgeModule {
   onFileDeleted(relPath: string): void {
     try {
       const normalized = normalizeVaultRelPath(relPath);
+      if (normalized.toLowerCase().endsWith('.pdf')) {
+        this.pdfExtractor.invalidate(normalized);
+      }
       this.lexical.removePath(normalized);
       if (this.settings.embedding.enabled) {
         void this.vector.removePath(normalized).catch(() => {});
@@ -360,12 +544,12 @@ export class VaultKnowledgeModule {
     try {
       if (event.type === 'rename' && event.oldPath) {
         const oldNorm = normalizeVaultRelPath(event.oldPath);
-        if (oldNorm.toLowerCase().endsWith('.md')) {
+        if (this.isIndexablePath(oldNorm)) {
           this.pendingAutoOps.set(oldNorm, 'delete');
         }
       }
       const norm = normalizeVaultRelPath(event.path);
-      if (norm.toLowerCase().endsWith('.md')) {
+      if (this.isIndexablePath(norm)) {
         this.pendingAutoOps.set(norm, event.type === 'delete' ? 'delete' : 'upsert');
       }
     } catch {
@@ -478,14 +662,12 @@ export class VaultKnowledgeModule {
   private buildKbRuntimeInfo(
     kb: KnowledgeBaseConfig,
     isActive: boolean,
-    lexPaths: string[],
     lexLastUpdatedAt: string | null,
   ): KnowledgeBaseRuntimeInfo {
     const effPolicy = this.effectivePolicyForKb(kb);
-    let indexedDocs = 0;
-    for (const p of lexPaths) {
-      if (!isPathIgnoredByPolicy(p, effPolicy)) indexedDocs++;
-    }
+    const lexScoped = this.lexical.getScopedStats((p) => !isPathIgnoredByPolicy(p, effPolicy));
+    let indexedDocs = lexScoped.docCount;
+    const lexicalChunks = lexScoped.chunkCount;
 
     let vectorChunks = 0;
     let estimatedMb = 0;
@@ -517,12 +699,12 @@ export class VaultKnowledgeModule {
       } else {
         const vecStats = this.vector.getStats((p) => !isPathIgnoredByPolicy(p, effPolicy));
         vectorChunks = vecStats.chunkCount;
-        estimatedMb = vecStats.estimatedMb;
+        estimatedMb = vecStats.chunkCount > 0 ? vecStats.estimatedMb : lexScoped.estimatedMb;
       }
     } else {
       const vecStats = this.vector.getStats((p) => !isPathIgnoredByPolicy(p, effPolicy));
       vectorChunks = vecStats.chunkCount;
-      estimatedMb = vecStats.estimatedMb;
+      estimatedMb = vecStats.chunkCount > 0 ? vecStats.estimatedMb : lexScoped.estimatedMb;
     }
 
     let status: KnowledgeBaseStatusBadge = 'ready';
@@ -542,6 +724,7 @@ export class VaultKnowledgeModule {
       status,
       indexedDocs,
       vectorChunks,
+      lexicalChunks,
       estimatedMb,
       pendingChanges,
       lastUpdatedAt: lexLastUpdatedAt,
@@ -552,10 +735,9 @@ export class VaultKnowledgeModule {
   async listKnowledgeBases(): Promise<KnowledgeBaseRuntimeInfo[]> {
     await this.ensureLexicalReady();
     await this.refreshYoloDetection();
-    const lexPaths = this.lexical.listIndexedPaths();
     const lexStats = this.lexical.getStats();
     return this.settings.knowledgeBases.map((kb) =>
-      this.buildKbRuntimeInfo(kb, kb.id === this.settings.activeKbId, lexPaths, lexStats.lastUpdatedAt),
+      this.buildKbRuntimeInfo(kb, kb.id === this.settings.activeKbId, lexStats.lastUpdatedAt),
     );
   }
 
@@ -709,6 +891,7 @@ export class VaultKnowledgeModule {
   async clearIndex(): Promise<VaultStatusPayload> {
     this.cancelIndex();
     this.lexical.clear();
+    this.pdfExtractor.clearCache();
     await this.vector.clear();
     this.lexicalInitialized = true;
     this.initialized = true;
@@ -735,10 +918,9 @@ export class VaultKnowledgeModule {
     }
 
     const lexStats = this.lexical.getStats();
-    const lexPaths = this.lexical.listIndexedPaths();
     this.lastActiveBackend = this.resolvePlannedBackend(activeKb);
     const kbs = this.settings.knowledgeBases.map((kb) =>
-      this.buildKbRuntimeInfo(kb, kb.id === activeKb.id, lexPaths, lexStats.lastUpdatedAt),
+      this.buildKbRuntimeInfo(kb, kb.id === activeKb.id, lexStats.lastUpdatedAt),
     );
     const policyFileDetected = await this.checkPolicyFileDetected();
 
@@ -829,7 +1011,9 @@ export class VaultKnowledgeModule {
 
     // Empty query (quick `[[` browse): list top recent notes passing PolicyFilter & path guard
     if (!query) {
-      const metas = [...this.host.listMarkdownMeta()].sort((a, b) => b.mtime - a.mtime);
+      const pdfMetas =
+        this.settings.retrieval.indexPdf && this.host.listPdfMeta ? this.host.listPdfMeta() : [];
+      const metas = [...this.host.listMarkdownMeta(), ...pdfMetas].sort((a, b) => b.mtime - a.mtime);
       const hits: SearchHit[] = [];
       for (const meta of metas) {
         let normPath: string;
@@ -838,24 +1022,46 @@ export class VaultKnowledgeModule {
         } catch {
           continue;
         }
-        if (!normPath.toLowerCase().endsWith('.md')) continue;
-        const content = await this.host.readNote(normPath);
-        const cls = await this.classifyWithRawFallback({ ...meta, path: normPath }, content, effectivePolicy);
-        if (!isAllowedByTierPreset(cls, tierPreset)) continue;
-        if (!matchesRequestFilters(normPath, cls.tags, req)) continue;
-        const body = content ? stripFrontmatter(content).body.replace(/\s+/g, ' ').trim() : '';
-        hits.push({
-          path: normPath,
-          title: meta.basename,
-          lineRange: [1, 1],
-          snippet: body.slice(0, 180),
-          score: 1,
-          sourceTier: cls.sourceTier,
-          authorship: cls.authorship,
-          mtime: meta.mtime,
-          backend: 'bm25',
-          tags: cls.tags,
-        });
+        const isPdf = normPath.toLowerCase().endsWith('.pdf');
+        if (!normPath.toLowerCase().endsWith('.md') && !(isPdf && this.settings.retrieval.indexPdf)) continue;
+        if (isPdf) {
+          const cls = classifyNoteWithContent({ path: normPath, frontmatter: meta.frontmatter, tags: meta.tags }, undefined, effectivePolicy);
+          if (!isAllowedByTierPreset(cls, tierPreset)) continue;
+          if (!matchesRequestFilters(normPath, cls.tags, req)) continue;
+          const cached = this.pdfExtractor.readCached({ path: normPath, mtime: meta.mtime, size: meta.size });
+          const snippet = cached?.pages[0]?.text.replace(/\s+/g, ' ').trim().slice(0, 180) || `PDF (${Math.max(1, Math.round(meta.size / 1024))} KB)`;
+          hits.push({
+            path: normPath,
+            title: meta.basename,
+            lineRange: [1, 1],
+            page: 1,
+            snippet,
+            score: 1,
+            sourceTier: cls.sourceTier,
+            authorship: cls.authorship,
+            mtime: meta.mtime,
+            backend: 'bm25',
+            tags: cls.tags,
+          });
+        } else {
+          const content = await this.host.readNote(normPath);
+          const cls = await this.classifyWithRawFallback({ ...meta, path: normPath }, content, effectivePolicy);
+          if (!isAllowedByTierPreset(cls, tierPreset)) continue;
+          if (!matchesRequestFilters(normPath, cls.tags, req)) continue;
+          const body = content ? stripFrontmatter(content).body.replace(/\s+/g, ' ').trim() : '';
+          hits.push({
+            path: normPath,
+            title: meta.basename,
+            lineRange: [1, 1],
+            snippet: body.slice(0, 180),
+            score: 1,
+            sourceTier: cls.sourceTier,
+            authorship: cls.authorship,
+            mtime: meta.mtime,
+            backend: 'bm25',
+            tags: cls.tags,
+          });
+        }
         if (hits.length >= limit) break;
       }
       return { results: hits, activeBackend: this.resolvePlannedBackend(kb), degradedReason: this.lastDegradedReason };
@@ -939,25 +1145,48 @@ export class VaultKnowledgeModule {
       } catch {
         continue;
       }
-      const meta = this.host.getMarkdownMeta(normPath);
-      if (!meta) continue;
-      const cls = await this.classifyWithRawFallback(meta, undefined, effectivePolicy);
-      if (!isAllowedByTierPreset(cls, tierPreset)) continue;
-      if (!matchesRequestFilters(meta.path, cls.tags, req)) continue;
+      const isPdf = normPath.toLowerCase().endsWith('.pdf');
+      if (isPdf) {
+        if (!this.settings.retrieval.indexPdf) continue;
+        const meta = this.host.getPdfMeta?.(normPath) ?? null;
+        if (!meta) continue;
+        const cls = classifyNoteWithContent({ path: normPath, frontmatter: meta.frontmatter, tags: meta.tags }, undefined, effectivePolicy);
+        if (!isAllowedByTierPreset(cls, tierPreset)) continue;
+        if (!matchesRequestFilters(meta.path, cls.tags, req)) continue;
+        results.push({
+          path: meta.path,
+          title: meta.basename,
+          lineRange: item.lineRange,
+          page: typeof item.page === 'number' && item.page >= 1 ? item.page : 1,
+          snippet: item.snippet,
+          score: item.score,
+          sourceTier: cls.sourceTier,
+          authorship: cls.authorship,
+          mtime: meta.mtime,
+          backend: item.backend,
+          tags: cls.tags,
+        });
+      } else {
+        const meta = this.host.getMarkdownMeta(normPath);
+        if (!meta) continue;
+        const cls = await this.classifyWithRawFallback(meta, undefined, effectivePolicy);
+        if (!isAllowedByTierPreset(cls, tierPreset)) continue;
+        if (!matchesRequestFilters(meta.path, cls.tags, req)) continue;
 
-      results.push({
-        path: meta.path,
-        title: meta.basename,
-        lineRange: item.lineRange,
-        ...(typeof item.page === 'number' ? { page: item.page } : {}),
-        snippet: item.snippet,
-        score: item.score,
-        sourceTier: cls.sourceTier,
-        authorship: cls.authorship,
-        mtime: meta.mtime,
-        backend: item.backend,
-        tags: cls.tags,
-      });
+        results.push({
+          path: meta.path,
+          title: meta.basename,
+          lineRange: item.lineRange,
+          ...(typeof item.page === 'number' ? { page: item.page } : {}),
+          snippet: item.snippet,
+          score: item.score,
+          sourceTier: cls.sourceTier,
+          authorship: cls.authorship,
+          mtime: meta.mtime,
+          backend: item.backend,
+          tags: cls.tags,
+        });
+      }
       if (results.length >= limit) break;
     }
 
@@ -973,11 +1202,13 @@ export class VaultKnowledgeModule {
     await this.ensureLexicalReady();
     const kb = this.resolveKb(req.kbId);
     const effectivePolicy = this.effectivePolicyForKb(kb);
-    const srcPath = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), req.path));
+    const srcPath = this.assertReadableVaultPath(req.path);
     if (isPathIgnoredByPolicy(srcPath, effectivePolicy)) {
       throw new VaultSecurityError(403, `Note is excluded by vault policy: ${srcPath}`);
     }
-    const srcMeta = this.host.getMarkdownMeta(srcPath);
+    const srcMeta = srcPath.toLowerCase().endsWith('.pdf')
+      ? (this.host.getPdfMeta?.(srcPath) ?? null)
+      : this.host.getMarkdownMeta(srcPath);
     if (!srcMeta) {
       throw new VaultSecurityError(404, `Note not found: ${srcPath}`);
     }
@@ -1073,7 +1304,33 @@ export class VaultKnowledgeModule {
       } catch {
         continue;
       }
-      if (!normPath.toLowerCase().endsWith('.md')) continue;
+      const isPdf = normPath.toLowerCase().endsWith('.pdf');
+      if (!normPath.toLowerCase().endsWith('.md') && !(isPdf && this.settings.retrieval.indexPdf)) continue;
+      if (isPdf) {
+        const meta = this.host.getPdfMeta?.(normPath) ?? null;
+        if (!meta) continue;
+        const cls = classifyNoteWithContent({ path: normPath, frontmatter: meta.frontmatter, tags: meta.tags }, undefined, effectivePolicy);
+        if (!isAllowedByTierPreset(cls, tierPreset)) continue;
+        const relation = relationMap.get(normPath) ?? 'semantic';
+        const sem = semanticCandidates.get(normPath);
+        const cachedPdf = this.pdfExtractor.readCached({ path: normPath, mtime: meta.mtime, size: meta.size });
+        const snippet = sem?.snippet || cachedPdf?.pages[0]?.text.replace(/\s+/g, ' ').trim().slice(0, 180) || meta.basename;
+        const relationBonus =
+          relation === 'both' ? 3 : relation === 'outlink' || relation === 'backlink' ? 2 : 0;
+        neighbors.push({
+          path: meta.path,
+          title: meta.basename,
+          relation,
+          sourceTier: cls.sourceTier,
+          authorship: cls.authorship,
+          snippet,
+          score: Number(((sem?.score ?? 0.5) + relationBonus).toFixed(6)),
+          mtime: meta.mtime,
+          lineRange: sem?.lineRange ?? [1, 1],
+          page: typeof sem?.page === 'number' ? sem.page : 1,
+        });
+        continue;
+      }
       const meta = this.host.getMarkdownMeta(normPath);
       if (!meta) continue;
       const rawContent = await this.host.readNote(normPath);
@@ -1111,11 +1368,81 @@ export class VaultKnowledgeModule {
     };
   }
 
-  async getNote(rawPath: string): Promise<VaultNotePayload> {
-    const normPath = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath));
+  async getNote(rawPath: string, opts?: { page?: number }): Promise<VaultNotePayload> {
+    const normPath = this.assertReadableVaultPath(rawPath);
     if (isPathIgnoredByPolicy(normPath, this.settings.policy)) {
       throw new VaultSecurityError(403, `Note is excluded by vault policy: ${normPath}`);
     }
+
+    if (normPath.toLowerCase().endsWith('.pdf')) {
+      const meta = this.host.getPdfMeta?.(normPath) ?? null;
+      const statInfo = await this.host.getMtime(normPath);
+      if (!meta && !statInfo.exists) {
+        throw new VaultSecurityError(404, `PDF not found: ${normPath}`);
+      }
+      const effectiveMeta: VaultFileMeta = meta ?? {
+        path: normPath,
+        basename: normPath.split('/').pop()?.replace(/\.pdf$/i, '') ?? normPath,
+        mtime: statInfo.mtime,
+        size: 0,
+        aliases: [],
+        tags: [],
+        headings: [],
+        frontmatter: {},
+      };
+      const cls = classifyNoteWithContent(
+        { path: normPath, frontmatter: effectiveMeta.frontmatter, tags: effectiveMeta.tags },
+        undefined,
+        this.settings.policy,
+      );
+      if (cls.ignored || cls.sourceTier === 'ignore') {
+        throw new VaultSecurityError(403, `PDF is excluded by vault policy: ${normPath}`);
+      }
+      if (!this.host.readBinary) {
+        throw new VaultSecurityError(501, 'Vault host does not support PDF binary reads');
+      }
+      const extracted = await this.pdfExtractor.extract({
+        path: normPath,
+        mtime: effectiveMeta.mtime || statInfo.mtime,
+        size: effectiveMeta.size,
+        readBytes: () => this.host.readBinary!(normPath),
+      });
+      if (!extracted.ok) {
+        throw new VaultSecurityError(422, extracted.skippedReason || `Failed to extract PDF: ${normPath}`);
+      }
+      const totalPages = Math.max(1, extracted.totalPages || extracted.pages.length);
+      const requestedPage =
+        typeof opts?.page === 'number' && Number.isFinite(opts.page) && opts.page >= 1
+          ? Math.min(totalPages, Math.floor(opts.page))
+          : undefined;
+      const rawMarkdown = requestedPage
+        ? (() => {
+            const p = extracted.pages.find((x) => x.page === requestedPage);
+            const body = p?.text?.trim() ?? '';
+            return `> PDF · Page ${requestedPage} / ${totalPages}\n\n${body}`;
+          })()
+        : extracted.pages
+            .filter((p) => p.text.trim().length > 0)
+            .map((p) => `## Page ${p.page}\n\n${p.text.trim()}`)
+            .join('\n\n');
+      const { text: cleanMarkdown, truncated } = truncateUtf8Safe(rawMarkdown.trim(), MAX_NOTE_BYTES);
+      return {
+        path: normPath,
+        title: effectiveMeta.basename,
+        content: rawMarkdown,
+        cleanMarkdown,
+        mtime: effectiveMeta.mtime || statInfo.mtime,
+        sourceTier: cls.sourceTier,
+        authorship: cls.authorship,
+        profileEligible: cls.profileEligible,
+        fileType: 'pdf',
+        ...(requestedPage ? { page: requestedPage } : {}),
+        totalPages,
+        truncated,
+        tags: cls.tags,
+      };
+    }
+
     const meta = this.host.getMarkdownMeta(normPath);
     const content = await this.host.readNote(normPath);
     if (content === null) {
@@ -1147,6 +1474,8 @@ export class VaultKnowledgeModule {
       mtime: effectiveMeta.mtime || statInfo.mtime,
       sourceTier: cls.sourceTier,
       authorship: cls.authorship,
+      profileEligible: cls.profileEligible,
+      fileType: 'md',
       truncated,
       tags: cls.tags,
     };
@@ -1165,8 +1494,8 @@ export class VaultKnowledgeModule {
     return out;
   }
 
-  async openNote(rawPath: string, line?: number): Promise<{ ok: true; path: string }> {
-    const norm = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), rawPath));
+  async openNote(rawPath: string, line?: number, page?: number): Promise<{ ok: true; path: string }> {
+    const norm = this.assertReadableVaultPath(rawPath);
     if (isPathIgnoredByPolicy(norm, this.settings.policy)) {
       throw new VaultSecurityError(403, `Note is excluded by vault policy: ${norm}`);
     }
@@ -1174,11 +1503,12 @@ export class VaultKnowledgeModule {
     if (!exists) {
       throw new VaultSecurityError(404, `Note not found: ${norm}`);
     }
-    const meta = this.host.getMarkdownMeta(norm);
-    const content = await this.host.readNote(norm);
+    const isPdf = norm.toLowerCase().endsWith('.pdf');
+    const meta = isPdf ? (this.host.getPdfMeta?.(norm) ?? null) : this.host.getMarkdownMeta(norm);
+    const content = isPdf ? null : await this.host.readNote(norm);
     const effectiveMeta: VaultFileMeta = meta ?? {
       path: norm,
-      basename: norm.split('/').pop()?.replace(/\.md$/i, '') ?? norm,
+      basename: norm.split('/').pop()?.replace(/\.(md|pdf)$/i, '') ?? norm,
       mtime: 0,
       size: 0,
       aliases: [],
@@ -1191,7 +1521,8 @@ export class VaultKnowledgeModule {
       throw new VaultSecurityError(403, `Note is excluded by vault policy: ${norm}`);
     }
     const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 1 ? Math.floor(line) : undefined;
-    await this.host.openNote(norm, safeLine);
+    const safePage = typeof page === 'number' && Number.isFinite(page) && page >= 1 ? Math.floor(page) : undefined;
+    await this.host.openNote(norm, safeLine, safePage);
     return { ok: true, path: norm };
   }
 

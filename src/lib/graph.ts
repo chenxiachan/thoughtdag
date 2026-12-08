@@ -13,8 +13,11 @@ export const EXTERNAL_REFERENCE_PREFIX =
   "[Source Tier: External Reference — Do not attribute as user's own opinion]";
 
 export function externalReferencePrefixForNode(node: ThoughtNode): string {
+  const vs = node.data.vaultSource;
   return node.data.stepKind === 'note' &&
-    (node.data.vaultSource?.sourceTier === 'L2' || node.data.vaultSource?.sourceTier === 'L3')
+    (vs?.sourceTier === 'L2' ||
+      vs?.sourceTier === 'L3' ||
+      (Boolean(vs?.path?.toLowerCase().endsWith('.pdf')) && vs?.profileEligible !== true))
     ? `${EXTERNAL_REFERENCE_PREFIX}\n`
     : '';
 }

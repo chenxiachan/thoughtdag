@@ -8,6 +8,40 @@ export type SearchMode = 'lexical' | 'hybrid' | 'semantic';
 export type NeighborRelation = 'outlink' | 'backlink' | 'both' | 'semantic';
 export type KnowledgeBaseSourceMode = 'builtin' | 'yolo-mirror';
 export type KnowledgeBaseStatusBadge = 'ready' | 'indexing' | 'stale' | 'degraded';
+export type LocalModelDevice = 'cpu' | 'gpu';
+export type LocalModelDownloadSource = 'huggingface' | 'hf-mirror' | 'custom';
+export type LocalModelPooling = 'mean' | 'cls' | 'last-token';
+export type LocalModelCategory = 'onnx-reusable' | 'service-reusable' | 'incompatible-format';
+export type LocalModelSource =
+  | 'yolo'
+  | 'huggingface'
+  | 'modelscope'
+  | 'ollama'
+  | 'lmstudio'
+  | 'openwhispr'
+  | 'fastembed'
+  | 'nmem-rs'
+  | 'shared-root';
+
+export interface EmbeddingEnginePort {
+  readonly id: string;
+  embed(texts: string[], opts?: { signal?: AbortSignal }): Promise<Float32Array[]>;
+  getDimension(): number | null;
+  dispose?(): Promise<void> | void;
+}
+
+export interface LocalModelsSettings {
+  sharedModelDirs: string[];
+  downloadSource: LocalModelDownloadSource;
+  customDownloadUrl: string;
+  device: LocalModelDevice;
+  selectedModelId: string;
+  localOnnxModelPath: string;
+  localOnnxFile: string;
+  localOnnxDimension: number | null;
+  localOnnxQuantization: string;
+  localOnnxPooling: LocalModelPooling;
+}
 
 export interface DirectoryPolicyRule {
   sourceTier: SourceTier;
@@ -74,6 +108,7 @@ export interface KnowledgeBaseRuntimeInfo {
   status: KnowledgeBaseStatusBadge;
   indexedDocs: number;
   vectorChunks: number;
+  lexicalChunks?: number;
   estimatedMb: number;
   pendingChanges: number;
   lastUpdatedAt: string | null;
@@ -149,11 +184,25 @@ export interface KnowledgeSettings {
   activeKbId: string;
   knowledgeBases: KnowledgeBaseConfig[];
   embedding: EmbeddingConfig;
+  localModels: LocalModelsSettings;
   retrieval: RetrievalOptions;
   policy: VaultPolicyConfig;
   policyLoaded: boolean;
   policySourcePath: string | null;
 }
+
+export const DEFAULT_LOCAL_MODELS_SETTINGS: LocalModelsSettings = {
+  sharedModelDirs: [],
+  downloadSource: 'huggingface',
+  customDownloadUrl: '',
+  device: 'cpu',
+  selectedModelId: '',
+  localOnnxModelPath: '',
+  localOnnxFile: '',
+  localOnnxDimension: null,
+  localOnnxQuantization: '',
+  localOnnxPooling: 'mean',
+};
 
 export const DEFAULT_SYSTEM_IGNORE_PATHS = [
   '.obsidian',
@@ -211,6 +260,10 @@ export const DEFAULT_KNOWLEDGE_SETTINGS: KnowledgeSettings = {
     chunkSize: 1000,
     chunkOverlap: 200,
   },
+  localModels: {
+    ...DEFAULT_LOCAL_MODELS_SETTINGS,
+    sharedModelDirs: [],
+  },
   retrieval: { ...DEFAULT_RETRIEVAL_OPTIONS },
   policy: {
     ...DEFAULT_POLICY_CONFIG,
@@ -266,9 +319,28 @@ function normalizeKbConfig(raw: unknown, fallbackTier: TierPreset, idx: number):
   };
 }
 
+function sanitizeDirList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function normalizePooling(raw: unknown, fallback: LocalModelPooling = 'mean'): LocalModelPooling {
+  return raw === 'cls' || raw === 'last-token' || raw === 'mean' ? raw : fallback;
+}
+
 export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null): KnowledgeSettings {
   const r = raw ?? {};
   const emb = (r.embedding ?? {}) as Partial<EmbeddingConfig>;
+  const lm = (r.localModels ?? {}) as Partial<LocalModelsSettings>;
   const pol = (r.policy ?? {}) as Partial<VaultPolicyConfig>;
   const ret = (r.retrieval ?? {}) as Partial<RetrievalOptions>;
   const ignoreSet = new Set<string>([
@@ -357,6 +429,24 @@ export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null):
       model: typeof emb.model === 'string' && emb.model.trim() ? emb.model.trim() : DEFAULT_KNOWLEDGE_SETTINGS.embedding.model,
       chunkSize: typeof emb.chunkSize === 'number' && emb.chunkSize >= 200 ? Math.min(4000, Math.round(emb.chunkSize)) : 1000,
       chunkOverlap: typeof emb.chunkOverlap === 'number' && emb.chunkOverlap >= 0 ? Math.min(1000, Math.round(emb.chunkOverlap)) : 200,
+    },
+    localModels: {
+      sharedModelDirs: sanitizeDirList(lm.sharedModelDirs),
+      downloadSource:
+        lm.downloadSource === 'hf-mirror' || lm.downloadSource === 'custom' || lm.downloadSource === 'huggingface'
+          ? lm.downloadSource
+          : DEFAULT_LOCAL_MODELS_SETTINGS.downloadSource,
+      customDownloadUrl: typeof lm.customDownloadUrl === 'string' ? lm.customDownloadUrl.trim() : '',
+      device: lm.device === 'gpu' ? 'gpu' : 'cpu',
+      selectedModelId: typeof lm.selectedModelId === 'string' ? lm.selectedModelId.trim() : '',
+      localOnnxModelPath: typeof lm.localOnnxModelPath === 'string' ? lm.localOnnxModelPath.trim() : '',
+      localOnnxFile: typeof lm.localOnnxFile === 'string' ? lm.localOnnxFile.trim() : '',
+      localOnnxDimension:
+        typeof lm.localOnnxDimension === 'number' && Number.isFinite(lm.localOnnxDimension) && lm.localOnnxDimension > 0
+          ? Math.round(lm.localOnnxDimension)
+          : null,
+      localOnnxQuantization: typeof lm.localOnnxQuantization === 'string' ? lm.localOnnxQuantization.trim() : '',
+      localOnnxPooling: normalizePooling(lm.localOnnxPooling),
     },
     retrieval: {
       minSimilarity,
@@ -512,12 +602,15 @@ export interface VaultHostPort {
   getPluginCacheDir(): string | null;
   listMarkdownMeta(): VaultFileMeta[];
   getMarkdownMeta(relPath: string): VaultFileMeta | null;
+  listPdfMeta?(): VaultFileMeta[];
+  getPdfMeta?(relPath: string): VaultFileMeta | null;
   readNote(relPath: string): Promise<string | null>;
+  readBinary?(relPath: string): Promise<Uint8Array | null>;
   fileExists(relPath: string): Promise<boolean>;
   getMtime(relPath: string): Promise<{ exists: boolean; mtime: number }>;
   listFolders(): string[];
   getResolvedLinks(): Record<string, Record<string, number>>;
-  openNote(relPath: string, line?: number): Promise<void>;
+  openNote(relPath: string, line?: number, page?: number): Promise<void>;
   createFile(relPath: string, content: string): Promise<{ mtime: number }>;
   appendFile(relPath: string, suffix: string): Promise<{ mtime: number }>;
   readVaultPolicyFile(): Promise<{ path: string; raw: string } | null>;
@@ -616,6 +709,10 @@ export interface VaultNotePayload {
   mtime: number;
   sourceTier: SourceTier;
   authorship: string;
+  profileEligible?: boolean;
+  fileType?: 'md' | 'pdf';
+  page?: number;
+  totalPages?: number;
   truncated: boolean;
   tags: string[];
 }

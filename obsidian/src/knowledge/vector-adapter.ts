@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { stripFrontmatter } from './lexical-adapter';
 import { assertWithinVaultRoot } from './path-guard';
+import type { PdfPageText, PdfTextExtractor } from './pdf-extractor';
 import { classifyNoteWithContent, isPathIgnoredByPolicy } from './policy-filter';
 import {
   DEFAULT_POLICY_CONFIG,
@@ -18,6 +19,7 @@ export interface MarkdownChunk {
   text: string;
   startLine: number;
   endLine: number;
+  page?: number;
   contentHash: string;
 }
 
@@ -29,6 +31,7 @@ interface StoredVectorChunk {
   chunkIndex: number;
   startLine: number;
   endLine: number;
+  page?: number;
   contentHash: string;
   snippet: string;
   vector: Float32Array;
@@ -182,6 +185,52 @@ export function splitMarkdownChunks(
     chunks.push({ chunkIndex: i, text: chunkText, startLine, endLine, contentHash });
   }
   return chunks;
+}
+
+/**
+ * Split extracted PDF pages into page-stamped chunks for vector indexing.
+ */
+export function splitPdfPageChunks(
+  pages: PdfPageText[],
+  chunkSize = 1000,
+  chunkOverlap = 200,
+): MarkdownChunk[] {
+  const safeSize = Math.max(20, Math.round(chunkSize));
+  const safeOverlap = Math.max(0, Math.min(Math.floor(safeSize / 2), Math.round(chunkOverlap)));
+  const out: MarkdownChunk[] = [];
+  let chunkIndex = 0;
+
+  for (const p of pages) {
+    const trimmed = p.text.trim();
+    if (!trimmed) continue;
+    const rawPieces = recursiveSplitText(trimmed, safeSize);
+    const merged: string[] = [];
+    let acc = '';
+    for (const piece of rawPieces) {
+      if (!piece.trim()) continue;
+      if (acc && acc.length + piece.length > safeSize) {
+        merged.push(acc.trim());
+        const tail = safeOverlap > 0 ? acc.slice(-safeOverlap) : '';
+        acc = `${tail}${piece}`;
+      } else {
+        acc += piece;
+      }
+    }
+    if (acc.trim()) merged.push(acc.trim());
+
+    for (const chunkText of merged) {
+      const contentHash = createHash('sha256').update(`${p.page}:${chunkText}`, 'utf8').digest('hex').slice(0, 16);
+      out.push({
+        chunkIndex: chunkIndex++,
+        text: chunkText,
+        startLine: 1,
+        endLine: 1,
+        page: p.page,
+        contentHash,
+      });
+    }
+  }
+  return out;
 }
 
 class MemoryVectorStore implements VectorStorePort {
@@ -470,6 +519,8 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
   private host: VaultHostPort;
   private getConfig: () => EmbeddingConfig;
   private getPolicy: () => VaultPolicyConfig;
+  private isPdfEnabled: () => boolean;
+  private pdfExtractor?: PdfTextExtractor;
   private retryBaseDelayMs: number;
   private store: VectorStorePort;
   private chunksById = new Map<string, StoredVectorChunk>();
@@ -480,11 +531,17 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     host: VaultHostPort,
     getConfig: () => EmbeddingConfig,
     getPolicy: () => VaultPolicyConfig = () => DEFAULT_POLICY_CONFIG,
-    opts?: { retryBaseDelayMs?: number },
+    opts?: {
+      retryBaseDelayMs?: number;
+      isPdfEnabled?: () => boolean;
+      pdfExtractor?: PdfTextExtractor;
+    },
   ) {
     this.host = host;
     this.getConfig = getConfig;
     this.getPolicy = getPolicy;
+    this.isPdfEnabled = opts?.isPdfEnabled ?? (() => false);
+    this.pdfExtractor = opts?.pdfExtractor;
     this.retryBaseDelayMs = opts?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_MS;
     this.store =
       typeof indexedDB !== 'undefined'
@@ -632,6 +689,45 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       tasks.push({ normPath, basename: meta.basename, mtime: meta.mtime, split, prev });
     }
 
+    if (this.isPdfEnabled() && this.pdfExtractor && this.host.listPdfMeta && this.host.readBinary) {
+      const pdfMetas = this.host.listPdfMeta();
+      for (const meta of pdfMetas) {
+        if (opts?.signal?.aborted) break;
+        let normPath: string;
+        try {
+          normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), meta.path);
+        } catch {
+          continue;
+        }
+        if (!normPath.toLowerCase().endsWith('.pdf')) continue;
+        if (isPathIgnoredByPolicy(normPath, policy)) continue;
+        const cls = classifyNoteWithContent(
+          { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
+          undefined,
+          policy,
+        );
+        if (cls.ignored || cls.sourceTier === 'ignore') continue;
+
+        const prev = existingByPath.get(normPath);
+        if (!full && prev && prev.length > 0 && prev.every((c) => c.mtime === meta.mtime)) {
+          livePaths.add(normPath);
+          continue;
+        }
+
+        const extracted = await this.pdfExtractor.extract({
+          path: normPath,
+          mtime: meta.mtime,
+          size: meta.size,
+          readBytes: () => this.host.readBinary!(normPath),
+        });
+        if (!extracted.ok || extracted.pages.length === 0) continue;
+        livePaths.add(normPath);
+        const split = splitPdfPageChunks(extracted.pages, cfg.chunkSize, cfg.chunkOverlap);
+        if (split.length === 0) continue;
+        tasks.push({ normPath, basename: meta.basename, mtime: meta.mtime, split, prev });
+      }
+    }
+
     for (const p of existingByPath.keys()) {
       if (!livePaths.has(p)) {
         await this.store.deleteForPath(p);
@@ -664,6 +760,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
               chunkIndex: s.chunkIndex,
               startLine: s.startLine,
               endLine: s.endLine,
+              ...(typeof s.page === 'number' ? { page: s.page } : {}),
               contentHash: s.contentHash,
               snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
               vector: vectors[chunkIdx] ?? new Float32Array(0),
@@ -697,7 +794,9 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       await this.removePath(relPath);
       return;
     }
-    if (!normPath.toLowerCase().endsWith('.md')) {
+    const isMd = normPath.toLowerCase().endsWith('.md');
+    const isPdf = normPath.toLowerCase().endsWith('.pdf');
+    if (!isMd && !(isPdf && this.isPdfEnabled())) {
       await this.removePath(normPath);
       return;
     }
@@ -706,37 +805,72 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       await this.removePath(normPath);
       return;
     }
-    const meta = this.host.getMarkdownMeta(normPath);
-    if (!meta) {
-      await this.removePath(normPath);
-      return;
+
+    let basename = '';
+    let mtime = 0;
+    let split: MarkdownChunk[] = [];
+    if (isPdf) {
+      if (!this.pdfExtractor || !this.host.getPdfMeta || !this.host.readBinary) return;
+      const meta = this.host.getPdfMeta(normPath);
+      if (!meta) {
+        await this.removePath(normPath);
+        return;
+      }
+      const cls = classifyNoteWithContent(
+        { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
+        undefined,
+        policy,
+      );
+      if (cls.ignored || cls.sourceTier === 'ignore') {
+        await this.removePath(normPath);
+        return;
+      }
+      const extracted = await this.pdfExtractor.extract({
+        path: normPath,
+        mtime: meta.mtime,
+        size: meta.size,
+        readBytes: () => this.host.readBinary!(normPath),
+      });
+      if (!extracted.ok || extracted.pages.length === 0) return;
+      basename = meta.basename;
+      mtime = meta.mtime;
+      split = splitPdfPageChunks(extracted.pages, cfg.chunkSize, cfg.chunkOverlap);
+    } else {
+      const meta = this.host.getMarkdownMeta(normPath);
+      if (!meta) {
+        await this.removePath(normPath);
+        return;
+      }
+      const raw = await this.host.readNote(normPath);
+      if (!raw) return;
+      const cls = classifyNoteWithContent(
+        { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
+        raw,
+        policy,
+      );
+      if (cls.ignored || cls.sourceTier === 'ignore') {
+        await this.removePath(normPath);
+        return;
+      }
+      basename = meta.basename;
+      mtime = meta.mtime;
+      split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
     }
-    const raw = await this.host.readNote(normPath);
-    if (!raw) return;
-    const cls = classifyNoteWithContent(
-      { path: normPath, frontmatter: meta.frontmatter, tags: meta.tags },
-      raw,
-      policy,
-    );
-    if (cls.ignored || cls.sourceTier === 'ignore') {
-      await this.removePath(normPath);
-      return;
-    }
-    const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
     if (split.length === 0) return;
     const vectors = await fetchEmbeddingsBatch(
       cfg,
-      split.map((s) => `${meta.basename}\n${s.text}`),
+      split.map((s) => `${basename}\n${s.text}`),
       { retryBaseDelayMs: this.retryBaseDelayMs },
     );
     const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
       id: `${cfg.model}::${normPath}#${s.chunkIndex}`,
       path: normPath,
       model: cfg.model,
-      mtime: meta.mtime,
+      mtime,
       chunkIndex: s.chunkIndex,
       startLine: s.startLine,
       endLine: s.endLine,
+      ...(typeof s.page === 'number' ? { page: s.page } : {}),
       contentHash: s.contentHash,
       snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
       vector: vectors[idx] ?? new Float32Array(0),
@@ -792,6 +926,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
           score: Number(exact.toFixed(6)),
           snippet: chunk.snippet,
           lineRange: [chunk.startLine, chunk.endLine],
+          ...(typeof chunk.page === 'number' ? { page: chunk.page } : {}),
           backend: 'vector',
         });
       }

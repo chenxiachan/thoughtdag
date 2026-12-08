@@ -105,10 +105,30 @@ export class ObsidianVaultHost implements VaultHostPort {
     return fileToMeta(this.app, af);
   }
 
+  listPdfMeta(): VaultFileMeta[] {
+    const files = this.app.vault?.getFiles?.() ?? [];
+    return files
+      .filter((f): f is TFile => f instanceof TFile && f.extension.toLowerCase() === 'pdf')
+      .map((f) => fileToMeta(this.app, f));
+  }
+
+  getPdfMeta(relPath: string): VaultFileMeta | null {
+    const af = this.app.vault?.getAbstractFileByPath?.(relPath);
+    if (!af || !(af instanceof TFile) || af.extension.toLowerCase() !== 'pdf') return null;
+    return fileToMeta(this.app, af);
+  }
+
   async readNote(relPath: string): Promise<string | null> {
     const af = this.app.vault?.getAbstractFileByPath?.(relPath);
     if (!af || !(af instanceof TFile) || af.extension.toLowerCase() !== 'md') return null;
     return this.app.vault.cachedRead(af);
+  }
+
+  async readBinary(relPath: string): Promise<Uint8Array | null> {
+    const af = this.app.vault?.getAbstractFileByPath?.(relPath);
+    if (!af || !(af instanceof TFile) || af.extension.toLowerCase() !== 'pdf') return null;
+    const buf = await this.app.vault.readBinary(af);
+    return new Uint8Array(buf);
   }
 
   async fileExists(relPath: string): Promise<boolean> {
@@ -148,7 +168,12 @@ export class ObsidianVaultHost implements VaultHostPort {
     return (this.app.metadataCache?.resolvedLinks ?? {}) as Record<string, Record<string, number>>;
   }
 
-  async openNote(relPath: string, line?: number): Promise<void> {
+  async openNote(relPath: string, line?: number, page?: number): Promise<void> {
+    if (relPath.toLowerCase().endsWith('.pdf')) {
+      const linkTarget = typeof page === 'number' && page >= 1 ? `${relPath}#page=${Math.floor(page)}` : relPath;
+      await this.app.workspace.openLinkText(linkTarget, '', false);
+      return;
+    }
     const eState = typeof line === 'number' && line >= 1 ? { eState: { line: line - 1 } } : undefined;
     await this.app.workspace.openLinkText(relPath, '', false, eState);
   }

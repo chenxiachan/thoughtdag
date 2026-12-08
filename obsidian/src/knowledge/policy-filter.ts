@@ -512,6 +512,16 @@ export function classifyNote(
     };
   }
 
+  if (relPath.toLowerCase().endsWith('.pdf')) {
+    return {
+      sourceTier: 'L3',
+      authorship: 'external_reference',
+      profileEligible: false,
+      ignored: false,
+      tags,
+    };
+  }
+
   if (policy.failClosed) {
     return {
       sourceTier: 'unverified',

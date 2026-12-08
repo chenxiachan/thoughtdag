@@ -1596,4 +1596,7 @@ export const zh: Record<keyof typeof en, string> = {
   'search.placeWire': '放 L3 卡并连线 ({n})',
   'search.placeOnly': '仅放 L3 卡 ({n})',
   'search.placedCards': '已在画布放入 {n} 张 L3 外部参考卡',
+  'vault.pdfBadge': 'PDF',
+  'vault.pdfPageBadge': 'PDF · 第 {page} 页',
+  'vault.openPdfPageInObsidian': '在 Obsidian 中打开此页',
 } as const;

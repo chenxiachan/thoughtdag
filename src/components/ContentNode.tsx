@@ -236,13 +236,29 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
               </span>
               {vaultSource.path ? (
                 <>
+                  {(vaultSource.path.toLowerCase().endsWith('.pdf') || typeof vaultSource.page === 'number') && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openVaultNote(vaultSource.path, vaultSource.startLine, vaultSource.page);
+                      }}
+                      title={t('vault.openPdfPageInObsidian')}
+                      data-vault-pdf-badge
+                      className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 hover:bg-rose-500/20 font-medium shrink-0 transition-colors"
+                    >
+                      {typeof vaultSource.page === 'number'
+                        ? fmt(t('vault.pdfPageBadge'), { page: vaultSource.page })
+                        : t('vault.pdfBadge')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void openVaultNote(vaultSource.path, vaultSource.startLine);
+                      void openVaultNote(vaultSource.path, vaultSource.startLine, vaultSource.page);
                     }}
-                    title={t('vault.openInObsidian')}
+                    title={typeof vaultSource.page === 'number' ? t('vault.openPdfPageInObsidian') : t('vault.openInObsidian')}
                     data-vault-path-btn
                     className="text-2xs font-mono text-accent bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded-md truncate max-w-[145px] transition-colors shrink"
                   >

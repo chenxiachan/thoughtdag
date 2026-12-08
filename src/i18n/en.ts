@@ -1597,4 +1597,7 @@ export const en = {
   'search.placeWire': 'Place L3 & Wire ({n})',
   'search.placeOnly': 'Place L3 Cards ({n})',
   'search.placedCards': 'Placed {n} L3 external reference card(s)',
+  'vault.pdfBadge': 'PDF',
+  'vault.pdfPageBadge': 'PDF · p.{page}',
+  'vault.openPdfPageInObsidian': 'Open this page in Obsidian',
 } as const;

@@ -96,6 +96,7 @@ export interface VaultSearchHit {
   path: string;
   title: string;
   lineRange: [number, number];
+  page?: number;
   snippet: string;
   score: number;
   sourceTier: VaultSourceTier;
@@ -115,6 +116,7 @@ export interface VaultNeighborHit {
   score: number;
   mtime: number;
   lineRange: [number, number];
+  page?: number;
 }
 
 export interface VaultNoteResponse {
@@ -125,6 +127,10 @@ export interface VaultNoteResponse {
   mtime: number;
   sourceTier: VaultSourceTier;
   authorship: string;
+  profileEligible?: boolean;
+  fileType?: 'md' | 'pdf';
+  page?: number;
+  totalPages?: number;
   truncated: boolean;
   tags: string[];
 }
@@ -214,16 +220,24 @@ export async function fetchVaultNeighbors(req: {
   return res;
 }
 
-export function fetchVaultNote(notePath: string): Promise<VaultNoteResponse> {
-  return vaultGet<VaultNoteResponse>(`/api/vault/note?path=${encodeURIComponent(notePath)}`);
+export function fetchVaultNote(notePath: string, page?: number): Promise<VaultNoteResponse> {
+  const qs = new URLSearchParams({ path: notePath });
+  if (typeof page === 'number' && Number.isFinite(page) && page >= 1) {
+    qs.set('page', String(Math.floor(page)));
+  }
+  return vaultGet<VaultNoteResponse>(`/api/vault/note?${qs.toString()}`);
 }
 
 export function checkVaultMtimes(paths: string[]): Promise<Record<string, { exists: boolean; mtime: number }>> {
   return vaultPost('/api/vault/mtime-check', { paths });
 }
 
-export function openVaultNote(notePath: string, line?: number): Promise<{ ok: true; path: string }> {
-  return vaultPost('/api/vault/open', { path: notePath, ...(typeof line === 'number' ? { line } : {}) });
+export function openVaultNote(notePath: string, line?: number, page?: number): Promise<{ ok: true; path: string }> {
+  return vaultPost('/api/vault/open', {
+    path: notePath,
+    ...(typeof line === 'number' ? { line } : {}),
+    ...(typeof page === 'number' ? { page } : {}),
+  });
 }
 
 export async function saveVaultNote(payload: SaveVaultNotePayload): Promise<SaveVaultNoteOutcome> {
@@ -479,12 +493,16 @@ export function tierBadgeClasses(tier: VaultSourceTier): { badgeCls: string; lab
   }
 }
 
-export function findCanvasNodeByVaultPath(notePath: string): ThoughtNode | undefined {
-  return useStore.getState().nodes.find((n) => n.data.stepKind === 'note' && n.data.vaultSource?.path === notePath);
+export function findCanvasNodeByVaultPath(notePath: string, page?: number): ThoughtNode | undefined {
+  return useStore.getState().nodes.find((n) => {
+    if (n.data.stepKind !== 'note' || n.data.vaultSource?.path !== notePath) return false;
+    if (typeof page === 'number') return n.data.vaultSource?.page === page;
+    return true;
+  });
 }
 
 /**
- * Create a vault-backed material card or reuse an existing card with the same path.
+ * Create a vault-backed material card or reuse an existing card with the same path (and page for PDFs).
  */
 export function upsertVaultNoteCard(
   note: {
@@ -494,19 +512,22 @@ export function upsertVaultNoteCard(
     mtime: number;
     startLine?: number;
     endLine?: number;
+    page?: number;
     sourceTier: VaultSourceTier;
     authorship?: string;
+    profileEligible?: boolean;
   },
   pos: { x: number; y: number },
   opts?: { reuseExisting?: boolean },
 ): { nodeId: string; reused: boolean } {
   if (opts?.reuseExisting !== false) {
-    const existing = findCanvasNodeByVaultPath(note.path);
+    const existing = findCanvasNodeByVaultPath(note.path, note.page);
     if (existing) {
       return { nodeId: existing.id, reused: true };
     }
   }
 
+  const isPdf = note.path.toLowerCase().endsWith('.pdf');
   const { markdown } = formatObsidianNote(note.title, note.path, note.cleanMarkdown);
   const baseNode = buildContentNode('note', pos, { question: markdown });
   baseNode.data.vaultSource = {
@@ -515,8 +536,14 @@ export function upsertVaultNoteCard(
     mtime: note.mtime,
     ...(note.startLine ? { startLine: note.startLine } : {}),
     ...(note.endLine ? { endLine: note.endLine } : {}),
+    ...(typeof note.page === 'number' ? { page: note.page } : {}),
     sourceTier: note.sourceTier,
     authorship: note.authorship,
+    ...(note.profileEligible !== undefined
+      ? { profileEligible: note.profileEligible }
+      : isPdf
+        ? { profileEligible: false }
+        : {}),
     syncedAt: new Date().toISOString(),
   };
 
@@ -536,7 +563,8 @@ export async function refreshVaultNoteCard(nodeId: string): Promise<boolean> {
   const vaultPath = target?.data.vaultSource?.path;
   if (!target || !vaultPath) return false;
 
-  const fresh = await fetchVaultNote(vaultPath);
+  const targetPage = target.data.vaultSource?.page;
+  const fresh = await fetchVaultNote(vaultPath, targetPage);
   const { markdown } = formatObsidianNote(fresh.title, fresh.path, fresh.cleanMarkdown);
 
   st.pushHistory();
@@ -554,8 +582,10 @@ export async function refreshVaultNoteCard(nodeId: string): Promise<boolean> {
                 path: fresh.path,
                 title: fresh.title,
                 mtime: fresh.mtime,
+                ...(typeof (fresh.page ?? targetPage) === 'number' ? { page: fresh.page ?? targetPage } : {}),
                 sourceTier: fresh.sourceTier,
                 authorship: fresh.authorship,
+                ...(fresh.profileEligible !== undefined ? { profileEligible: fresh.profileEligible } : {}),
                 syncedAt: new Date().toISOString(),
               },
             },
@@ -608,13 +638,13 @@ export async function expandVaultNeighborsOnCanvas(
     const nb = neighbors[i];
     const currentNodes = useStore.getState().nodes;
     let targetNodeId: string;
-    const existing = findCanvasNodeByVaultPath(nb.path);
+    const existing = findCanvasNodeByVaultPath(nb.path, nb.page);
 
     if (existing) {
       targetNodeId = existing.id;
       reused++;
     } else {
-      const note = await fetchVaultNote(nb.path).catch(() => null);
+      const note = await fetchVaultNote(nb.path, nb.page).catch(() => null);
       const pos = findNonOverlappingPos(
         sourceNode.position,
         currentNodes,
@@ -628,8 +658,10 @@ export async function expandVaultNeighborsOnCanvas(
           mtime: note?.mtime ?? nb.mtime,
           startLine: nb.lineRange[0],
           endLine: nb.lineRange[1],
+          page: note?.page ?? nb.page,
           sourceTier: note?.sourceTier ?? nb.sourceTier,
           authorship: note?.authorship ?? nb.authorship,
+          profileEligible: note?.profileEligible,
         },
         pos,
         { reuseExisting: true },
@@ -693,11 +725,11 @@ export async function placeEvidenceCardsOnCanvas(
   for (let i = 0; i < hits.length; i++) {
     const hit = hits[i];
     let cardId: string;
-    const existing = findCanvasNodeByVaultPath(hit.path);
+    const existing = findCanvasNodeByVaultPath(hit.path, hit.page);
     if (existing) {
       cardId = existing.id;
     } else {
-      const note = await fetchVaultNote(hit.path).catch(() => null);
+      const note = await fetchVaultNote(hit.path, hit.page).catch(() => null);
       const pos = computeEvidenceCardPosition(basePos, useStore.getState().nodes, i);
       const res = upsertVaultNoteCard(
         {
@@ -707,8 +739,10 @@ export async function placeEvidenceCardsOnCanvas(
           mtime: note?.mtime ?? hit.mtime,
           startLine: hit.lineRange[0],
           endLine: hit.lineRange[1],
+          page: note?.page ?? hit.page,
           sourceTier: note?.sourceTier ?? hit.sourceTier,
           authorship: note?.authorship ?? hit.authorship,
+          profileEligible: note?.profileEligible,
         },
         pos,
         { reuseExisting: true },

@@ -11,7 +11,7 @@ import {
   type VaultNeighborHit,
 } from '../../lib/obsidian-vault';
 import { toast } from '../../lib/ui-store';
-import { useT } from '../../i18n';
+import { useT, fmt } from '../../i18n';
 
 type ExpandFilter = 'all' | 'links' | 'semantic';
 
@@ -138,10 +138,11 @@ export default function VaultExpandModal() {
           ) : (
             neighbors.map((nb) => {
               const badge = tierBadgeClasses(nb.sourceTier);
-              const onCanvas = Boolean(findCanvasNodeByVaultPath(nb.path));
+              const onCanvas = Boolean(findCanvasNodeByVaultPath(nb.path, nb.page));
+              const isPdfHit = nb.path.toLowerCase().endsWith('.pdf') || typeof nb.page === 'number';
               return (
                 <label
-                  key={nb.path}
+                  key={`${nb.path}#p${nb.page ?? ''}`}
                   data-vault-expand-item={nb.path}
                   className="flex items-start gap-3 px-4 py-2.5 hover:bg-wash cursor-pointer transition-colors"
                 >
@@ -154,6 +155,16 @@ export default function VaultExpandModal() {
                   <div className="flex-1 min-w-0 space-y-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="text-xs font-semibold text-ink">{nb.title}</span>
+                      {isPdfHit && (
+                        <span
+                          data-vault-pdf-page={nb.page ?? 1}
+                          className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 font-medium"
+                        >
+                          {typeof nb.page === 'number'
+                            ? fmt(t('vault.pdfPageBadge'), { page: nb.page })
+                            : t('vault.pdfBadge')}
+                        </span>
+                      )}
                       <span className="text-2xs px-1.5 py-0.5 rounded bg-accent/10 text-accent font-medium">
                         {t(`vault.rel.${nb.relation}`)}
                       </span>

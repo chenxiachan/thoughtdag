@@ -379,7 +379,13 @@ export async function startBridgeServer(opts: {
           }
           if (req.method === 'GET' && pathname === '/api/vault/note') {
             const notePath = reqUrl.searchParams.get('path') ?? '';
-            const result = await km.getNote(notePath);
+            const rawPage = reqUrl.searchParams.get('page');
+            const parsedPage = rawPage ? Number(rawPage) : undefined;
+            const page =
+              typeof parsedPage === 'number' && Number.isFinite(parsedPage) && parsedPage >= 1
+                ? Math.floor(parsedPage)
+                : undefined;
+            const result = await km.getNote(notePath, { page });
             sendJson(res, 200, result, safeOrigin);
             return;
           }
@@ -393,7 +399,38 @@ export async function startBridgeServer(opts: {
           if (req.method === 'POST' && pathname === '/api/vault/open') {
             const body = await readJsonBody(req);
             const line = typeof body.line === 'number' ? body.line : undefined;
-            const result = await km.openNote(String(body.path ?? ''), line);
+            const page = typeof body.page === 'number' ? body.page : undefined;
+            const result = await km.openNote(String(body.path ?? ''), line, page);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'GET' && pathname === '/api/vault/local-models') {
+            const result = await km.getLocalModels({ rescan: false });
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/local-models/scan') {
+            const body = await readJsonBody(req);
+            const sharedModelDirs = Array.isArray(body.sharedModelDirs)
+              ? body.sharedModelDirs.filter((x): x is string => typeof x === 'string')
+              : undefined;
+            const probeServices = typeof body.probeServices === 'boolean' ? body.probeServices : undefined;
+            const result = await km.scanLocalModels({ sharedModelDirs, probeServices });
+            if (sharedModelDirs !== undefined) {
+              await opts.onKnowledgePersist?.(km.getSettings());
+            }
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/local-models/select') {
+            const body = await readJsonBody(req);
+            const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+            if (!modelId) {
+              sendJson(res, 400, { error: 'modelId is required' }, safeOrigin);
+              return;
+            }
+            const result = await km.selectLocalModel(modelId);
+            await opts.onKnowledgePersist?.(km.getSettings());
             sendJson(res, 200, result, safeOrigin);
             return;
           }

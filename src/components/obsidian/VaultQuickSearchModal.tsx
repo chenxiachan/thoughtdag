@@ -74,7 +74,7 @@ export default function VaultQuickSearchModal({
   };
 
   const pickHit = async (hit: VaultSearchHit) => {
-    const existing = findCanvasNodeByVaultPath(hit.path);
+    const existing = findCanvasNodeByVaultPath(hit.path, hit.page);
     if (existing) {
       toast('info', fmt(t('obsidian.noteDuplicate'), { path: hit.path }));
       locateNode?.(existing.id);
@@ -83,7 +83,7 @@ export default function VaultQuickSearchModal({
     }
 
     try {
-      const note = await fetchVaultNote(hit.path);
+      const note = await fetchVaultNote(hit.path, hit.page);
       const pos = getDropPosition();
       const { nodeId } = upsertVaultNoteCard(
         {
@@ -93,8 +93,10 @@ export default function VaultQuickSearchModal({
           mtime: note.mtime,
           startLine: hit.lineRange[0],
           endLine: hit.lineRange[1],
+          page: note.page ?? hit.page,
           sourceTier: note.sourceTier,
           authorship: note.authorship,
+          profileEligible: note.profileEligible,
         },
         pos,
         { reuseExisting: true },
@@ -161,10 +163,11 @@ export default function VaultQuickSearchModal({
           ) : (
             hits.map((hit, idx) => {
               const badge = tierBadgeClasses(hit.sourceTier);
-              const onCanvas = Boolean(findCanvasNodeByVaultPath(hit.path));
+              const isPdfHit = hit.path.toLowerCase().endsWith('.pdf') || typeof hit.page === 'number';
+              const onCanvas = Boolean(findCanvasNodeByVaultPath(hit.path, hit.page));
               return (
                 <button
-                  key={hit.path}
+                  key={`${hit.path}#p${hit.page ?? ''}`}
                   type="button"
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => void pickHit(hit)}
@@ -176,6 +179,16 @@ export default function VaultQuickSearchModal({
                   <div className="flex items-center gap-2 min-w-0">
                     <FileText size={14} className="text-ink-muted shrink-0" />
                     <span className="text-xs font-semibold text-ink truncate">{hit.title}</span>
+                    {isPdfHit && (
+                      <span
+                        data-vault-pdf-page={hit.page ?? 1}
+                        className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 shrink-0 font-medium"
+                      >
+                        {typeof hit.page === 'number'
+                          ? fmt(t('vault.pdfPageBadge'), { page: hit.page })
+                          : t('vault.pdfBadge')}
+                      </span>
+                    )}
                     <span
                       data-vault-quick-tier={hit.sourceTier}
                       className={`text-2xs px-1.5 py-0.5 rounded border shrink-0 ${badge.badgeCls}`}

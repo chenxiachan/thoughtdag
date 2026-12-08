@@ -4,14 +4,14 @@
 
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { deflateSync, gzipSync } from 'node:zlib';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const obsidianDir = resolve(__dirname, '..');
@@ -1546,7 +1546,7 @@ try {
     const lex = new BuiltInLexicalAdapter(mockHost);
     await lex.sync(true);
     assert.equal(lex.getStats().indexedCount, 4);
-    assert.ok(existsSync(resolve(cacheDir, 'lexical-index.json')), 'lexical-index.json persisted');
+    assert.ok(existsSync(resolve(cacheDir, 'lexical-index', 'manifest.json')), 'lexical-index/manifest.json persisted');
 
     const hits = await lex.search({ query: '认知图谱方法论', limit: 5 });
     assert.ok(hits.length >= 2);
@@ -4035,6 +4035,918 @@ try {
       if (prevDocument === undefined) delete globalThis.document;
       else globalThis.document = prevDocument;
     }
+  }
+
+  // 5n. Slice 14 (Wave 2 Pillar A): LocalModelRegistry 6-source zero-duplicate discovery + Bridge /api/vault/local-models*
+  {
+    const lmBundle14 = resolve(tmpWork, 'local-models-s14.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/local-models.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: lmBundle14,
+      logLevel: 'warning',
+    });
+    const modBundle14 = resolve(tmpWork, 'knowledge-module-s14.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle14,
+      logLevel: 'warning',
+    });
+
+    const { LocalModelRegistry } = await import(pathToFileURL(lmBundle14).href);
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle14).href);
+
+    const fixRoot = resolve(tmpWork, 'lm-fixtures');
+    const yoloModelsDir = resolve(fixRoot, 'yolo/embedding-models');
+    const yoloRuntimeDir = resolve(fixRoot, 'yolo/embedding-engine/hash123');
+    const hfCacheDir = resolve(fixRoot, 'hf-cache');
+    const msCacheDir = resolve(fixRoot, 'ms-cache');
+    const ollamaModelsDir = resolve(fixRoot, 'ollama-models');
+    const openwhisprDir = resolve(fixRoot, 'openwhispr');
+    const nmemDir = resolve(fixRoot, 'nmem-rs');
+    const sharedRootDir = resolve(fixRoot, 'shared-models');
+
+    // 1) YOLO bge-m3-fp16 + runtime
+    const yoloBgeDir = resolve(yoloModelsDir, 'bge-m3-fp16', 'rev1');
+    mkdirSync(resolve(yoloBgeDir, 'onnx'), { recursive: true });
+    mkdirSync(yoloRuntimeDir, { recursive: true });
+    writeFileSync(resolve(yoloRuntimeDir, 'entry.js'), '// mock engine', 'utf8');
+    writeFileSync(resolve(yoloBgeDir, 'manifest.json'), JSON.stringify({ hfRepo: 'Xenova/bge-m3', name: 'BGE-M3', dimension: 1024 }), 'utf8');
+    writeFileSync(resolve(yoloBgeDir, 'config.json'), JSON.stringify({ hidden_size: 1024, architectures: ['XLMRobertaModel'] }), 'utf8');
+    writeFileSync(resolve(yoloBgeDir, 'tokenizer.json'), '{}', 'utf8');
+    writeFileSync(resolve(yoloBgeDir, 'onnx', 'model_fp16.onnx'), 'mock-onnx-fp16-bytes', 'utf8');
+
+    // 2) Ollama offline manifests: bge-m3:latest (embedding) + moondream:latest (VLM filtered out)
+    const ollamaBgeManifest = resolve(ollamaModelsDir, 'manifests/registry.ollama.ai/library/bge-m3/latest');
+    const ollamaMoonManifest = resolve(ollamaModelsDir, 'manifests/registry.ollama.ai/library/moondream/latest');
+    mkdirSync(dirname(ollamaBgeManifest), { recursive: true });
+    mkdirSync(dirname(ollamaMoonManifest), { recursive: true });
+    writeFileSync(ollamaBgeManifest, JSON.stringify({ layers: [{ size: 1104000000 }] }), 'utf8');
+    writeFileSync(ollamaMoonManifest, JSON.stringify({ layers: [{ size: 1657900000 }] }), 'utf8');
+
+    // 3) HF Hub: BAAI/bge-small-zh-v1.5 (safetensors -> incompatible) + chopratejas/kompress-v2-base (non-embedding ONNX -> filtered out!)
+    const hfSafeDir = resolve(hfCacheDir, 'models--BAAI--bge-small-zh-v1.5/snapshots/s1');
+    mkdirSync(hfSafeDir, { recursive: true });
+    writeFileSync(resolve(hfSafeDir, 'config.json'), JSON.stringify({ hidden_size: 512, architectures: ['BertModel'] }), 'utf8');
+    writeFileSync(resolve(hfSafeDir, 'tokenizer.json'), '{}', 'utf8');
+    writeFileSync(resolve(hfSafeDir, 'model.safetensors'), 'mock-safetensors', 'utf8');
+
+    const hfKompressDir = resolve(hfCacheDir, 'models--chopratejas--kompress-v2-base/snapshots/s2');
+    mkdirSync(hfKompressDir, { recursive: true });
+    writeFileSync(resolve(hfKompressDir, 'config.json'), JSON.stringify({ model_type: 'bert', hidden_size: 768 }), 'utf8');
+    writeFileSync(resolve(hfKompressDir, 'tokenizer.json'), '{}', 'utf8');
+    writeFileSync(resolve(hfKompressDir, 'kompress-int8-wo.onnx'), 'mock-kompress-onnx', 'utf8');
+
+    // 4) OpenWhispr all-MiniLM-L6-v2 (onnx-reusable)
+    const owDir = resolve(openwhisprDir, 'all-MiniLM-L6-v2');
+    mkdirSync(owDir, { recursive: true });
+    writeFileSync(resolve(owDir, 'config.json'), JSON.stringify({ hidden_size: 384, architectures: ['BertModel'] }), 'utf8');
+    writeFileSync(resolve(owDir, 'tokenizer.json'), '{}', 'utf8');
+    writeFileSync(resolve(owDir, 'model.onnx'), 'mock-minilm-onnx', 'utf8');
+
+    // 5) nmem-rs standalone GGUF (incompatible-format)
+    mkdirSync(nmemDir, { recursive: true });
+    writeFileSync(resolve(nmemDir, 'Qwen3-Embedding-0.6B-Q4_K_M-imat.gguf'), 'mock-gguf', 'utf8');
+
+    // 6) Custom shared root bge-small-zh-v1.5 INT8 ONNX (onnx-reusable)
+    const sharedZhDir = resolve(sharedRootDir, 'bge-small-zh-v1.5');
+    mkdirSync(resolve(sharedZhDir, 'onnx'), { recursive: true });
+    writeFileSync(resolve(sharedZhDir, 'config.json'), JSON.stringify({ hidden_size: 512, architectures: ['BertModel'] }), 'utf8');
+    writeFileSync(resolve(sharedZhDir, 'tokenizer.json'), '{}', 'utf8');
+    writeFileSync(resolve(sharedZhDir, 'onnx', 'model_quantized.onnx'), 'mock-zh-int8-onnx', 'utf8');
+
+    // 7) Mock online LM Studio /v1/models endpoint
+    const mockLmSrv = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: [
+            { id: 'text-embedding-nomic-embed-text-v1.5' },
+            { id: 'llama-3.2-chat' },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockLmSrv.listen(0, '127.0.0.1', r));
+    const lmPort = mockLmSrv.address().port;
+    const deadPort = await getFreePort();
+
+    const localModelsOpts = {
+      vaultBasePath: fixRoot,
+      env: {},
+      homeDir: fixRoot,
+      ollamaBaseUrl: `http://127.0.0.1:${deadPort}`,
+      lmStudioBaseUrl: `http://127.0.0.1:${lmPort}`,
+      serviceTimeoutMs: 400,
+      initialPreferences: { sharedModelDirs: [sharedRootDir] },
+      pathOverrides: {
+        yoloModelsDir,
+        yoloRuntimeDir: resolve(fixRoot, 'yolo/embedding-engine'),
+        hfCacheDir,
+        modelScopeCacheDir: msCacheDir,
+        ollamaModelsDir,
+        lmStudioDirs: [],
+        knownAppDirs: [
+          { source: 'openwhispr', dir: openwhisprDir },
+          { source: 'nmem-rs', dir: nmemDir },
+        ],
+      },
+    };
+
+    try {
+      const reg = new LocalModelRegistry(localModelsOpts);
+      const snap = await reg.scanAll();
+
+      assert.equal(snap.yoloRuntimeReady, true, 'Must detect YOLO embedding-engine runtime');
+      const yoloHit = snap.reusable.find((m) => m.source === 'yolo' && m.canonicalFamily === 'bge-m3');
+      assert.ok(yoloHit && yoloHit.category === 'onnx-reusable' && yoloHit.dimension === 1024 && yoloHit.quantization === 'fp16');
+
+      const ollamaHit = snap.reusable.find((m) => m.source === 'ollama' && m.modelName === 'bge-m3:latest');
+      assert.ok(ollamaHit && ollamaHit.category === 'service-reusable' && ollamaHit.serviceOnline === false, 'Offline Ollama embedding model must be detected');
+      assert.ok(!snap.reusable.some((m) => m.modelId.includes('moondream')), 'Non-embedding VLM moondream must be filtered out');
+
+      const lmsHit = snap.reusable.find((m) => m.source === 'lmstudio' && m.modelName === 'text-embedding-nomic-embed-text-v1.5');
+      assert.ok(lmsHit && lmsHit.category === 'service-reusable' && lmsHit.serviceOnline === true);
+
+      const owHit = snap.reusable.find((m) => m.source === 'openwhispr');
+      assert.ok(owHit && owHit.category === 'onnx-reusable' && owHit.dimension === 384);
+
+      const sharedHit = snap.reusable.find((m) => m.source === 'shared-root' && m.canonicalFamily === 'bge-small-zh-v1.5');
+      assert.ok(sharedHit && sharedHit.category === 'onnx-reusable' && sharedHit.quantization === 'int8' && sharedHit.dimension === 512);
+
+      // Non-embedding ONNX & incompatible format verification
+      const kompressHit = snap.incompatible.find((m) => m.modelId.includes('kompress'));
+      assert.ok(kompressHit && kompressHit.category === 'incompatible-format', 'kompress-v2-base must be excluded from onnx-reusable');
+      assert.ok(!snap.reusable.some((m) => m.modelId.includes('kompress')));
+      assert.ok(snap.incompatible.some((m) => m.source === 'huggingface' && m.quantization === 'safetensors'));
+      assert.ok(snap.incompatible.some((m) => m.source === 'nmem-rs' && m.quantization === 'gguf'));
+
+      // Curated catalog zero-duplicate badges
+      const bgeM3Cat = snap.catalog.find((c) => c.id === 'Xenova/bge-m3');
+      const bgeZhCat = snap.catalog.find((c) => c.id === 'Xenova/bge-small-zh-v1.5');
+      const bgeEnCat = snap.catalog.find((c) => c.id === 'Xenova/bge-small-en-v1.5');
+      assert.equal(bgeM3Cat?.discoveredLocally, true);
+      assert.equal(bgeZhCat?.discoveredLocally, true);
+      assert.equal(bgeEnCat?.discoveredLocally, false);
+
+      // Bridge HTTP endpoints + 4-layer security + select flow
+      const s14Vault = resolve(fixRoot, 'vault');
+      mkdirSync(s14Vault, { recursive: true });
+      const km14 = new VaultKnowledgeModule(
+        {
+          getVaultId: () => 's14-vault',
+          getVaultName: () => 'S14Vault',
+          getVaultBasePath: () => s14Vault,
+          getPluginCacheDir: () => null,
+          listMarkdownMeta: () => [],
+          getMarkdownMeta: () => null,
+          readNote: async () => null,
+          fileExists: async () => false,
+          getMtime: async () => ({ exists: false, mtime: 0 }),
+          listFolders: () => [],
+          getResolvedLinks: () => ({}),
+          openNote: async () => {},
+          createFile: async () => ({ mtime: 1 }),
+          appendFile: async () => ({ mtime: 1 }),
+          readVaultPolicyFile: async () => null,
+          getYoloPlugin: () => null,
+        },
+        { localModels: { sharedModelDirs: [sharedRootDir] } },
+        { localModelsOpts },
+      );
+
+      const p14 = await getFreePort();
+      const tok14 = randomBytes(32).toString('hex');
+      let persist14Count = 0;
+      const b14 = await startBridgeServer({
+        port: p14,
+        sessionToken: tok14,
+        assets: syntheticAssets,
+        knowledge: km14,
+        onKnowledgePersist: () => { persist14Count++; },
+      });
+      const b14Host = `127.0.0.1:${p14}`;
+      const b14Origin = `http://127.0.0.1:${p14}`;
+      const b14Headers = { 'Content-Type': 'application/json', 'X-ThoughtDAG-Token': tok14 };
+
+      try {
+        for (const [m, p] of [
+          ['GET', '/api/vault/local-models'],
+          ['POST', '/api/vault/local-models/scan'],
+          ['POST', '/api/vault/local-models/select'],
+        ]) {
+          const noTok = await rawHttpRequest({ port: p14, method: m, path: p, headers: { Host: b14Host } });
+          assert.equal(noTok.status, 401, `${m} ${p} missing token -> 401`);
+          const badOrig = await rawHttpRequest({
+            port: p14,
+            method: m,
+            path: p,
+            headers: { Host: b14Host, Origin: 'https://evil.test', 'X-ThoughtDAG-Token': tok14 },
+          });
+          assert.equal(badOrig.status, 403, `${m} ${p} bad Origin -> 403`);
+        }
+
+        const listRes = await (await fetch(`${b14Origin}/api/vault/local-models`, { headers: b14Headers })).json();
+        assert.ok(listRes.reusable.length >= 5);
+
+        const scanRes = await (await fetch(`${b14Origin}/api/vault/local-models/scan`, {
+          method: 'POST',
+          headers: b14Headers,
+          body: JSON.stringify({ sharedModelDirs: [sharedRootDir] }),
+        })).json();
+        assert.ok(scanRes.scannedAt);
+
+        // Select offline Ollama -> configures embedding endpoint + offline guidance
+        const selOllama = await (await fetch(`${b14Origin}/api/vault/local-models/select`, {
+          method: 'POST',
+          headers: b14Headers,
+          body: JSON.stringify({ modelId: ollamaHit.id }),
+        })).json();
+        assert.equal(selOllama.kind, 'service-reusable');
+        assert.equal(selOllama.serviceOnline, false);
+        assert.equal(selOllama.appliedEmbedding.enabled, true);
+        assert.equal(selOllama.appliedEmbedding.model, 'bge-m3:latest');
+        assert.ok(selOllama.guidance.toLowerCase().includes('ollama'));
+
+        // Select OpenWhispr ONNX -> saves localOnnxModelPath for Wave 3
+        const selOnnx = await (await fetch(`${b14Origin}/api/vault/local-models/select`, {
+          method: 'POST',
+          headers: b14Headers,
+          body: JSON.stringify({ modelId: owHit.id }),
+        })).json();
+        assert.equal(selOnnx.kind, 'onnx-reusable');
+        assert.equal(selOnnx.localOnnxModelPath, owDir);
+        assert.equal(selOnnx.runtimeReadyForWave3, true);
+        assert.equal(km14.getSettings().localModels.localOnnxModelPath, owDir);
+        assert.ok(persist14Count >= 2);
+
+        // Selecting incompatible model returns 400
+        const selIncomp = await fetch(`${b14Origin}/api/vault/local-models/select`, {
+          method: 'POST',
+          headers: b14Headers,
+          body: JSON.stringify({ modelId: kompressHit.id }),
+        });
+        assert.equal(selIncomp.status, 400, 'Selecting incompatible model must return 400');
+      } finally {
+        b14.stop();
+        km14.dispose();
+      }
+    } finally {
+      await new Promise((r) => mockLmSrv.close(r));
+    }
+
+    recordPass('LocalModelRegistry & /api/vault/local-models* (Slice 14)', '6-source read-only scan, non-embedding ONNX filter, offline Ollama, online LM Studio, ONNX Wave 3 handoff, 4-layer auth');
+  }
+
+  // 5o. Slice 15 (Wave 2 Pillar B): PDF page extraction, indexing, page-numbered cards & security locks
+  {
+    const pdfExtBundle15 = resolve(tmpWork, 'pdf-extractor-s15.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/pdf-extractor.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: pdfExtBundle15,
+      logLevel: 'warning',
+    });
+    const modBundle15 = resolve(tmpWork, 'knowledge-module-s15.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle15,
+      logLevel: 'warning',
+    });
+    const vhBundle15 = resolve(tmpWork, 'vault-helpers-s15.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/vault-helpers.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: vhBundle15,
+      logLevel: 'warning',
+    });
+    const ctxBundle15 = resolve(tmpWork, 'context-builder-s15.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/store/context-builder.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      define: { 'import.meta.env': '{}' },
+      outfile: ctxBundle15,
+      logLevel: 'warning',
+    });
+
+    const { PdfTextExtractor } = await import(pathToFileURL(pdfExtBundle15).href);
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle15).href);
+    const { canNodeSaveBackAsL1Body } = await import(pathToFileURL(vhBundle15).href);
+    const prevLocalStorage15 = globalThis.localStorage;
+    const prevSessionStorage15 = globalThis.sessionStorage;
+    const prevWindow15 = globalThis.window;
+    const prevLocation15 = globalThis.location;
+    const prevDocument15 = globalThis.document;
+    const makeMemStore15 = () => {
+      const m = new Map();
+      return {
+        getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null),
+        setItem: (k, v) => { m.set(String(k), String(v)); },
+        removeItem: (k) => { m.delete(String(k)); },
+        clear: () => { m.clear(); },
+        key: (i) => [...m.keys()][i] ?? null,
+        get length() { return m.size; },
+      };
+    };
+    if (typeof globalThis.localStorage === 'undefined') globalThis.localStorage = makeMemStore15();
+    if (typeof globalThis.sessionStorage === 'undefined') globalThis.sessionStorage = makeMemStore15();
+    if (typeof globalThis.location === 'undefined') {
+      globalThis.location = {
+        protocol: 'http:', host: '127.0.0.1', hostname: '127.0.0.1', port: '',
+        pathname: '/', search: '', hash: '', origin: 'http://127.0.0.1', href: 'http://127.0.0.1/',
+      };
+    }
+    if (typeof globalThis.window === 'undefined') {
+      globalThis.window = {
+        location: globalThis.location,
+        history: { replaceState: () => {} },
+        navigator: globalThis.navigator ?? { language: 'en-US' },
+        localStorage: globalThis.localStorage,
+        sessionStorage: globalThis.sessionStorage,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+        matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      };
+    }
+    if (typeof globalThis.document === 'undefined') {
+      globalThis.document = {
+        visibilityState: 'visible',
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        documentElement: { dataset: {}, style: { setProperty: () => {} } },
+      };
+    }
+    try {
+    const { buildContext } = await import(pathToFileURL(ctxBundle15).href);
+
+    function assemblePdf(objectBodies) {
+      let out = Buffer.from('%PDF-1.4\n', 'latin1');
+      const offsets = [0];
+      for (let i = 0; i < objectBodies.length; i++) {
+        offsets.push(out.length);
+        const header = Buffer.from(`${i + 1} 0 obj\n`, 'latin1');
+        const body = Buffer.isBuffer(objectBodies[i]) ? objectBodies[i] : Buffer.from(objectBodies[i], 'latin1');
+        const footer = Buffer.from('\nendobj\n', 'latin1');
+        out = Buffer.concat([out, header, body, footer]);
+      }
+      const xrefOffset = out.length;
+      let xref = `xref\n0 ${objectBodies.length + 1}\n0000000000 65535 f \n`;
+      for (let i = 1; i <= objectBodies.length; i++) {
+        xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+      }
+      xref += `trailer\n<< /Size ${objectBodies.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+      return Buffer.concat([out, Buffer.from(xref, 'latin1')]);
+    }
+
+    function buildTwoPageEnglishPdf(p1Text, p2Text) {
+      const s1 = `BT /F1 12 Tf 72 720 Td (${p1Text}) Tj ET`;
+      const s2Raw = Buffer.from(`BT /F1 12 Tf 72 720 Td (${p2Text}) Tj ET`, 'latin1');
+      const s2Compressed = deflateSync(s2Raw);
+      const stream5 = `<< /Length ${s1.length} >>\nstream\n${s1}\nendstream`;
+      const stream6 = Buffer.concat([
+        Buffer.from(`<< /Filter /FlateDecode /Length ${s2Compressed.length} >>\nstream\n`, 'latin1'),
+        s2Compressed,
+        Buffer.from('\nendstream', 'latin1'),
+      ]);
+      return assemblePdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>',
+        stream5,
+        stream6,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+      ]);
+    }
+
+    function buildChineseToUnicodePdf(text) {
+      const chars = Array.from(text);
+      const mappings = chars.map((ch, idx) => {
+        const cid = String(idx + 1).padStart(4, '0');
+        const u16 = ch.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase();
+        return `<${cid}> <${u16}>`;
+      }).join('\n');
+      const cmap = [
+        '/CIDInit /ProcSet findresource begin',
+        '12 dict begin',
+        'begincmap',
+        '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+        '/CMapName /Adobe-Identity-UCS def',
+        '/CMapType 2 def',
+        '1 begincodespacerange',
+        '<0000> <FFFF>',
+        'endcodespacerange',
+        `${chars.length} beginbfchar`,
+        mappings,
+        'endbfchar',
+        'endcmap',
+        'CMapName currentdict /CMap defineresource pop',
+        'end',
+        'end',
+      ].join('\n');
+      const glyphHex = chars.map((_, idx) => String(idx + 1).padStart(4, '0')).join('');
+      const content = `BT /F1 12 Tf 72 720 Td <${glyphHex}> Tj ET`;
+      return assemblePdf([
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+        `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+        '<< /Type /Font /Subtype /Type0 /BaseFont /MockCJK /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>',
+        '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /MockCJK /DW 1000 /CIDToGIDMap /Identity /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>',
+        `<< /Length ${cmap.length} >>\nstream\n${cmap}\nendstream`,
+      ]);
+    }
+
+    const pdfVault = resolve(tmpWork, 'pdf-vault');
+    const pdfOutside = resolve(tmpWork, 'pdf-outside');
+    const pdfCache = resolve(tmpWork, 'pdf-cache');
+    mkdirSync(resolve(pdfVault, '30_Resources'), { recursive: true });
+    mkdirSync(resolve(pdfVault, '40_Archives'), { recursive: true });
+    mkdirSync(resolve(pdfVault, '01_Inbox'), { recursive: true });
+    mkdirSync(pdfOutside, { recursive: true });
+
+    const archPdfBuf = buildTwoPageEnglishPdf('Quantum Graph Architecture PageOneMarker', 'Bayesian Inference PageTwoMarker');
+    const zhPdfBuf = buildChineseToUnicodePdf('知识图谱检索');
+    const ignorePdfBuf = buildTwoPageEnglishPdf('IGNORE_PDF_LEAK_TOKEN hidden archive', 'second ignored page');
+    const outsidePdfBuf = buildTwoPageEnglishPdf('OUTSIDE_SYMLINK_PDF_LEAK', 'outside page 2');
+
+    writeFileSync(resolve(pdfVault, '30_Resources/arch-paper.pdf'), archPdfBuf);
+    writeFileSync(resolve(pdfVault, '30_Resources/zh-guide.pdf'), zhPdfBuf);
+    writeFileSync(resolve(pdfVault, '40_Archives/secret-paper.pdf'), ignorePdfBuf);
+    writeFileSync(resolve(pdfOutside, 'outside.pdf'), outsidePdfBuf);
+
+    let pdfSymlinkCreated = false;
+    try {
+      symlinkSync(resolve(pdfOutside, 'outside.pdf'), resolve(pdfVault, '30_Resources/escape.pdf'), 'file');
+      pdfSymlinkCreated = true;
+    } catch {
+      /* symlink creation may require elevated permissions on Windows */
+    }
+
+    // Direct PdfTextExtractor guard tests (cache hit, size limit, page limit)
+    const directExtractor = new PdfTextExtractor({ cacheDir: pdfCache });
+    const firstExt = await directExtractor.extract({
+      path: '30_Resources/arch-paper.pdf',
+      mtime: 1000,
+      size: archPdfBuf.length,
+      readBytes: async () => new Uint8Array(archPdfBuf),
+    });
+    assert.equal(firstExt.ok, true);
+    assert.equal(firstExt.totalPages, 2);
+    assert.equal(firstExt.fromCache, false);
+    assert.ok(firstExt.pages[0]?.text.includes('PageOneMarker'));
+    assert.ok(firstExt.pages[1]?.text.includes('PageTwoMarker'));
+
+    let binaryReadsOnCacheHit = 0;
+    const secondExt = await directExtractor.extract({
+      path: '30_Resources/arch-paper.pdf',
+      mtime: 1000,
+      size: archPdfBuf.length,
+      readBytes: async () => {
+        binaryReadsOnCacheHit++;
+        return new Uint8Array(archPdfBuf);
+      },
+    });
+    assert.equal(secondExt.ok, true);
+    assert.equal(secondExt.fromCache, true);
+    assert.equal(binaryReadsOnCacheHit, 0, 'Unmodified PDF must reuse disk cache with 0 binary reads');
+
+    const zhExt = await directExtractor.extract({
+      path: '30_Resources/zh-guide.pdf',
+      mtime: 1000,
+      size: zhPdfBuf.length,
+      readBytes: async () => new Uint8Array(zhPdfBuf),
+    });
+    assert.equal(zhExt.ok, true);
+    assert.ok(zhExt.pages[0]?.text.includes('知识图谱'), `Expected ToUnicode CJK extraction, got: ${zhExt.pages[0]?.text}`);
+
+    const oversizedRes = await directExtractor.extract({
+      path: '30_Resources/huge.pdf',
+      mtime: 1,
+      size: 55 * 1024 * 1024,
+      readBytes: async () => null,
+    });
+    assert.equal(oversizedRes.ok, false);
+    assert.ok(oversizedRes.skippedReason?.includes('50 MB'));
+
+    const pageLimitExtractor = new PdfTextExtractor({
+      maxPages: 500,
+      parseImpl: async () => ({ totalPages: 501, pages: [], skippedReason: 'PDF exceeds maximum page limit (501 > 500)' }),
+    });
+    const overPagesRes = await pageLimitExtractor.extract({
+      path: '30_Resources/501pages.pdf',
+      mtime: 1,
+      size: 2048,
+      readBytes: async () => new Uint8Array(archPdfBuf),
+    });
+    assert.equal(overPagesRes.ok, false);
+    assert.ok(overPagesRes.skippedReason?.includes('500'));
+    await directExtractor.dispose();
+
+    // End-to-end VaultKnowledgeModule PDF lifecycle
+    const pdfMetas = new Map([
+      ['30_Resources/arch-paper.pdf', {
+        path: '30_Resources/arch-paper.pdf', basename: 'arch-paper', mtime: 1000, size: archPdfBuf.length,
+        aliases: [], tags: [], headings: [], frontmatter: {}, buf: archPdfBuf,
+      }],
+      ['30_Resources/zh-guide.pdf', {
+        path: '30_Resources/zh-guide.pdf', basename: 'zh-guide', mtime: 1000, size: zhPdfBuf.length,
+        aliases: [], tags: [], headings: [], frontmatter: {}, buf: zhPdfBuf,
+      }],
+      ['40_Archives/secret-paper.pdf', {
+        path: '40_Archives/secret-paper.pdf', basename: 'secret-paper', mtime: 1000, size: ignorePdfBuf.length,
+        aliases: [], tags: [], headings: [], frontmatter: {}, buf: ignorePdfBuf,
+      }],
+      ...(pdfSymlinkCreated ? [['30_Resources/escape.pdf', {
+        path: '30_Resources/escape.pdf', basename: 'escape', mtime: 1000, size: outsidePdfBuf.length,
+        aliases: [], tags: [], headings: [], frontmatter: {}, buf: outsidePdfBuf,
+      }]] : []),
+    ]);
+
+    const openedCalls = [];
+    const pdfHost = {
+      getVaultId: () => 'pdf-vault',
+      getVaultName: () => 'PdfVault',
+      getVaultBasePath: () => pdfVault,
+      getPluginCacheDir: () => resolve(pdfVault, '.tdag-cache'),
+      listMarkdownMeta: () => [],
+      getMarkdownMeta: () => null,
+      listPdfMeta: () => [...pdfMetas.values()],
+      getPdfMeta: (p) => pdfMetas.get(p) ?? null,
+      readNote: async () => null,
+      readBinary: async (p) => {
+        const rec = pdfMetas.get(p);
+        return rec ? new Uint8Array(rec.buf) : null;
+      },
+      fileExists: async (p) => pdfMetas.has(p),
+      getMtime: async (p) => ({ exists: pdfMetas.has(p), mtime: pdfMetas.get(p)?.mtime ?? 0 }),
+      listFolders: () => ['01_Inbox', '30_Resources', '40_Archives'],
+      getResolvedLinks: () => ({}),
+      openNote: async (p, line, page) => { openedCalls.push({ p, line, page }); },
+      createFile: async () => ({ mtime: 1000 }),
+      appendFile: async () => ({ mtime: 1000 }),
+      readVaultPolicyFile: async () => null,
+      getYoloPlugin: () => null,
+    };
+
+    const kmPdf = new VaultKnowledgeModule(pdfHost, {
+      tierPreset: 'all',
+      retrieval: { indexPdf: false },
+      policy: {
+        ignorePaths: ['.obsidian', '.trash', '.smart-env', 'node_modules', '40_Archives'],
+      },
+    });
+
+    // indexPdf = false: PDFs ignored
+    await kmPdf.initialize();
+    const disabledHits = await kmPdf.search({ query: 'PageOneMarker', tierPreset: 'all' });
+    assert.equal(disabledHits.results.length, 0, 'indexPdf=false must not index PDFs');
+    await assert.rejects(() => kmPdf.getNote('30_Resources/arch-paper.pdf'), (e) => e && e.status === 403);
+    await assert.rejects(() => kmPdf.openNote('30_Resources/arch-paper.pdf', undefined, 1), (e) => e && e.status === 403);
+
+    // indexPdf = true: multi-page English & ToUnicode Chinese PDF indexed with exact pages
+    kmPdf.updateSettings({ retrieval: { ...kmPdf.getSettings().retrieval, indexPdf: true } });
+    await kmPdf.reindex({ action: 'rebuild' });
+
+    const p1Hits = await kmPdf.search({ query: 'PageOneMarker', tierPreset: 'all' });
+    assert.equal(p1Hits.results[0]?.path, '30_Resources/arch-paper.pdf');
+    assert.equal(p1Hits.results[0]?.page, 1, 'Page 1 match must report page=1');
+    assert.equal(p1Hits.results[0]?.sourceTier, 'L3', 'PDF defaults to L3 external_reference');
+    assert.equal(p1Hits.results[0]?.authorship, 'external_reference');
+
+    const p2Hits = await kmPdf.search({ query: 'PageTwoMarker', tierPreset: 'all' });
+    assert.equal(p2Hits.results[0]?.path, '30_Resources/arch-paper.pdf');
+    assert.equal(p2Hits.results[0]?.page, 2, 'Page 2 match must report page=2');
+
+    const zhHits = await kmPdf.search({ query: '知识图谱', tierPreset: 'all' });
+    assert.equal(zhHits.results[0]?.path, '30_Resources/zh-guide.pdf');
+    assert.equal(zhHits.results[0]?.page, 1);
+
+    // L1-only excludes L3 PDFs
+    const l1BlockedPdf = await kmPdf.search({ query: 'PageOneMarker', tierPreset: 'l1-only' });
+    assert.equal(l1BlockedPdf.results.length, 0, 'l1-only must exclude default L3 PDFs');
+
+    // Ignored folder & escaping symlink rejected
+    const ignorePdfHits = await kmPdf.search({ query: 'IGNORE_PDF_LEAK_TOKEN', tierPreset: 'all' });
+    assert.equal(ignorePdfHits.results.length, 0, 'Ignored folder PDF must never be indexed');
+    await assert.rejects(() => kmPdf.getNote('40_Archives/secret-paper.pdf'), (e) => e && e.status === 403);
+    if (pdfSymlinkCreated) {
+      const symlinkPdfHits = await kmPdf.search({ query: 'OUTSIDE_SYMLINK_PDF_LEAK', tierPreset: 'all' });
+      assert.equal(symlinkPdfHits.results.length, 0, 'Symlink-escaping PDF must never be indexed');
+    }
+
+    // Read-only getNote & openNote with page anchor
+    const page2Payload = await kmPdf.getNote('30_Resources/arch-paper.pdf', { page: 2 });
+    assert.equal(page2Payload.fileType, 'pdf');
+    assert.equal(page2Payload.page, 2);
+    assert.equal(page2Payload.totalPages, 2);
+    assert.equal(page2Payload.sourceTier, 'L3');
+    assert.equal(page2Payload.profileEligible, false);
+    assert.ok(page2Payload.cleanMarkdown.includes('PageTwoMarker'));
+
+    await kmPdf.openNote('30_Resources/arch-paper.pdf', undefined, 2);
+    assert.deepEqual(openedCalls[0], { p: '30_Resources/arch-paper.pdf', line: undefined, page: 2 });
+
+    // saveNote MUST STILL reject .pdf writes (both create-new and append-existing)
+    await assert.rejects(
+      () => kmPdf.saveNote({ mode: 'create-new', folder: '01_Inbox', fileName: 'forged.pdf', content: 'Attempt PDF write' }),
+      (e) => e && e.status === 400,
+    );
+    await assert.rejects(
+      () => kmPdf.saveNote({
+        mode: 'append-existing',
+        folder: '30_Resources',
+        fileName: 'arch-paper.pdf',
+        targetPath: '30_Resources/arch-paper.pdf',
+        content: 'Attempt PDF append',
+      }),
+      (e) => e && e.status === 403,
+    );
+
+    // Frontend PDF evidence card L3 anti-laundering & External Reference context isolation
+    const pdfCardNode = {
+      id: 'pdf-card-1',
+      type: 'thought',
+      position: { x: 0, y: 0 },
+      data: {
+        question: '> PDF · Page 2 / 2\n\nBayesian Inference PageTwoMarker',
+        stepKind: 'note',
+        vaultSource: {
+          path: '30_Resources/arch-paper.pdf',
+          title: 'arch-paper',
+          mtime: 1000,
+          page: 2,
+          sourceTier: 'L3',
+          authorship: 'external_reference',
+          profileEligible: false,
+          syncedAt: '2026-12-08',
+        },
+        response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+        tokenCount: 15, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+        roleMode: 'inherit', isRoot: false, isBranch: false,
+      },
+    };
+    assert.equal(canNodeSaveBackAsL1Body(pdfCardNode), false, 'PDF evidence card must never save back as L1');
+    const tamperedPdfCard = {
+      ...pdfCardNode,
+      data: {
+        ...pdfCardNode.data,
+        vaultSource: { ...pdfCardNode.data.vaultSource, sourceTier: 'L1', profileEligible: true },
+      },
+    };
+    assert.equal(canNodeSaveBackAsL1Body(tamperedPdfCard), false, 'PDF card remains blocked from L1 save-back even if tier tampered');
+
+    const askPdfNode = {
+      id: 'ask-pdf',
+      type: 'thought',
+      position: { x: 300, y: 200 },
+      data: {
+        question: 'Summarize PDF evidence.',
+        response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+        tokenCount: 5, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+        roleMode: 'inherit', isRoot: true, isBranch: false,
+      },
+    };
+    const pdfCtx = buildContext('ask-pdf', [pdfCardNode, askPdfNode], [{ id: 'e-pdf', source: 'pdf-card-1', target: 'ask-pdf', data: { isCrossLink: true } }]);
+    const pdfCtxMsg = pdfCtx.messages.find((m) => m.content.includes('PageTwoMarker'));
+    assert.ok(
+      pdfCtxMsg && pdfCtxMsg.content.startsWith("[Source Tier: External Reference — Do not attribute as user's own opinion]"),
+      'buildContext must isolate PDF evidence card with External Reference header',
+    );
+
+    kmPdf.dispose();
+    recordPass('PDF page extraction, indexing & L3/saveNote security locks (Slice 15)', 'indexPdf toggle, FlateDecode + ToUnicode CJK, cache reuse, page numbers, saveNote 400/403 block, L3 anti-laundering');
+    } finally {
+      if (prevLocalStorage15 === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = prevLocalStorage15;
+      if (prevSessionStorage15 === undefined) delete globalThis.sessionStorage;
+      else globalThis.sessionStorage = prevSessionStorage15;
+      if (prevWindow15 === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow15;
+      if (prevLocation15 === undefined) delete globalThis.location;
+      else globalThis.location = prevLocation15;
+      if (prevDocument15 === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument15;
+    }
+  }
+
+  // 5p. Slice 16 (Wave 2 Pillar C): Sharded lexical index migration, dirty-shard-only persist, prototype guard & Multi-KB stats
+  {
+    const lexBundle16 = resolve(tmpWork, 'lexical-s16.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/lexical-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: lexBundle16,
+      logLevel: 'warning',
+    });
+    const modBundle16 = resolve(tmpWork, 'module-s16.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle16,
+      logLevel: 'warning',
+    });
+
+    const { BuiltInLexicalAdapter, LEXICAL_SHARD_COUNT, shardIdForPath } = await import(pathToFileURL(lexBundle16).href);
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle16).href);
+
+    const s16Cache = resolve(tmpWork, 's16-cache');
+    mkdirSync(s16Cache, { recursive: true });
+
+    const s16Notes = new Map([
+      ['02_Zettelkasten/alpha.md', {
+        path: '02_Zettelkasten/alpha.md', basename: 'alpha', mtime: 1000, size: 120,
+        aliases: [], tags: ['core'], headings: ['Alpha'],
+        frontmatter: { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+        content: '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Alpha\nInitial alpha graph note.',
+      }],
+      ['02_Zettelkasten/proto.md', {
+        path: '02_Zettelkasten/proto.md', basename: 'proto', mtime: 1000, size: 140,
+        aliases: [], tags: [], headings: [],
+        frontmatter: { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+        content: '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Proto\nGuard constructor toString valueOf keys cleanly.',
+      }],
+      ['30_Resources/ref-one.md', {
+        path: '30_Resources/ref-one.md', basename: 'ref-one', mtime: 1000, size: 110,
+        aliases: [], tags: [], headings: [],
+        frontmatter: { source_tier: 'L3', authorship: 'external_reference', profile_eligible: false },
+        content: '---\nsource_tier: L3\nauthorship: external_reference\nprofile_eligible: false\n---\n# Ref One\nExternal reference paper summary.',
+      }],
+      ['30_Resources/ref-two.md', {
+        path: '30_Resources/ref-two.md', basename: 'ref-two', mtime: 1000, size: 115,
+        aliases: [], tags: [], headings: [],
+        frontmatter: { source_tier: 'L3', authorship: 'external_reference', profile_eligible: false },
+        content: '---\nsource_tier: L3\nauthorship: external_reference\nprofile_eligible: false\n---\n# Ref Two\nAnother external citation document.',
+      }],
+    ]);
+
+    // Write legacy v1 single-file lexical-index.json
+    const legacyDocs = [...s16Notes.values()].map((n) => ({
+      path: n.path,
+      basename: n.basename,
+      mtime: n.mtime,
+      size: n.size,
+      aliases: n.aliases,
+      tags: n.tags,
+      headings: n.headings,
+      excerpt: n.content.slice(0, 120),
+      totalWeightLen: 10,
+      tf: n.path.endsWith('proto.md')
+        ? { constructor: 2, tostring: 2, valueof: 2, proto: 4 }
+        : { alpha: 3, graph: 2, ref: 2 },
+    }));
+    const legacyPath = resolve(s16Cache, 'lexical-index.json');
+    writeFileSync(legacyPath, JSON.stringify({
+      version: 1,
+      savedAt: '2026-12-01T00:00:00.000Z',
+      docs: legacyDocs,
+    }), 'utf8');
+
+    const s16Host = {
+      getVaultId: () => 's16-vault',
+      getVaultName: () => 'S16Vault',
+      getVaultBasePath: () => null,
+      getPluginCacheDir: () => s16Cache,
+      listMarkdownMeta: () => [...s16Notes.values()],
+      getMarkdownMeta: (p) => s16Notes.get(p) ?? null,
+      readNote: async (p) => s16Notes.get(p)?.content ?? null,
+      fileExists: async (p) => s16Notes.has(p),
+      getMtime: async (p) => ({ exists: s16Notes.has(p), mtime: s16Notes.get(p)?.mtime ?? 0 }),
+      listFolders: () => ['02_Zettelkasten', '30_Resources'],
+      getResolvedLinks: () => ({}),
+      openNote: async () => {},
+      createFile: async () => ({ mtime: 1000 }),
+      appendFile: async () => ({ mtime: 1000 }),
+      readVaultPolicyFile: async () => null,
+      getYoloPlugin: () => null,
+    };
+
+    const lex16 = new BuiltInLexicalAdapter(s16Host);
+    await lex16.sync(false);
+
+    const shardDir = resolve(s16Cache, 'lexical-index');
+    const manifestPath = resolve(shardDir, 'manifest.json');
+    assert.ok(existsSync(manifestPath), 'Legacy lexical-index.json must auto-migrate to lexical-index/manifest.json');
+    assert.ok(!existsSync(legacyPath), 'Legacy single-file lexical-index.json must be safely removed after migration');
+
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    assert.equal(manifest.version, 2);
+    assert.equal(manifest.shardCount, 16);
+    assert.equal(manifest.totalDocs, 4);
+    for (let i = 0; i < LEXICAL_SHARD_COUNT; i++) {
+      assert.ok(existsSync(resolve(shardDir, `shard-${String(i).padStart(2, '0')}.json`)), `Shard ${i} must exist`);
+    }
+
+    // Backdate all 16 shard mtimes deterministically before single-note incremental update
+    const oldTime = new Date(Date.now() - 20_000);
+    const beforeMtimes = [];
+    for (let i = 0; i < LEXICAL_SHARD_COUNT; i++) {
+      const sf = resolve(shardDir, `shard-${String(i).padStart(2, '0')}.json`);
+      utimesSync(sf, oldTime, oldTime);
+      beforeMtimes.push(statSync(sf).mtimeMs);
+    }
+
+    const modPath = '02_Zettelkasten/alpha.md';
+    const targetShard = shardIdForPath(modPath);
+    s16Notes.set(modPath, {
+      ...s16Notes.get(modPath),
+      mtime: 5000,
+      size: 160,
+      content: '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Alpha\nUpdated incremental OmegaNine token.',
+    });
+    await lex16.upsertPath(modPath);
+    lex16.flushPersist();
+
+    let touchedCount = 0;
+    for (let i = 0; i < LEXICAL_SHARD_COUNT; i++) {
+      const sf = resolve(shardDir, `shard-${String(i).padStart(2, '0')}.json`);
+      const afterMtime = statSync(sf).mtimeMs;
+      if (i === targetShard) {
+        assert.ok(afterMtime > beforeMtimes[i], `Dirty shard ${i} must be rewritten`);
+        touchedCount++;
+      } else {
+        assert.equal(afterMtime, beforeMtimes[i], `Clean shard ${i} must NOT be rewritten`);
+      }
+    }
+    assert.equal(touchedCount, 1, 'Exactly 1 dirty shard may be written on single-note upsert');
+    lex16.dispose();
+
+    // Reload from sharded disk cache & verify incremental update + prototype pollution guard
+    const lexReload16 = new BuiltInLexicalAdapter(s16Host);
+    await lexReload16.sync(false);
+    const omegaHits = await lexReload16.search({ query: 'OmegaNine', limit: 5 });
+    assert.equal(omegaHits[0]?.path, modPath);
+
+    const protoHits16 = await lexReload16.search({ query: 'constructor toString __proto__ valueOf', limit: 5 });
+    assert.ok(protoHits16.length >= 1, 'Sharded reload must keep prototype-key search working');
+    assert.equal(protoHits16[0].path, '02_Zettelkasten/proto.md');
+    assert.ok(Number.isFinite(protoHits16[0].score) && protoHits16[0].score > 0);
+    lexReload16.dispose();
+
+    // Per-KB scoped stats accuracy
+    const km16 = new VaultKnowledgeModule(s16Host, {
+      activeKbId: 'kb-zettel',
+      knowledgeBases: [
+        {
+          id: 'kb-zettel',
+          name: 'Zettel L1',
+          includeFolders: ['02_Zettelkasten'],
+          excludeFolders: [],
+          tierPreset: 'l1-only',
+          sourceMode: 'builtin',
+        },
+        {
+          id: 'kb-res',
+          name: 'Resources L3',
+          includeFolders: ['30_Resources'],
+          excludeFolders: [],
+          tierPreset: 'all',
+          sourceMode: 'builtin',
+        },
+      ],
+    });
+    const kbs16 = await km16.listKnowledgeBases();
+    const zInfo = kbs16.find((k) => k.config.id === 'kb-zettel');
+    const rInfo = kbs16.find((k) => k.config.id === 'kb-res');
+    assert.equal(zInfo?.indexedDocs, 2);
+    assert.equal(rInfo?.indexedDocs, 2);
+    assert.ok((zInfo?.lexicalChunks ?? 0) >= 2 && (rInfo?.lexicalChunks ?? 0) >= 2);
+    assert.ok((zInfo?.estimatedMb ?? 0) >= 0 && (rInfo?.estimatedMb ?? 0) >= 0);
+    km16.dispose();
+
+    recordPass('Sharded lexical persistence, migration & per-KB stats (Slice 16)', 'v1->16-shard migration, 1/16 dirty-shard write, Object.create(null) prototype safety, scoped Multi-KB stats');
   }
 
   console.log(`\nALL ${results.length} VERIFICATION CHECKS PASSED`);

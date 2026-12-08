@@ -1,4 +1,9 @@
 import { Notice, PluginSettingTab, Setting, type App } from 'obsidian';
+import type {
+  CuratedEmbeddingModel,
+  DiscoveredLocalModel,
+  LocalModelsSnapshot,
+} from './knowledge/local-models';
 import type { VaultKnowledgeModule } from './knowledge/module';
 import {
   KB_PRESET_TEMPLATES,
@@ -7,6 +12,9 @@ import {
   type KnowledgeBaseRuntimeInfo,
   type KnowledgeBaseSourceMode,
   type KnowledgeSettings,
+  type LocalModelDevice,
+  type LocalModelDownloadSource,
+  type LocalModelSource,
   type TierPreset,
   type VaultStatusPayload,
 } from './knowledge/types';
@@ -168,8 +176,51 @@ const EN_LABELS = {
   advConcurrencyDesc: 'Concurrent embedding API requests during sync (1-24, default 10, automatic 429 backoff).',
   advYoloTimeoutName: 'YOLO cold-start query timeout (seconds)',
   advYoloTimeoutDesc: 'Wait budget for cold embedding model warmup in YOLO (5-120s, default 30s).',
-  advIndexPdfName: 'Index PDF attachments (Wave 2 preview)',
-  advIndexPdfDesc: 'Reserved toggle stored now; PDF page-level extraction activates in Wave 2.',
+  advIndexPdfName: 'Index PDF attachments (page-level)',
+  advIndexPdfDesc: 'Extract page-level text from PDFs (<= 50 MB, <= 500 pages) into L3 external reference cards with page numbers.',
+
+  lmSectionTitle: 'Embedding Model Management (Local Zero-Duplicate Reuse)',
+  lmSectionDesc: 'Auto-discover existing local embedding models across YOLO, Ollama, OpenWhispr, HuggingFace, ModelScope, LM Studio, and shared folders without duplicate downloads.',
+  lmScanning: 'Scanning local model caches...',
+  lmRescanBtn: 'Rescan Local Caches',
+  lmPartATitle: 'A. Discovered on This Machine (Ready to Reuse — 0 Download)',
+  lmPartAEmpty: 'No directly reusable ONNX or Ollama/LM Studio embedding models detected yet.',
+  lmPartBTitle: 'B. Curated Model Library & Download Preferences',
+  lmDeviceLabel: 'Target device',
+  lmDeviceCpu: 'CPU (int8)',
+  lmDeviceGpu: 'GPU (fp16 / WebGPU)',
+  lmMirrorLabel: 'Download source',
+  lmMirrorHf: 'HuggingFace Official (huggingface.co)',
+  lmMirrorCn: 'HF Mirror (hf-mirror.com)',
+  lmMirrorCustom: 'Custom Mirror URL',
+  lmMirrorCustomPlaceholder: 'https://your-mirror.example.com',
+  lmSharedDirsTitle: 'Shared Model Root Directories',
+  lmSharedDirsDesc: 'Add local folders holding shared embedding models to scan alongside system caches.',
+  lmSharedDirPlaceholder: 'Enter full folder path (e.g. D:\\AI-Models)',
+  lmSharedDirAdd: 'Add Directory',
+  lmSharedDirRemove: 'Remove',
+  lmPartCTitle: 'C. Other Local Model Caches (Incompatible Formats)',
+  lmPartCEmpty: 'No incompatible local model caches found.',
+  lmSourceYolo: 'From YOLO',
+  lmSourceHf: 'From HuggingFace Cache',
+  lmSourceMs: 'From ModelScope',
+  lmSourceOllama: 'From Ollama',
+  lmSourceLmStudio: 'From LM Studio',
+  lmSourceOpenWhispr: 'From OpenWhispr',
+  lmSourceFastEmbed: 'From FastEmbed',
+  lmSourceNmem: 'From nmem-rs',
+  lmSourceShared: 'From Shared Dir',
+  lmStatusOnline: 'Online',
+  lmStatusOffline: 'Offline (Start service to run)',
+  lmStatusOnnxReady: 'ONNX Ready (Wave 3 Local Runtime)',
+  lmBtnUseModel: 'Set as Current',
+  lmBtnCurrent: 'Current',
+  lmBtnReuseLocal: 'Reuse Local Copy',
+  lmBadgeLocalExists: 'Already on machine (0 download)',
+  lmBtnWave3Reserved: 'Wave 3 Download (Reserved)',
+  lmDimUnknown: 'Auto dim',
+  lmSizeUnknown: 'Size n/a',
+  lmSelectedNotice: 'Selected local embedding model:',
 
   s3Title: '3. Anti-Pollution & Write-Back Rules',
   s3Desc: 'Fail-closed source-tier boundaries prevent external clippings or unverified drafts from polluting user context.',
@@ -348,8 +399,51 @@ const ZH_LABELS: Record<keyof typeof EN_LABELS, string> = {
   advConcurrencyDesc: '索引生成时的并发请求上限（1-24，默认 10，内置 429 指数退避）。',
   advYoloTimeoutName: 'YOLO 冷启动查询超时（秒）',
   advYoloTimeoutDesc: '大模型闲置后冷启动唤醒的等待预算（5-120 秒，默认 30 秒）。',
-  advIndexPdfName: '索引附件中的 PDF（Wave 2 接入）',
-  advIndexPdfDesc: 'Wave 1 预留配置开关，开启后将在 Wave 2 自动抽取 PDF 分页文本。',
+  advIndexPdfName: '索引附件中的 PDF（按页提取）',
+  advIndexPdfDesc: '自动按页抽取 PDF 文本（单文件 <= 50 MB，<= 500 页），命中后在画布显示带页码 L3 外部参考证据卡。',
+
+  lmSectionTitle: '嵌入模型管理（本机已有模型零重复复用）',
+  lmSectionDesc: '只读扫描本机 YOLO、Ollama、OpenWhispr、HuggingFace、ModelScope、LM Studio 与自定义共享根目录中的嵌入模型，直接复用不重复下载。',
+  lmScanning: '正在扫描本机模型缓存…',
+  lmRescanBtn: '重新扫描本机模型',
+  lmPartATitle: 'A. 本机已发现（直接复用，无需下载）',
+  lmPartAEmpty: '暂未在本机发现可直接复用的 ONNX 或 Ollama / LM Studio 文本嵌入模型。',
+  lmPartBTitle: 'B. 精选模型库 & 下载设置',
+  lmDeviceLabel: '推理设备与量化精度',
+  lmDeviceCpu: 'CPU (int8)',
+  lmDeviceGpu: 'GPU (fp16 / WebGPU)',
+  lmMirrorLabel: '模型下载源',
+  lmMirrorHf: 'HuggingFace 官方 (huggingface.co)',
+  lmMirrorCn: 'HF 镜像加速 (hf-mirror.com)',
+  lmMirrorCustom: '自定义镜像地址',
+  lmMirrorCustomPlaceholder: 'https://your-mirror.example.com',
+  lmSharedDirsTitle: '共享模型根目录',
+  lmSharedDirsDesc: '添加额外本地共享模型根目录，与系统缓存一同只读发现。',
+  lmSharedDirPlaceholder: '输入共享根目录完整路径（如 D:\\AI-Models）',
+  lmSharedDirAdd: '添加目录',
+  lmSharedDirRemove: '移除',
+  lmPartCTitle: 'C. 本机其他格式模型缓存（暂不直接互通）',
+  lmPartCEmpty: '未发现其他格式的本地模型缓存。',
+  lmSourceYolo: '来自 YOLO',
+  lmSourceHf: '来自 HuggingFace 缓存',
+  lmSourceMs: '来自 ModelScope',
+  lmSourceOllama: '来自 Ollama',
+  lmSourceLmStudio: '来自 LM Studio',
+  lmSourceOpenWhispr: '来自 OpenWhispr',
+  lmSourceFastEmbed: '来自 FastEmbed',
+  lmSourceNmem: '来自 nmem-rs',
+  lmSourceShared: '来自共享目录',
+  lmStatusOnline: '服务在线',
+  lmStatusOffline: '离线（启动服务后即可调用）',
+  lmStatusOnnxReady: 'ONNX 原地就绪（预留 Wave 3）',
+  lmBtnUseModel: '设为当前',
+  lmBtnCurrent: '当前使用中',
+  lmBtnReuseLocal: '一键复用本机副本',
+  lmBadgeLocalExists: '本机已存在（0 重复下载）',
+  lmBtnWave3Reserved: '按需下载（Wave 3 接入）',
+  lmDimUnknown: '未知维度',
+  lmSizeUnknown: '未知体积',
+  lmSelectedNotice: '已切换本地嵌入模型：',
 
   s3Title: '3. 防污染边界与安全写回规则',
   s3Desc: '严格遵循 Fail-closed 原则，防止外部剪藏和未标注草稿冒充本人观点。',
@@ -463,6 +557,37 @@ function resequenceEngines(
   return result;
 }
 
+function formatBytesHuman(bytes: number, unknownLabel: string): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return unknownLabel;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+function sourceBadgeLabel(source: LocalModelSource, L: Record<keyof typeof EN_LABELS, string>): string {
+  switch (source) {
+    case 'yolo':
+      return L.lmSourceYolo;
+    case 'huggingface':
+      return L.lmSourceHf;
+    case 'modelscope':
+      return L.lmSourceMs;
+    case 'ollama':
+      return L.lmSourceOllama;
+    case 'lmstudio':
+      return L.lmSourceLmStudio;
+    case 'openwhispr':
+      return L.lmSourceOpenWhispr;
+    case 'fastembed':
+      return L.lmSourceFastEmbed;
+    case 'nmem-rs':
+      return L.lmSourceNmem;
+    case 'shared-root':
+      return L.lmSourceShared;
+  }
+}
+
 interface KbFormDraft {
   id: string;
   name: string;
@@ -513,6 +638,10 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       void km.getStatus().then((status) => {
         if (!containerEl.isConnected) return;
         this.hydrateKnowledgeWorkbench(status, workbenchRefs, lang, L);
+      });
+      void km.getLocalModels({ rescan: false }).then((snap) => {
+        if (!containerEl.isConnected) return;
+        this.renderLocalModelsPanel(workbenchRefs.localModelsEl, snap, lang, L);
       });
     }
 
@@ -619,6 +748,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     kbFormHostEl: HTMLElement;
     yoloContainerEl: HTMLElement;
     yoloStatusSetting: Setting;
+    localModelsEl: HTMLElement;
   } {
     const ks = this.plugin.settings.knowledge;
     const s2 = containerEl.createDiv({ cls: 'thoughtdag-settings-section' });
@@ -814,6 +944,10 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       });
     }
 
+    const localModelsEl = s2.createDiv({ cls: 'thoughtdag-model-section' });
+    localModelsEl.dataset.tdagSetting = 'local-models';
+    localModelsEl.createSpan({ cls: 'thoughtdag-kb-muted', text: L.lmScanning });
+
     // Collapsible Advanced Retrieval & Indexing Settings
     const advDetails = s2.createEl('details', { cls: 'thoughtdag-advanced-details' });
     advDetails.createEl('summary', { cls: 'thoughtdag-advanced-summary', text: L.advTitle });
@@ -920,9 +1054,15 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(ks.retrieval.indexPdf).onChange(async (val) => {
           ks.retrieval.indexPdf = val;
-          this.plugin.getKnowledge()?.updateSettings({ retrieval: { ...ks.retrieval, indexPdf: val } });
+          const km = this.plugin.getKnowledge();
+          km?.updateSettings({ retrieval: { ...ks.retrieval, indexPdf: val } });
           await this.plugin.saveSettings();
           this.plugin.notifyViewsVaultChanged();
+          if (km) {
+            void km.reindex({ action: 'sync' }).then(() => {
+              this.plugin.notifyViewsVaultChanged();
+            });
+          }
         });
       });
 
@@ -933,7 +1073,274 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       kbFormHostEl,
       yoloContainerEl,
       yoloStatusSetting,
+      localModelsEl,
     };
+  }
+
+  private renderLocalModelsPanel(
+    hostEl: HTMLElement,
+    snap: LocalModelsSnapshot,
+    lang: Lang,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const km = this.plugin.getKnowledge();
+    hostEl.empty();
+
+    const headRow = hostEl.createDiv({ cls: 'thoughtdag-kb-header-row' });
+    const headText = headRow.createDiv();
+    headText.createEl('h4', { cls: 'thoughtdag-kb-subtitle', text: L.lmSectionTitle });
+    headText.createEl('p', { cls: 'thoughtdag-kb-muted', text: L.lmSectionDesc });
+
+    const rescanBtn = headRow.createEl('button', {
+      cls: 'thoughtdag-btn-sm',
+      text: L.lmRescanBtn,
+      attr: { type: 'button', 'data-tdag-setting': 'rescan-local-models' },
+    });
+    rescanBtn.addEventListener('click', async () => {
+      if (!km) return;
+      rescanBtn.disabled = true;
+      rescanBtn.setText(L.lmScanning);
+      const refreshed = await km.scanLocalModels();
+      this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
+    });
+
+    const selectAndRefresh = async (modelId: string) => {
+      if (!km) return;
+      const result = await km.selectLocalModel(modelId);
+      this.plugin.settings.knowledge = km.getSettings();
+      await this.plugin.saveSettings();
+      this.plugin.notifyViewsVaultChanged();
+      new Notice(`${L.lmSelectedNotice} ${result.model.name} — ${result.guidance}`, 6000);
+      this.display();
+    };
+
+    // Partition A: Discovered locally (direct reuse, 0 download)
+    hostEl.createEl('h5', { cls: 'thoughtdag-model-part-title', text: L.lmPartATitle });
+    if (snap.reusable.length === 0) {
+      hostEl.createDiv({ cls: 'thoughtdag-kb-muted', text: L.lmPartAEmpty });
+    } else {
+      const gridA = hostEl.createDiv({ cls: 'thoughtdag-model-grid' });
+      for (const m of snap.reusable) {
+        this.renderDiscoveredReusableCard(gridA, m, snap.selectedModelId === m.id, selectAndRefresh, L);
+      }
+    }
+
+    // Partition B: Curated model library & download settings
+    hostEl.createEl('h5', { cls: 'thoughtdag-model-part-title', text: L.lmPartBTitle });
+
+    const prefsBar = hostEl.createDiv({ cls: 'thoughtdag-model-prefs' });
+    const deviceGroup = prefsBar.createDiv({ cls: 'thoughtdag-device-tabs' });
+    deviceGroup.createSpan({ cls: 'thoughtdag-kb-muted', text: `${L.lmDeviceLabel}:` });
+    (['cpu', 'gpu'] as const).forEach((dev: LocalModelDevice) => {
+      const btn = deviceGroup.createEl('button', {
+        cls: `thoughtdag-btn-sm ${snap.device === dev ? 'mod-cta' : ''}`,
+        text: dev === 'cpu' ? L.lmDeviceCpu : L.lmDeviceGpu,
+        attr: { type: 'button', 'data-tdag-device': dev },
+      });
+      btn.addEventListener('click', async () => {
+        if (!km || snap.device === dev) return;
+        const nextSnap = await km.updateLocalModelPreferences({ device: dev });
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.renderLocalModelsPanel(hostEl, nextSnap, lang, L);
+      });
+    });
+
+    new Setting(prefsBar)
+      .setName(L.lmMirrorLabel)
+      .addDropdown((dd) => {
+        dd.addOption('huggingface', L.lmMirrorHf);
+        dd.addOption('hf-mirror', L.lmMirrorCn);
+        dd.addOption('custom', L.lmMirrorCustom);
+        dd.setValue(snap.downloadSource);
+        dd.onChange(async (val) => {
+          if (!km) return;
+          const ds = (val === 'hf-mirror' || val === 'custom' ? val : 'huggingface') as LocalModelDownloadSource;
+          const nextSnap = await km.updateLocalModelPreferences({ downloadSource: ds });
+          this.plugin.settings.knowledge = km.getSettings();
+          await this.plugin.saveSettings();
+          this.renderLocalModelsPanel(hostEl, nextSnap, lang, L);
+        });
+      });
+
+    if (snap.downloadSource === 'custom') {
+      new Setting(prefsBar).setName(L.lmMirrorCustom).addText((t) => {
+        t.setPlaceholder(L.lmMirrorCustomPlaceholder)
+          .setValue(snap.customDownloadUrl)
+          .onChange(async (val) => {
+            if (!km) return;
+            await km.updateLocalModelPreferences({ customDownloadUrl: val.trim() });
+            this.plugin.settings.knowledge = km.getSettings();
+            await this.plugin.saveSettings();
+          });
+      });
+    }
+
+    // Shared model root directories
+    const sharedBox = hostEl.createDiv({ cls: 'thoughtdag-shared-dirs-box' });
+    sharedBox.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.lmSharedDirsTitle });
+    sharedBox.createDiv({ cls: 'thoughtdag-kb-muted', text: L.lmSharedDirsDesc });
+    const addRow = sharedBox.createDiv({ cls: 'thoughtdag-shared-dir-row' });
+    const dirInput = addRow.createEl('input', {
+      cls: 'thoughtdag-search-key-input',
+      attr: { type: 'text', placeholder: L.lmSharedDirPlaceholder, 'data-tdag-shared-dir-input': '1' },
+    });
+    const addDirBtn = addRow.createEl('button', {
+      cls: 'thoughtdag-btn-sm',
+      text: L.lmSharedDirAdd,
+      attr: { type: 'button' },
+    });
+    addDirBtn.addEventListener('click', async () => {
+      const nextDir = dirInput.value.trim();
+      if (!km || !nextDir) return;
+      const merged = [...new Set([...snap.sharedModelDirs, nextDir])];
+      const refreshed = await km.scanLocalModels({ sharedModelDirs: merged });
+      this.plugin.settings.knowledge = km.getSettings();
+      await this.plugin.saveSettings();
+      this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
+    });
+
+    if (snap.sharedModelDirs.length > 0) {
+      const chips = sharedBox.createDiv({ cls: 'thoughtdag-channel-grid' });
+      for (const dirPath of snap.sharedModelDirs) {
+        const chip = chips.createSpan({ cls: 'thoughtdag-channel-pill' });
+        chip.createSpan({ text: dirPath });
+        const rmBtn = chip.createEl('button', {
+          cls: 'thoughtdag-btn-inline-x',
+          text: `× ${L.lmSharedDirRemove}`,
+          attr: { type: 'button' },
+        });
+        rmBtn.addEventListener('click', async () => {
+          if (!km) return;
+          const remaining = snap.sharedModelDirs.filter((d) => d !== dirPath);
+          const refreshed = await km.scanLocalModels({ sharedModelDirs: remaining });
+          this.plugin.settings.knowledge = km.getSettings();
+          await this.plugin.saveSettings();
+          this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
+        });
+      }
+    }
+
+    const gridB = hostEl.createDiv({ cls: 'thoughtdag-model-grid' });
+    for (const item of snap.catalog) {
+      this.renderCuratedModelCard(gridB, item, snap.device, selectAndRefresh, lang, L);
+    }
+
+    // Partition C (Collapsible): Other format caches
+    const details = hostEl.createEl('details', { cls: 'thoughtdag-incompatible-details' });
+    details.createEl('summary', {
+      cls: 'thoughtdag-advanced-summary',
+      text: `${L.lmPartCTitle} (${snap.incompatible.length})`,
+    });
+    const bodyC = details.createDiv({ cls: 'thoughtdag-advanced-body' });
+    if (snap.incompatible.length === 0) {
+      bodyC.createDiv({ cls: 'thoughtdag-kb-muted', text: L.lmPartCEmpty });
+    } else {
+      for (const inc of snap.incompatible) {
+        const row = bodyC.createDiv({ cls: 'thoughtdag-incompatible-row' });
+        const head = row.createDiv({ cls: 'thoughtdag-kb-card-top' });
+        head.createSpan({ cls: 'thoughtdag-kb-title', text: inc.name });
+        const badges = head.createDiv({ cls: 'thoughtdag-kb-badges' });
+        badges.createSpan({ cls: 'thoughtdag-badge', text: inc.formatLabel });
+        badges.createSpan({ cls: 'thoughtdag-badge thoughtdag-source-badge', text: sourceBadgeLabel(inc.source, L) });
+        badges.createSpan({ cls: 'thoughtdag-badge', text: formatBytesHuman(inc.sizeBytes, L.lmSizeUnknown) });
+        if (inc.reason) {
+          row.createDiv({ cls: 'thoughtdag-kb-muted', text: inc.reason });
+        }
+        row.createDiv({ cls: 'thoughtdag-kb-scope', text: inc.localDir });
+      }
+    }
+  }
+
+  private renderDiscoveredReusableCard(
+    gridEl: HTMLElement,
+    model: DiscoveredLocalModel,
+    isSelected: boolean,
+    onSelect: (modelId: string) => Promise<void>,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const card = gridEl.createDiv({ cls: `thoughtdag-model-card ${isSelected ? 'is-active' : ''}` });
+    card.dataset.tdagLocalModel = model.id;
+
+    const top = card.createDiv({ cls: 'thoughtdag-kb-card-top' });
+    top.createSpan({ cls: 'thoughtdag-kb-title', text: model.name });
+    const badges = top.createDiv({ cls: 'thoughtdag-kb-badges' });
+    badges.createSpan({ cls: 'thoughtdag-badge thoughtdag-source-badge', text: sourceBadgeLabel(model.source, L) });
+    badges.createSpan({ cls: 'thoughtdag-badge', text: model.formatLabel });
+
+    const dimText = model.dimension ? `${model.dimension}d` : L.lmDimUnknown;
+    const sizeText = formatBytesHuman(model.sizeBytes, L.lmSizeUnknown);
+    const statusText =
+      model.category === 'onnx-reusable'
+        ? L.lmStatusOnnxReady
+        : model.serviceOnline
+          ? L.lmStatusOnline
+          : L.lmStatusOffline;
+
+    card.createDiv({
+      cls: 'thoughtdag-kb-muted',
+      text: `${dimText} · ${sizeText} · ${statusText}`,
+    });
+    card.createDiv({ cls: 'thoughtdag-kb-scope', text: model.localDir });
+
+    const actions = card.createDiv({ cls: 'thoughtdag-kb-actions' });
+    const btn = actions.createEl('button', {
+      cls: `thoughtdag-btn-sm ${isSelected ? '' : 'mod-cta'}`,
+      text: isSelected ? L.lmBtnCurrent : L.lmBtnUseModel,
+      attr: { type: 'button', 'data-tdag-select-model': model.id },
+    });
+    btn.disabled = isSelected;
+    btn.addEventListener('click', () => {
+      void onSelect(model.id);
+    });
+  }
+
+  private renderCuratedModelCard(
+    gridEl: HTMLElement,
+    item: CuratedEmbeddingModel,
+    device: LocalModelDevice,
+    onSelectLocal: (modelId: string) => Promise<void>,
+    lang: Lang,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const card = gridEl.createDiv({ cls: 'thoughtdag-model-card' });
+    card.dataset.tdagCuratedModel = item.id;
+
+    const top = card.createDiv({ cls: 'thoughtdag-kb-card-top' });
+    top.createSpan({ cls: 'thoughtdag-kb-title', text: item.name });
+    const badges = top.createDiv({ cls: 'thoughtdag-kb-badges' });
+    badges.createSpan({ cls: 'thoughtdag-badge', text: `${item.dimension}d` });
+    const quant = device === 'gpu' ? item.gpuQuantization : item.cpuQuantization;
+    const size = device === 'gpu' ? item.gpuSizeBytes : item.cpuSizeBytes;
+    badges.createSpan({ cls: 'thoughtdag-badge', text: `${quant.toUpperCase()} · ${formatBytesHuman(size, L.lmSizeUnknown)}` });
+
+    if (item.discoveredLocally) {
+      badges.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-ready', text: L.lmBadgeLocalExists });
+    }
+
+    card.createDiv({
+      cls: 'thoughtdag-kb-muted',
+      text: `${item.id} · ${lang === 'zh' ? item.languagesZh : item.languages}`,
+    });
+
+    const actions = card.createDiv({ cls: 'thoughtdag-kb-actions' });
+    if (item.discoveredLocally && item.matchedLocalModelIds.length > 0) {
+      const reuseBtn = actions.createEl('button', {
+        cls: 'mod-cta thoughtdag-btn-sm',
+        text: L.lmBtnReuseLocal,
+        attr: { type: 'button' },
+      });
+      reuseBtn.addEventListener('click', () => {
+        void onSelectLocal(item.matchedLocalModelIds[0]);
+      });
+    } else {
+      const dlBtn = actions.createEl('button', {
+        cls: 'thoughtdag-btn-sm',
+        text: L.lmBtnWave3Reserved,
+        attr: { type: 'button', disabled: 'true' },
+      });
+      dlBtn.disabled = true;
+    }
   }
 
   private hydrateKnowledgeWorkbench(

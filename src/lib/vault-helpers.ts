@@ -39,6 +39,9 @@ export function canNodeSaveBackAsL1Body(node: ThoughtNode): boolean {
   }
   if (kind === 'note') {
     if (node.data.vaultSource) {
+      if (node.data.vaultSource.path?.toLowerCase().endsWith('.pdf')) {
+        return false;
+      }
       return (
         node.data.vaultSource.sourceTier === 'L1' &&
         node.data.vaultSource.profileEligible !== false &&
