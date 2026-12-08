@@ -258,9 +258,6 @@ export const useUiStore = create<UiState>((set, get) => ({
     const base = { enabled: true, provider: 'none' as const, openrouterKey: '', typesafeKey: '', cloudflareAccount: '', cloudflareToken: '', dashscopeKey: '', dashscopeWorkspace: '', dashscopeModel: 'decision-model', dashscopeRegion: 'cn-beijing' as const, customUrl: '', customKey: '', customModel: '' };
     let j: import('./judge').JudgeSettings = base;
     try { const raw = localStorage.getItem(JUDGE_KEY); if (raw) j = { ...base, ...JSON.parse(raw) }; } catch { /* the defaults */ }
-    if (j.dashscopeRegion === 'cn') j = { ...j, dashscopeRegion: 'cn-beijing' };
-    else if (j.dashscopeRegion === 'intl') j = { ...j, dashscopeRegion: 'ap-southeast-1' };
-    if (j.dashscopeModel === 'qwen-plus') j = { ...j, dashscopeModel: 'decision-model' };
     // the on/off switch became the provider dropdown's "off" entry: a judge switched off before stays off
     if (j.enabled === false) j = { ...j, enabled: true, provider: 'off' };
     return j;

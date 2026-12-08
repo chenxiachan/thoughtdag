@@ -6,7 +6,7 @@ import {
   DASHSCOPE_MODELS,
   DASHSCOPE_REGIONS,
   extractBailianRegion,
-  normalizeDashScopeRegion,
+  dashscopeRegionOf,
   resolveDashScopeEndpoint,
   judgeSelfTest,
   storedOpenRouterKey,
@@ -48,10 +48,7 @@ export default function JudgeSettings() {
   const testSeqRef = useRef(0);
   const storedKey = storedOpenRouterKey();
   const storedDash = storedDashScopeKey();
-  const dashscopeRegionValue = extractBailianRegion(judgeCfg.dashscopeWorkspace)
-    ?? (judgeCfg.dashscopeRegionExplicit
-      ? normalizeDashScopeRegion(judgeCfg.dashscopeRegion)
-      : (storedDash?.region ?? normalizeDashScopeRegion(judgeCfg.dashscopeRegion)));
+  const dashscopeRegionValue = dashscopeRegionOf(judgeCfg, storedDash);
   const resolvedDashScopeUrl = resolveDashScopeEndpoint(judgeCfg.dashscopeWorkspace || storedDash?.workspace, dashscopeRegionValue);
   const on = judgeCfg.provider !== 'off';
   const configured = judgeConfigured(judgeCfg);
@@ -183,7 +180,7 @@ export default function JudgeSettings() {
                   hint: dashscopeEnv && !judgeCfg.dashscopeKey.trim() ? t('judge.dashscopeEnvHint') : t('judge.dashscopeKeyHint'),
                   dataAttr: 'data-judge-dashscope-key',
                 })}
-                {field(t('judge.model'), judgeCfg.dashscopeModel === 'qwen-plus' ? '' : (judgeCfg.dashscopeModel ?? ''), (v) => setJudge({ dashscopeModel: v }), {
+                {field(t('judge.model'), judgeCfg.dashscopeModel ?? '', (v) => setJudge({ dashscopeModel: v }), {
                   placeholder: 'decision-model',
                   hint: t('judge.dashscopeModelHint'),
                   list: 'dashscope-judge-models',

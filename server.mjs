@@ -771,16 +771,12 @@ app.post('/api/judge', async (req, res) => {
   try {
     const parsed = new URL(String(url));
     if (!/^https?:$/.test(parsed.protocol)) throw new Error('Only http(s) URLs are supported');
-    let targetUrl = parsed.href;
+    const targetUrl = parsed.href;
     // Server-side DASHSCOPE_API_KEY fallback applies ONLY to Bailian's
     // /systemone decision endpoint (never to chat/completions or other paths).
     const isBailianSystemOne = parsed.protocol === 'https:'
       && BAILIAN_MAAS_HOST_RE.test(parsed.hostname)
       && BAILIAN_SYSTEMONE_PATH_RE.test(parsed.pathname);
-    const decisionMirrorBase = (process.env.DASHSCOPE_DECISION_URL || '').trim().replace(/\/+$/, '');
-    if (isBailianSystemOne && decisionMirrorBase) {
-      targetUrl = decisionMirrorBase;
-    }
     const incomingHeaders = headers && typeof headers === 'object' ? { ...headers } : {};
     for (const k of Object.keys(incomingHeaders)) {
       if (k.toLowerCase() === 'authorization') {

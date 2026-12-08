@@ -47,7 +47,7 @@ export interface JudgeSettings {
   /** Model id for Bailian Decision Model; empty falls back to decision-model. */
   dashscopeModel?: string;
   /** Bailian region for workspace-scoped decision gateway (e.g. cn-beijing). */
-  dashscopeRegion?: DashScopeRegion | 'cn' | 'intl';
+  dashscopeRegion?: DashScopeRegion;
   /** True once the user explicitly chooses a Bailian region in settings. */
   dashscopeRegionExplicit?: boolean;
   customUrl: string;
@@ -196,9 +196,7 @@ export type DashScopeRegion = (typeof DASHSCOPE_REGIONS)[number];
 export const DASHSCOPE_MODELS = ['decision-model', 'decision-model-preview'] as const;
 
 export function normalizeDashScopeRegion(region?: string): DashScopeRegion {
-  if (!region || region === 'cn') return 'cn-beijing';
-  if (region === 'intl') return 'ap-southeast-1';
-  if ((DASHSCOPE_REGIONS as readonly string[]).includes(region)) return region as DashScopeRegion;
+  if (region && (DASHSCOPE_REGIONS as readonly string[]).includes(region)) return region as DashScopeRegion;
   return 'cn-beijing';
 }
 
@@ -247,8 +245,18 @@ export function resolveDashScopeEndpoint(workspaceOrUrl?: string, region?: strin
 
 export function dashscopeModelOf(s: JudgeSettings): string {
   const m = s.dashscopeModel?.trim();
-  if (!m || m === 'qwen-plus') return 'decision-model';
+  if (!m) return 'decision-model';
   return m;
+}
+
+/** The region a Bailian call goes to: the one in a pasted host, else the one chosen in
+ *  settings, else the region of the key the app already holds. The settings row shows
+ *  this same value. */
+export function dashscopeRegionOf(s: JudgeSettings, stored = storedDashScopeKey()): DashScopeRegion {
+  return extractBailianRegion(s.dashscopeWorkspace)
+    ?? (s.dashscopeRegionExplicit
+      ? normalizeDashScopeRegion(s.dashscopeRegion)
+      : (stored?.region ?? normalizeDashScopeRegion(s.dashscopeRegion)));
 }
 
 /** The key the app already holds for OpenRouter (a runtime provider), if any. */
@@ -362,7 +370,7 @@ export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
     case 'cloudflare': return !!(s.cloudflareAccount && s.cloudflareToken);
     case 'dashscope': {
       const stored = storedDashScopeKey();
-      const endpoint = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, s.dashscopeRegion);
+      const endpoint = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, dashscopeRegionOf(s, stored));
       if (!endpoint) return false;
       if (s.dashscopeKey?.trim() || stored?.key || envDashscopeAvailable) return true;
       primeEnvDashScope();
@@ -379,6 +387,8 @@ export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
  *  chat-model stand-in (too slow for thousands of turns). */
 export function judgeCall(s: JudgeSettings = judgeSettings()): WhyJudgeCall | null {
   if (!judgeAvailable(s) || s.provider === 'llm' || s.provider === 'none') return null;
+  // The host calls the judge directly, so a key that only the local proxy holds (.env) cannot reach it.
+  if (effectiveProvider(s) === 'dashscope' && !(s.dashscopeKey?.trim() || storedDashScopeKey()?.key)) return null;
   const w = wireFor(s, {}, {});
   const model = (w.body as { model?: string }).model;
   return { url: w.url, headers: w.headers, ...(model ? { model } : {}), ...(s.provider === 'cloudflare' ? { wrap: 'cloudflare' as const } : {}) };
@@ -403,7 +413,7 @@ function wireFor(s: JudgeSettings, state: unknown, questions: Record<string, Jud
       };
     case 'dashscope': {
       const stored = storedDashScopeKey();
-      const url = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, s.dashscopeRegion);
+      const url = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, dashscopeRegionOf(s, stored));
       if (!url) throw new Error('Bailian Workspace ID or Base URL is required');
       const key = s.dashscopeKey?.trim() || stored?.key || '';
       return {

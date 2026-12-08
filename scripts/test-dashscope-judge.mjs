@@ -62,6 +62,7 @@ try {
     DASHSCOPE_REGIONS,
     JUDGE_LABELS,
     normalizeDashScopeRegion,
+    dashscopeRegionOf,
     extractBailianRegion,
     resolveDashScopeEndpoint,
     dashscopeModelOf,
@@ -83,11 +84,9 @@ try {
     assert.equal(JUDGE_LABELS.dashscope, 'DashScope · decision-model');
   });
 
-  await test('legacy region/model values normalize cleanly', () => {
-    assert.equal(normalizeDashScopeRegion('cn'), 'cn-beijing');
-    assert.equal(normalizeDashScopeRegion('intl'), 'ap-southeast-1');
+  await test('region and model values normalize cleanly', () => {
     assert.equal(normalizeDashScopeRegion('us-east-1'), 'us-east-1');
-    assert.equal(dashscopeModelOf({ ...DEFAULT_JUDGE, dashscopeModel: 'qwen-plus' }), 'decision-model');
+    assert.equal(normalizeDashScopeRegion('nowhere-1'), 'cn-beijing');
     assert.equal(dashscopeModelOf({ ...DEFAULT_JUDGE, dashscopeModel: '' }), 'decision-model');
     assert.equal(dashscopeModelOf({ ...DEFAULT_JUDGE, dashscopeModel: 'decision-model-preview' }), 'decision-model-preview');
   });
@@ -104,6 +103,25 @@ try {
       'https://llm-sg01.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/systemone',
     );
     assert.equal(extractBailianRegion('https://llm-sg01.eu-central-1.maas.aliyuncs.com/compatible-mode/v1'), 'eu-central-1');
+  });
+
+  await test('the region a call uses is the one the settings row shows', () => {
+    const base = { ...DEFAULT_JUDGE, provider: 'dashscope', dashscopeKey: 'sk-dash', dashscopeWorkspace: 'llm-ws1' };
+    const storedSg = { key: 'sk-stored', region: 'ap-southeast-1' };
+    // not chosen in settings: follows the key the app already holds
+    assert.equal(dashscopeRegionOf(base, storedSg), 'ap-southeast-1');
+    // chosen in settings: wins over the stored key
+    assert.equal(dashscopeRegionOf({ ...base, dashscopeRegion: 'eu-central-1', dashscopeRegionExplicit: true }, storedSg), 'eu-central-1');
+    // a pasted host names its own region
+    assert.equal(dashscopeRegionOf({ ...base, dashscopeWorkspace: 'https://llm-ws1.us-east-1.maas.aliyuncs.com/compatible-mode/v1' }, storedSg), 'us-east-1');
+    assert.equal(dashscopeRegionOf(base, null), 'cn-beijing');
+  });
+
+  await test('topic labelling gets no judge when only the proxy holds the key', () => {
+    setEnvDashScope(true);
+    assert.equal(judgeCall({ ...DEFAULT_JUDGE, provider: 'dashscope', dashscopeKey: '', dashscopeWorkspace: 'llm-ws1' }), null);
+    assert.ok(judgeCall({ ...DEFAULT_JUDGE, provider: 'dashscope', dashscopeKey: 'sk-dash', dashscopeWorkspace: 'llm-ws1' }));
+    setEnvDashScope(false);
   });
 
   await test('provider="none" does NOT fall back to DashScope', () => {
@@ -185,12 +203,16 @@ try {
   const mockPort = mockServer.address().port;
 
   const appPort = mockPort + 1000 > 60000 ? mockPort - 1000 : mockPort + 1000;
-  appServer = spawn('node', ['server.mjs'], {
+  // The proxy's outbound fetch to Bailian hosts is rerouted to the mock, path kept,
+  // so the real host and path checks in server.mjs decide whether the key is added.
+  const reroute = `const t=${JSON.stringify(`http://127.0.0.1:${mockPort}`)};const f=globalThis.fetch;`
+    + 'globalThis.fetch=(i,o)=>{const u=new URL(typeof i==="string"?i:(i?.url??String(i)));'
+    + 'return /\\.maas\\.aliyuncs\\.com$/i.test(u.hostname)?f(t+u.pathname+u.search,o):f(i,o);};';
+  appServer = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(reroute)}`, 'server.mjs'], {
     env: {
       ...process.env,
       PORT: String(appPort),
       DASHSCOPE_API_KEY: 'sk-server-fallback-secret',
-      DASHSCOPE_DECISION_URL: `http://127.0.0.1:${mockPort}/compatible-mode/v1/systemone`,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -242,13 +264,13 @@ try {
     assert.equal(r2.status, 200);
     assert.equal(mockRequests[0].headers.authorization, 'Bearer sk-client-override');
 
-    // 3. Non-/systemone endpoint on mock server -> server MUST NOT inject DASHSCOPE_API_KEY
+    // 3. Another path on the same Bailian host -> server MUST NOT inject DASHSCOPE_API_KEY
     mockRequests = [];
     const r3 = await fetch(`http://127.0.0.1:${appPort}/api/judge`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        url: `http://127.0.0.1:${mockPort}/compatible-mode/v1/chat/completions`,
+        url: 'https://llm-ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions',
         headers: {},
         body: { model: 'qwen-plus', messages: [] },
       }),
