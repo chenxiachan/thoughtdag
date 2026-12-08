@@ -35,7 +35,10 @@ Before submitting, run the checks relevant to your change:
 npm run lint
 npm run build
 npm run smoke
+npm run test:all   # every test:* script in package.json
 ```
+
+Two of the tests load the built plugin, so in a fresh clone run `npm run dsh:build` once before `npm run test:all`.
 
 If a check cannot be run or has an unrelated pre-existing failure, explain that clearly in the pull request.
 
@@ -44,7 +47,7 @@ If a check cannot be run or has an unrelated pre-existing failure, explain that 
 - Keep each pull request focused on one problem.
 - Explain the user-visible behavior and why the change is needed.
 - Include screenshots or a short recording for interaction or visual changes.
-- Add or update tests when behavior changes.
+- Add or update tests when behavior changes. Register a new test script in `package.json` as `test:<name>` with a `node …` command, so `npm run test:all` runs it.
 - Preserve existing data and backup compatibility, or document the migration.
 - Update both English and Chinese UI copy when applicable.
 - Do not add promotional third-party brand names to generic UI copy.
@@ -76,6 +79,15 @@ AI assistance does not transfer responsibility away from the contributor. If a s
 - remain responsible for correctness, security, tests, and licensing.
 
 Minor completion, formatting, or language assistance does not need a detailed tool log. The disclosure should be proportional to the contribution and useful to reviewers.
+
+## Keeping maintenance small
+
+A merged change is maintained long after it lands, so a pull request is weighed by what it costs to keep as well as by whether it works:
+
+- **One implementation per job.** Reuse the proxy (`server.mjs`), the agent runtime clients and the existing parsers rather than writing a second copy. A new host runs the same proxy, the way the desktop app does.
+- **Vendor-specific options only where the generic route falls short.** Most providers fit the OpenAI-compatible connection or a custom endpoint. A preset for one vendor carries only what that vendor needs, since it has to follow that vendor's changes.
+- **Host differences in one place.** What a host (desktop, Harness, a plugin) can or cannot do is decided in one module (`src/lib/embedded.ts` today), and components read it from there instead of checking the host themselves.
+- **Per-runtime work has to pay for itself.** A feature that needs its own handling in every agent runtime should bring a clear gain. Otherwise start with the smallest version that helps.
 
 ## Review principles
 
