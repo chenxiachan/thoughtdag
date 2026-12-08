@@ -4,7 +4,7 @@ import { toast, useUiStore } from '../../lib/ui-store';
 import { profileLines } from '../../lib/profile';
 import { useModels, setModelsCache, ensureAgentsFresh, recheckAgents, type ModelInfo } from '../../lib/use-models';
 import { AGENT_PROVIDER, AGENT_RUNTIMES, LIVE_RUNTIMES, isAgentModel, runtimeOf } from '../../lib/agents/agent-runtime';
-import { JUDGE_LABELS, effectiveProvider, judgeConfigured, judgeTripped } from '../../lib/judge';
+import { JUDGE_LABELS, effectiveProvider, judgeConfigured, judgeTripped, hasEnvDashScope, setEnvDashScope } from '../../lib/judge';
 
 // Agent-run models fold by runtime: each runtime lists many models, so only
 // the runtime holding the current pick opens by itself; the others show their
@@ -319,6 +319,13 @@ function JudgeRow({ onOpen }: { onOpen: () => void }) {
   const t = useT();
   const judgeCfg = useUiStore((s) => s.judge);
   const setJudge = useUiStore((s) => s.setJudge);
+  const modelsData = useModels();
+  const dashscopeEnv = !!(modelsData?.capabilities as { dashscopeEnv?: boolean } | undefined)?.dashscopeEnv;
+  const [, setEnvSynced] = useState(hasEnvDashScope);
+  useEffect(() => {
+    setEnvDashScope(dashscopeEnv);
+    setEnvSynced(dashscopeEnv);
+  }, [dashscopeEnv]);
   const on = judgeCfg.provider !== 'off';
   const configured = judgeConfigured(judgeCfg);
   const tripped = judgeTripped();
@@ -333,7 +340,20 @@ function JudgeRow({ onOpen }: { onOpen: () => void }) {
             <span className="block text-2xs text-ink-faint truncate">{state}{on && !configured ? <span className="text-accent ml-1">{t('judge.goConfigure')}</span> : null}</span>
           </span>
         </button>
-        <button role="switch" aria-checked={on} onClick={(e) => { e.stopPropagation(); setJudge({ provider: on ? 'off' : 'none' }); }} className={`relative w-8 h-[18px] rounded-full transition-colors shrink-0 ${on ? 'bg-accent' : 'bg-line-strong'}`} data-picker-judge-toggle>
+        <button
+          role="switch"
+          aria-checked={on}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (on) {
+              setJudge({ provider: 'off', prevProvider: judgeCfg.provider });
+            } else {
+              setJudge({ provider: judgeCfg.prevProvider && judgeCfg.prevProvider !== 'off' ? judgeCfg.prevProvider : 'none' });
+            }
+          }}
+          className={`relative w-8 h-[18px] rounded-full transition-colors shrink-0 ${on ? 'bg-accent' : 'bg-line-strong'}`}
+          data-picker-judge-toggle
+        >
           <span className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white shadow transition-transform ${on ? 'translate-x-3.5' : ''}`} />
         </button>
       </div>

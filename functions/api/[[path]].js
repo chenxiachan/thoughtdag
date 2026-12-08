@@ -590,16 +590,35 @@ function modelsPayloadFor(providers, anysearchKey) {
 
 // The judge forwarded for the hosted app: only the known decision
 // endpoints, never an arbitrary URL (this proxy is public).
+// For Bailian workspace hosts (*.maas.aliyuncs.com), restrict forwarding to
+// the System One decision path so this proxy cannot be used as a general LLM relay.
 const JUDGE_HOSTS = new Set(['api.typesafe.ai', 'api.cloudflare.com', 'openrouter.ai']);
+const BAILIAN_MAAS_HOST_RE = /^[a-z0-9-]+\.[a-z0-9-]+\.maas\.aliyuncs\.com$/i;
+const BAILIAN_SYSTEMONE_PATH_RE = /^\/(?:compatible-mode\/)?v1\/systemone$/i;
+const isAllowedJudgeUrl = (parsed) => (
+  parsed.protocol === 'https:'
+  && (
+    JUDGE_HOSTS.has(parsed.hostname)
+    || (BAILIAN_MAAS_HOST_RE.test(parsed.hostname) && BAILIAN_SYSTEMONE_PATH_RE.test(parsed.pathname))
+  )
+);
 async function handleJudge(body) {
   const { url, headers, body: payload } = body || {};
   try {
     const parsed = new URL(String(url));
-    if (parsed.protocol !== 'https:' || !JUDGE_HOSTS.has(parsed.hostname)) throw new Error('This endpoint is not one the hosted proxy forwards to');
+    if (!isAllowedJudgeUrl(parsed)) throw new Error('This endpoint is not one the hosted proxy forwards to');
+    const incomingHeaders = headers && typeof headers === 'object' ? { ...headers } : {};
+    for (const k of Object.keys(incomingHeaders)) {
+      if (k.toLowerCase() === 'authorization') {
+        const v = String(incomingHeaders[k] ?? '').trim();
+        if (!v || /^Bearer\s*$/i.test(v)) delete incomingHeaders[k];
+      }
+    }
     const r = await fetch(parsed.href, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(headers && typeof headers === 'object' ? headers : {}) },
+      headers: { 'Content-Type': 'application/json', ...incomingHeaders },
       body: JSON.stringify(payload ?? {}),
+      signal: AbortSignal.timeout(60000),
     });
     const text = await r.text();
     return new Response(text || '{}', { status: r.status, headers: { 'Content-Type': 'application/json' } });
