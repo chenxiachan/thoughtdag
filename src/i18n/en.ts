@@ -842,6 +842,7 @@ export const en = {
   'judge.stateTripped': 'not answering; rules for now',
   'judge.goConfigure': 'Configure…',
   'model.answerGroup': 'Answering model · slow thinking',
+  'model.recentGroup': 'Recent',
   'model.interfaces': 'Interfaces',
   'judge.title': 'Decision model · System One',
   'judge.providerLabel': 'Provider',
