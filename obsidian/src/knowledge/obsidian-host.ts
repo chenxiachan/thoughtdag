@@ -94,6 +94,13 @@ export class ObsidianVaultHost implements VaultHostPort {
     return dir;
   }
 
+  getPluginRuntimeDir(): string | null {
+    const base = this.getVaultBasePath();
+    if (!base) return null;
+    const configDir = (this.app.vault as unknown as { configDir?: string }).configDir || '.obsidian';
+    return path.join(base, configDir, 'plugins', this.pluginId, 'runtime');
+  }
+
   listMarkdownMeta(): VaultFileMeta[] {
     const files = this.app.vault?.getMarkdownFiles?.() ?? [];
     return files.map((f) => fileToMeta(this.app, f));

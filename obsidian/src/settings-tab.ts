@@ -5,6 +5,8 @@ import type {
   LocalModelsSnapshot,
 } from './knowledge/local-models';
 import type { VaultKnowledgeModule } from './knowledge/module';
+import type { ModelDownloadProgress } from './knowledge/model-downloader';
+import type { OnnxRuntimeStatus } from './knowledge/onnx-runtime-manager';
 import {
   KB_PRESET_TEMPLATES,
   type BackendPreference,
@@ -14,6 +16,7 @@ import {
   type KnowledgeSettings,
   type LocalModelDevice,
   type LocalModelDownloadSource,
+  type LocalModelDownloadTarget,
   type LocalModelSource,
   type TierPreset,
   type VaultStatusPayload,
@@ -202,6 +205,7 @@ const EN_LABELS = {
   lmPartCTitle: 'C. Other Local Model Caches (Incompatible Formats)',
   lmPartCEmpty: 'No incompatible local model caches found.',
   lmSourceYolo: 'From YOLO',
+  lmSourceThoughtdag: 'ThoughtDAG Managed',
   lmSourceHf: 'From HuggingFace Cache',
   lmSourceMs: 'From ModelScope',
   lmSourceOllama: 'From Ollama',
@@ -212,12 +216,38 @@ const EN_LABELS = {
   lmSourceShared: 'From Shared Dir',
   lmStatusOnline: 'Online',
   lmStatusOffline: 'Offline (Start service to run)',
-  lmStatusOnnxReady: 'ONNX Ready (Wave 3 Local Runtime)',
+  lmStatusOnnxReady: 'ONNX In-Place Ready (0-Byte Reuse)',
   lmBtnUseModel: 'Set as Current',
   lmBtnCurrent: 'Current',
   lmBtnReuseLocal: 'Reuse Local Copy',
   lmBadgeLocalExists: 'Already on machine (0 download)',
-  lmBtnWave3Reserved: 'Wave 3 Download (Reserved)',
+  lmBadgeManaged: 'Self-Managed',
+  lmRuntimeTitle: 'Local ONNX Web Worker Runtime',
+  lmRuntimeYoloReused: 'Reusing YOLO Runtime (0-Byte Redundancy)',
+  lmRuntimeManagedReady: 'ThoughtDAG Managed Runtime Ready',
+  lmRuntimeNotInstalled: 'Not installed (on-demand download; excluded from main.js)',
+  lmRuntimeInstalling: 'Installing ONNX runtime...',
+  lmRuntimeInstallBtn: 'Install Runtime',
+  lmRuntimeCancelBtn: 'Cancel Install',
+  lmRuntimeUninstallBtn: 'Uninstall Runtime',
+  lmRuntimeWebGpuYes: 'WebGPU f16 Ready',
+  lmRuntimeWebGpuNo: 'CPU / WASM Mode',
+  lmRuntimeInstallOk: 'Local ONNX runtime installed and ready.',
+  lmRuntimeUninstallOk: 'ThoughtDAG managed ONNX runtime uninstalled.',
+  lmRuntimeErrNotice: 'ONNX runtime operation failed:',
+  lmDownloadTargetLabel: 'Download destination',
+  lmDownloadTargetManaged: 'ThoughtDAG Managed Directory',
+  lmDownloadTargetShared: 'Shared Model Root Directory',
+  lmDownloadSharedDirLabel: 'Target shared root',
+  lmDownloadSharedNone: 'Add a shared model root directory below before selecting shared target.',
+  lmBtnDownload: 'Download',
+  lmBtnDownloading: 'Downloading',
+  lmBtnCancelDownload: 'Cancel',
+  lmBtnDeleteModel: 'Delete',
+  lmDownloadDoneNotice: 'Downloaded embedding model:',
+  lmDownloadCancelledNotice: 'Download cancelled and temporary files cleaned.',
+  lmDownloadErrNotice: 'Model download failed:',
+  lmDeleteDoneNotice: 'Removed ThoughtDAG-managed model:',
   lmDimUnknown: 'Auto dim',
   lmSizeUnknown: 'Size n/a',
   lmSelectedNotice: 'Selected local embedding model:',
@@ -425,6 +455,7 @@ const ZH_LABELS: Record<keyof typeof EN_LABELS, string> = {
   lmPartCTitle: 'C. 本机其他格式模型缓存（暂不直接互通）',
   lmPartCEmpty: '未发现其他格式的本地模型缓存。',
   lmSourceYolo: '来自 YOLO',
+  lmSourceThoughtdag: 'ThoughtDAG 自管',
   lmSourceHf: '来自 HuggingFace 缓存',
   lmSourceMs: '来自 ModelScope',
   lmSourceOllama: '来自 Ollama',
@@ -435,12 +466,38 @@ const ZH_LABELS: Record<keyof typeof EN_LABELS, string> = {
   lmSourceShared: '来自共享目录',
   lmStatusOnline: '服务在线',
   lmStatusOffline: '离线（启动服务后即可调用）',
-  lmStatusOnnxReady: 'ONNX 原地就绪（预留 Wave 3）',
+  lmStatusOnnxReady: 'ONNX 原地就绪（0 字节复用）',
   lmBtnUseModel: '设为当前',
   lmBtnCurrent: '当前使用中',
   lmBtnReuseLocal: '一键复用本机副本',
   lmBadgeLocalExists: '本机已存在（0 重复下载）',
-  lmBtnWave3Reserved: '按需下载（Wave 3 接入）',
+  lmBadgeManaged: '自管可删',
+  lmRuntimeTitle: '本地 ONNX Web Worker 运行时',
+  lmRuntimeYoloReused: '已复用 YOLO 运行时（0 冗余安装）',
+  lmRuntimeManagedReady: 'ThoughtDAG 自管运行时就绪',
+  lmRuntimeNotInstalled: '尚未安装（按需下载外挂目录，绝不打入 main.js）',
+  lmRuntimeInstalling: '正在安装 ONNX 运行时…',
+  lmRuntimeInstallBtn: '一键安装运行时',
+  lmRuntimeCancelBtn: '取消安装',
+  lmRuntimeUninstallBtn: '卸载自管运行时',
+  lmRuntimeWebGpuYes: 'WebGPU f16 就绪',
+  lmRuntimeWebGpuNo: 'CPU / WASM 模式',
+  lmRuntimeInstallOk: '本地 ONNX 运行时已安装就绪。',
+  lmRuntimeUninstallOk: '已卸载 ThoughtDAG 自管 ONNX 运行时。',
+  lmRuntimeErrNotice: 'ONNX 运行时操作失败：',
+  lmDownloadTargetLabel: '模型落盘位置',
+  lmDownloadTargetManaged: 'ThoughtDAG 插件自管目录',
+  lmDownloadTargetShared: '共享模型根目录（供其他工具复用）',
+  lmDownloadSharedDirLabel: '选择目标共享根目录',
+  lmDownloadSharedNone: '请先在下方添加共享模型根目录后再选择共享落盘。',
+  lmBtnDownload: '按需下载',
+  lmBtnDownloading: '下载中',
+  lmBtnCancelDownload: '取消下载',
+  lmBtnDeleteModel: '删除',
+  lmDownloadDoneNotice: '精选模型下载完成：',
+  lmDownloadCancelledNotice: '已取消下载并清理临时文件。',
+  lmDownloadErrNotice: '模型下载失败：',
+  lmDeleteDoneNotice: '已删除 ThoughtDAG 自管模型：',
   lmDimUnknown: '未知维度',
   lmSizeUnknown: '未知体积',
   lmSelectedNotice: '已切换本地嵌入模型：',
@@ -569,6 +626,8 @@ function sourceBadgeLabel(source: LocalModelSource, L: Record<keyof typeof EN_LA
   switch (source) {
     case 'yolo':
       return L.lmSourceYolo;
+    case 'thoughtdag':
+      return L.lmSourceThoughtdag;
     case 'huggingface':
       return L.lmSourceHf;
     case 'modelscope':
@@ -608,6 +667,10 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
   private revealedKeys = new Set<string>();
   private searchTestResults: Record<string, { ok: boolean; msg: string; testing?: boolean }> = {};
   private draggingEngineId: WebSearchEngineId | null = null;
+  private runtimeStatus: OnnxRuntimeStatus | null = null;
+  private runtimeBusy = false;
+  private activeDownloadCatalogId: string | null = null;
+  private activeDownloadProgress: ModelDownloadProgress | null = null;
 
   constructor(app: App, plugin: SettingsHostPlugin) {
     // @ts-expect-error PluginSettingTab expects full Plugin at runtime; interface keeps test coupling slim.
@@ -639,8 +702,12 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         if (!containerEl.isConnected) return;
         this.hydrateKnowledgeWorkbench(status, workbenchRefs, lang, L);
       });
-      void km.getLocalModels({ rescan: false }).then((snap) => {
+      void Promise.all([
+        km.getLocalModels({ rescan: false }),
+        km.getOnnxRuntimeStatus().catch(() => null),
+      ]).then(([snap, rtStatus]) => {
         if (!containerEl.isConnected) return;
+        if (rtStatus) this.runtimeStatus = rtStatus;
         this.renderLocalModelsPanel(workbenchRefs.localModelsEl, snap, lang, L);
       });
     }
@@ -1100,9 +1167,90 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       if (!km) return;
       rescanBtn.disabled = true;
       rescanBtn.setText(L.lmScanning);
-      const refreshed = await km.scanLocalModels();
+      const [refreshed, rtStatus] = await Promise.all([
+        km.scanLocalModels(),
+        km.getOnnxRuntimeStatus().catch(() => null),
+      ]);
+      if (rtStatus) this.runtimeStatus = rtStatus;
       this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
     });
+
+    // Local ONNX Web Worker Runtime Status Bar
+    const rt = this.runtimeStatus;
+    const rtBar = hostEl.createDiv({ cls: 'thoughtdag-runtime-bar' });
+    rtBar.dataset.tdagSetting = 'onnx-runtime-bar';
+    const rtLeft = rtBar.createDiv({ cls: 'thoughtdag-runtime-meta' });
+    const rtHead = rtLeft.createDiv({ cls: 'thoughtdag-kb-badges' });
+    rtHead.createSpan({ cls: 'thoughtdag-kb-title', text: L.lmRuntimeTitle });
+    if (rt?.ready) {
+      rtHead.createSpan({
+        cls: 'thoughtdag-badge thoughtdag-badge-ready',
+        text: rt.source === 'yolo-reused' ? L.lmRuntimeYoloReused : L.lmRuntimeManagedReady,
+      });
+    } else if (rt?.installing || this.runtimeBusy) {
+      rtHead.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-indexing', text: L.lmRuntimeInstalling });
+    } else {
+      rtHead.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-stale', text: L.lmRuntimeNotInstalled });
+    }
+    rtHead.createSpan({
+      cls: `thoughtdag-badge ${rt?.webgpuSupported && rt?.shaderF16 ? 'thoughtdag-badge-ready' : ''}`,
+      text: rt?.webgpuSupported && rt?.shaderF16 ? L.lmRuntimeWebGpuYes : L.lmRuntimeWebGpuNo,
+    });
+    if (rt?.runtimeDir) {
+      rtLeft.createDiv({ cls: 'thoughtdag-kb-scope', text: rt.runtimeDir });
+    }
+
+    const rtActions = rtBar.createDiv({ cls: 'thoughtdag-kb-actions' });
+    if (rt?.installing || this.runtimeBusy) {
+      const cancelRtBtn = rtActions.createEl('button', {
+        cls: 'thoughtdag-btn-sm',
+        text: L.lmRuntimeCancelBtn,
+        attr: { type: 'button', 'data-tdag-runtime-action': 'cancel' },
+      });
+      cancelRtBtn.addEventListener('click', () => {
+        km?.cancelOnnxRuntimeInstall();
+      });
+    } else if (!rt?.ready) {
+      const installRtBtn = rtActions.createEl('button', {
+        cls: 'mod-cta thoughtdag-btn-sm',
+        text: L.lmRuntimeInstallBtn,
+        attr: { type: 'button', 'data-tdag-runtime-action': 'install' },
+      });
+      installRtBtn.addEventListener('click', async () => {
+        if (!km) return;
+        this.runtimeBusy = true;
+        this.renderLocalModelsPanel(hostEl, snap, lang, L);
+        try {
+          this.runtimeStatus = await km.installOnnxRuntime();
+          new Notice(L.lmRuntimeInstallOk);
+        } catch (err) {
+          new Notice(`${L.lmRuntimeErrNotice} ${err instanceof Error ? err.message : String(err)}`, 6000);
+          this.runtimeStatus = await km.getOnnxRuntimeStatus().catch(() => null);
+        } finally {
+          this.runtimeBusy = false;
+          const refreshed = await km.getLocalModels({ rescan: false });
+          this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
+        }
+      });
+    } else if (rt.canUninstall) {
+      const uninstallRtBtn = rtActions.createEl('button', {
+        cls: 'thoughtdag-btn-sm thoughtdag-btn-danger',
+        text: L.lmRuntimeUninstallBtn,
+        attr: { type: 'button', 'data-tdag-runtime-action': 'uninstall' },
+      });
+      uninstallRtBtn.addEventListener('click', async () => {
+        if (!km) return;
+        try {
+          const res = await km.uninstallOnnxRuntime();
+          this.runtimeStatus = res.status;
+          new Notice(L.lmRuntimeUninstallOk);
+        } catch (err) {
+          new Notice(`${L.lmRuntimeErrNotice} ${err instanceof Error ? err.message : String(err)}`, 6000);
+        }
+        const refreshed = await km.getLocalModels({ rescan: false });
+        this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
+      });
+    }
 
     const selectAndRefresh = async (modelId: string) => {
       if (!km) return;
@@ -1114,6 +1262,20 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       this.display();
     };
 
+    const deleteManagedAndRefresh = async (target: { modelId?: string; localDir?: string; name?: string }) => {
+      if (!km) return;
+      try {
+        const res = await km.deleteDownloadedModel({ modelId: target.modelId, localDir: target.localDir });
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(`${L.lmDeleteDoneNotice} ${target.name || res.catalogId}`, 5000);
+        this.renderLocalModelsPanel(hostEl, res.snapshot, lang, L);
+      } catch (err) {
+        new Notice(`${L.lmDownloadErrNotice} ${err instanceof Error ? err.message : String(err)}`, 6000);
+      }
+    };
+
     // Partition A: Discovered locally (direct reuse, 0 download)
     hostEl.createEl('h5', { cls: 'thoughtdag-model-part-title', text: L.lmPartATitle });
     if (snap.reusable.length === 0) {
@@ -1121,7 +1283,14 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     } else {
       const gridA = hostEl.createDiv({ cls: 'thoughtdag-model-grid' });
       for (const m of snap.reusable) {
-        this.renderDiscoveredReusableCard(gridA, m, snap.selectedModelId === m.id, selectAndRefresh, L);
+        this.renderDiscoveredReusableCard(
+          gridA,
+          m,
+          snap.selectedModelId === m.id,
+          selectAndRefresh,
+          deleteManagedAndRefresh,
+          L,
+        );
       }
     }
 
@@ -1149,6 +1318,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     new Setting(prefsBar)
       .setName(L.lmMirrorLabel)
       .addDropdown((dd) => {
+        dd.selectEl.setAttr('data-tdag-mirror-select', '1');
         dd.addOption('huggingface', L.lmMirrorHf);
         dd.addOption('hf-mirror', L.lmMirrorCn);
         dd.addOption('custom', L.lmMirrorCustom);
@@ -1165,15 +1335,66 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
 
     if (snap.downloadSource === 'custom') {
       new Setting(prefsBar).setName(L.lmMirrorCustom).addText((t) => {
+        t.inputEl.setAttr('data-tdag-custom-mirror-input', '1');
         t.setPlaceholder(L.lmMirrorCustomPlaceholder)
           .setValue(snap.customDownloadUrl)
           .onChange(async (val) => {
             if (!km) return;
-            await km.updateLocalModelPreferences({ customDownloadUrl: val.trim() });
+            const trimmed = val.trim();
+            snap.customDownloadUrl = trimmed;
+            await km.updateLocalModelPreferences({ customDownloadUrl: trimmed });
             this.plugin.settings.knowledge = km.getSettings();
             await this.plugin.saveSettings();
           });
       });
+    }
+
+    new Setting(prefsBar)
+      .setName(L.lmDownloadTargetLabel)
+      .addDropdown((dd) => {
+        dd.addOption('managed', L.lmDownloadTargetManaged);
+        dd.addOption('shared-root', L.lmDownloadTargetShared);
+        dd.setValue(snap.downloadTarget);
+        dd.onChange(async (val) => {
+          if (!km) return;
+          const nextTarget: LocalModelDownloadTarget = val === 'shared-root' ? 'shared-root' : 'managed';
+          const preferred =
+            nextTarget === 'shared-root' && !snap.preferredSharedDownloadDir && snap.sharedModelDirs.length > 0
+              ? snap.sharedModelDirs[0]
+              : snap.preferredSharedDownloadDir;
+          const nextSnap = await km.updateLocalModelPreferences({
+            downloadTarget: nextTarget,
+            preferredSharedDownloadDir: preferred,
+          });
+          this.plugin.settings.knowledge = km.getSettings();
+          await this.plugin.saveSettings();
+          this.renderLocalModelsPanel(hostEl, nextSnap, lang, L);
+        });
+      });
+
+    if (snap.downloadTarget === 'shared-root') {
+      if (snap.sharedModelDirs.length === 0) {
+        prefsBar.createDiv({ cls: 'thoughtdag-inline-warn', text: L.lmDownloadSharedNone });
+      } else {
+        new Setting(prefsBar)
+          .setName(L.lmDownloadSharedDirLabel)
+          .addDropdown((dd) => {
+            for (const dir of snap.sharedModelDirs) {
+              dd.addOption(dir, dir);
+            }
+            const activeDir = snap.sharedModelDirs.includes(snap.preferredSharedDownloadDir)
+              ? snap.preferredSharedDownloadDir
+              : snap.sharedModelDirs[0];
+            dd.setValue(activeDir);
+            dd.onChange(async (val) => {
+              if (!km) return;
+              const nextSnap = await km.updateLocalModelPreferences({ preferredSharedDownloadDir: val });
+              this.plugin.settings.knowledge = km.getSettings();
+              await this.plugin.saveSettings();
+              this.renderLocalModelsPanel(hostEl, nextSnap, lang, L);
+            });
+          });
+      }
     }
 
     // Shared model root directories
@@ -1221,9 +1442,73 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       }
     }
 
+    const startCuratedDownload = async (catalogId: string) => {
+      if (!km || this.activeDownloadCatalogId) return;
+      this.activeDownloadCatalogId = catalogId;
+      this.activeDownloadProgress = null;
+      this.renderLocalModelsPanel(hostEl, snap, lang, L);
+      try {
+        const latestLm = km.getSettings().localModels;
+        const res = await km.downloadCuratedModel({
+          catalogId,
+          device: latestLm.device,
+          downloadSource: latestLm.downloadSource,
+          customDownloadUrl: latestLm.customDownloadUrl,
+          targetMode: latestLm.downloadTarget,
+          sharedRootDir: latestLm.preferredSharedDownloadDir,
+          onProgress: (p) => {
+            this.activeDownloadProgress = p;
+            const progEl = hostEl.querySelector(`[data-tdag-dl-progress="${catalogId}"]`);
+            if (progEl) {
+              const labelEl = progEl.querySelector('.thoughtdag-progress-label');
+              const fillEl = progEl.querySelector('.thoughtdag-progress-fill') as HTMLElement | null;
+              if (labelEl) {
+                labelEl.textContent = `${L.lmBtnDownloading} ${p.percent}% · ${p.currentFile || ''}`;
+              }
+              if (fillEl) {
+                fillEl.style.width = `${Math.max(4, Math.min(100, p.percent))}%`;
+              }
+            }
+          },
+        });
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(`${L.lmDownloadDoneNotice} ${res.downloaded.name}`, 5000);
+        this.activeDownloadCatalogId = null;
+        this.activeDownloadProgress = null;
+        this.renderLocalModelsPanel(hostEl, res.snapshot, lang, L);
+      } catch (err) {
+        const wasCancelled =
+          err instanceof Error && (err.message.toLowerCase().includes('abort') || err.message.toLowerCase().includes('cancel'));
+        new Notice(
+          wasCancelled
+            ? L.lmDownloadCancelledNotice
+            : `${L.lmDownloadErrNotice} ${err instanceof Error ? err.message : String(err)}`,
+          6000,
+        );
+        this.activeDownloadCatalogId = null;
+        this.activeDownloadProgress = null;
+        const refreshed = await km.scanLocalModels({ probeServices: false });
+        this.renderLocalModelsPanel(hostEl, refreshed, lang, L);
+      }
+    };
+
     const gridB = hostEl.createDiv({ cls: 'thoughtdag-model-grid' });
     for (const item of snap.catalog) {
-      this.renderCuratedModelCard(gridB, item, snap.device, selectAndRefresh, lang, L);
+      this.renderCuratedModelCard(
+        gridB,
+        item,
+        snap,
+        selectAndRefresh,
+        startCuratedDownload,
+        () => {
+          km?.cancelModelDownload(item.id);
+        },
+        deleteManagedAndRefresh,
+        lang,
+        L,
+      );
     }
 
     // Partition C (Collapsible): Other format caches
@@ -1257,6 +1542,7 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     model: DiscoveredLocalModel,
     isSelected: boolean,
     onSelect: (modelId: string) => Promise<void>,
+    onDeleteManaged: (target: { modelId?: string; localDir?: string; name?: string }) => Promise<void>,
     L: Record<keyof typeof EN_LABELS, string>,
   ): void {
     const card = gridEl.createDiv({ cls: `thoughtdag-model-card ${isSelected ? 'is-active' : ''}` });
@@ -1267,6 +1553,9 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     const badges = top.createDiv({ cls: 'thoughtdag-kb-badges' });
     badges.createSpan({ cls: 'thoughtdag-badge thoughtdag-source-badge', text: sourceBadgeLabel(model.source, L) });
     badges.createSpan({ cls: 'thoughtdag-badge', text: model.formatLabel });
+    if (model.managedByThoughtdag) {
+      badges.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-ready', text: L.lmBadgeManaged });
+    }
 
     const dimText = model.dimension ? `${model.dimension}d` : L.lmDimUnknown;
     const sizeText = formatBytesHuman(model.sizeBytes, L.lmSizeUnknown);
@@ -1293,16 +1582,31 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     btn.addEventListener('click', () => {
       void onSelect(model.id);
     });
+
+    if (model.managedByThoughtdag) {
+      const delBtn = actions.createEl('button', {
+        cls: 'thoughtdag-btn-sm thoughtdag-btn-danger',
+        text: L.lmBtnDeleteModel,
+        attr: { type: 'button', 'data-tdag-delete-model': model.id },
+      });
+      delBtn.addEventListener('click', () => {
+        void onDeleteManaged({ modelId: model.id, localDir: model.localDir, name: model.name });
+      });
+    }
   }
 
   private renderCuratedModelCard(
     gridEl: HTMLElement,
     item: CuratedEmbeddingModel,
-    device: LocalModelDevice,
+    snap: LocalModelsSnapshot,
     onSelectLocal: (modelId: string) => Promise<void>,
+    onDownload: (catalogId: string) => Promise<void>,
+    onCancelDownload: () => void,
+    onDeleteManaged: (target: { modelId?: string; localDir?: string; name?: string }) => Promise<void>,
     lang: Lang,
     L: Record<keyof typeof EN_LABELS, string>,
   ): void {
+    const device = snap.device;
     const card = gridEl.createDiv({ cls: 'thoughtdag-model-card' });
     card.dataset.tdagCuratedModel = item.id;
 
@@ -1323,23 +1627,66 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       text: `${item.id} · ${lang === 'zh' ? item.languagesZh : item.languages}`,
     });
 
+    const isDownloadingThis = this.activeDownloadCatalogId === item.id;
+    if (isDownloadingThis) {
+      const progWrap = card.createDiv({ cls: 'thoughtdag-progress-wrap' });
+      progWrap.dataset.tdagDlProgress = item.id;
+      const pct = this.activeDownloadProgress?.percent ?? 5;
+      progWrap.createDiv({
+        cls: 'thoughtdag-progress-label thoughtdag-kb-muted',
+        text: `${L.lmBtnDownloading} ${pct}% · ${this.activeDownloadProgress?.currentFile ?? ''}`,
+      });
+      const bar = progWrap.createDiv({ cls: 'thoughtdag-progress-bar' });
+      const fill = bar.createDiv({ cls: 'thoughtdag-progress-fill' });
+      fill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+    }
+
     const actions = card.createDiv({ cls: 'thoughtdag-kb-actions' });
+    if (isDownloadingThis) {
+      const cancelBtn = actions.createEl('button', {
+        cls: 'thoughtdag-btn-sm',
+        text: L.lmBtnCancelDownload,
+        attr: { type: 'button', 'data-tdag-cancel-download': item.id },
+      });
+      cancelBtn.addEventListener('click', () => {
+        onCancelDownload();
+      });
+      return;
+    }
+
     if (item.discoveredLocally && item.matchedLocalModelIds.length > 0) {
+      const matchedId = item.matchedLocalModelIds[0];
+      const matchedModel = snap.reusable.find((r) => r.id === matchedId);
+      const isSelected = item.matchedLocalModelIds.includes(snap.selectedModelId);
       const reuseBtn = actions.createEl('button', {
-        cls: 'mod-cta thoughtdag-btn-sm',
-        text: L.lmBtnReuseLocal,
-        attr: { type: 'button' },
+        cls: `${isSelected ? '' : 'mod-cta'} thoughtdag-btn-sm`,
+        text: isSelected ? L.lmBtnCurrent : L.lmBtnReuseLocal,
+        attr: { type: 'button', 'data-tdag-curated-use': item.id },
       });
+      reuseBtn.disabled = isSelected;
       reuseBtn.addEventListener('click', () => {
-        void onSelectLocal(item.matchedLocalModelIds[0]);
+        void onSelectLocal(matchedId);
       });
+      if (matchedModel?.managedByThoughtdag) {
+        const delBtn = actions.createEl('button', {
+          cls: 'thoughtdag-btn-sm thoughtdag-btn-danger',
+          text: L.lmBtnDeleteModel,
+          attr: { type: 'button', 'data-tdag-delete-model': matchedModel.id },
+        });
+        delBtn.addEventListener('click', () => {
+          void onDeleteManaged({ modelId: matchedModel.id, localDir: matchedModel.localDir, name: item.name });
+        });
+      }
     } else {
       const dlBtn = actions.createEl('button', {
-        cls: 'thoughtdag-btn-sm',
-        text: L.lmBtnWave3Reserved,
-        attr: { type: 'button', disabled: 'true' },
+        cls: 'mod-cta thoughtdag-btn-sm',
+        text: L.lmBtnDownload,
+        attr: { type: 'button', 'data-tdag-download-model': item.id },
       });
-      dlBtn.disabled = true;
+      dlBtn.disabled = Boolean(this.activeDownloadCatalogId);
+      dlBtn.addEventListener('click', () => {
+        void onDownload(item.id);
+      });
     }
   }
 

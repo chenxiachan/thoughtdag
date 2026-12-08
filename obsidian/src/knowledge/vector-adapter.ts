@@ -8,6 +8,7 @@ import { classifyNoteWithContent, isPathIgnoredByPolicy } from './policy-filter'
 import {
   DEFAULT_POLICY_CONFIG,
   type EmbeddingConfig,
+  type EmbeddingEnginePort,
   type RawSearchCandidate,
   type RetrievalAdapter,
   type VaultHostPort,
@@ -521,6 +522,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
   private getPolicy: () => VaultPolicyConfig;
   private isPdfEnabled: () => boolean;
   private pdfExtractor?: PdfTextExtractor;
+  private getEngine?: () => EmbeddingEnginePort | null;
   private retryBaseDelayMs: number;
   private store: VectorStorePort;
   private chunksById = new Map<string, StoredVectorChunk>();
@@ -535,6 +537,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       retryBaseDelayMs?: number;
       isPdfEnabled?: () => boolean;
       pdfExtractor?: PdfTextExtractor;
+      getEngine?: () => EmbeddingEnginePort | null;
     },
   ) {
     this.host = host;
@@ -542,11 +545,54 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     this.getPolicy = getPolicy;
     this.isPdfEnabled = opts?.isPdfEnabled ?? (() => false);
     this.pdfExtractor = opts?.pdfExtractor;
+    this.getEngine = opts?.getEngine;
     this.retryBaseDelayMs = opts?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_MS;
     this.store =
       typeof indexedDB !== 'undefined'
         ? new IndexedDbVectorStore(host.getVaultId())
         : new MemoryVectorStore();
+  }
+
+  private resolveVectorProvider():
+    | { mode: 'engine'; modelKey: string; engine: EmbeddingEnginePort; chunkSize: number; chunkOverlap: number }
+    | { mode: 'http'; modelKey: string; cfg: EmbeddingConfig; chunkSize: number; chunkOverlap: number }
+    | null {
+    const cfg = this.getConfig();
+    const engine = this.getEngine?.() ?? null;
+    if (engine) {
+      return {
+        mode: 'engine',
+        modelKey: engine.id,
+        engine,
+        chunkSize: cfg.chunkSize,
+        chunkOverlap: cfg.chunkOverlap,
+      };
+    }
+    if (cfg.enabled && cfg.baseURL && cfg.model) {
+      return {
+        mode: 'http',
+        modelKey: cfg.model,
+        cfg,
+        chunkSize: cfg.chunkSize,
+        chunkOverlap: cfg.chunkOverlap,
+      };
+    }
+    return null;
+  }
+
+  private async embedTexts(
+    provider: NonNullable<ReturnType<BuiltInVectorAdapter['resolveVectorProvider']>>,
+    inputs: string[],
+    signal?: AbortSignal,
+  ): Promise<Float32Array[]> {
+    if (provider.mode === 'engine') {
+      const vecs = await provider.engine.embed(inputs, { signal });
+      return vecs.map((v) => l2Normalize(v));
+    }
+    return fetchEmbeddingsBatch(provider.cfg, inputs, {
+      signal,
+      retryBaseDelayMs: this.retryBaseDelayMs,
+    });
   }
 
   getChunkCount(): number {
@@ -557,7 +603,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     for (const c of this.chunksById.values()) {
       if (c.vector.length > 0) return c.vector.length;
     }
-    return 0;
+    return this.getEngine?.()?.getDimension() ?? 0;
   }
 
   getStats(pathFilter?: (p: string) => boolean): {
@@ -617,15 +663,15 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
   }
 
   async sync(full = false, opts?: { signal?: AbortSignal; concurrency?: number }): Promise<void> {
-    const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return;
+    const provider = this.resolveVectorProvider();
+    if (!provider) return;
     if (full) {
       await this.store.clearAll();
       this.chunksById.clear();
       this.quantized = [];
-      this.loadedModel = cfg.model;
+      this.loadedModel = provider.modelKey;
     } else {
-      await this.ensureLoaded(cfg.model);
+      await this.ensureLoaded(provider.modelKey);
     }
 
     const existingByPath = new Map<string, StoredVectorChunk[]>();
@@ -684,7 +730,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       if (cls.ignored || cls.sourceTier === 'ignore') continue;
 
       livePaths.add(normPath);
-      const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
+      const split = splitMarkdownChunks(raw, provider.chunkSize, provider.chunkOverlap);
       if (split.length === 0) continue;
       tasks.push({ normPath, basename: meta.basename, mtime: meta.mtime, split, prev });
     }
@@ -722,7 +768,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
         });
         if (!extracted.ok || extracted.pages.length === 0) continue;
         livePaths.add(normPath);
-        const split = splitPdfPageChunks(extracted.pages, cfg.chunkSize, cfg.chunkOverlap);
+        const split = splitPdfPageChunks(extracted.pages, provider.chunkSize, provider.chunkOverlap);
         if (split.length === 0) continue;
         tasks.push({ normPath, basename: meta.basename, mtime: meta.mtime, split, prev });
       }
@@ -735,7 +781,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       }
     }
 
-    const concurrency = Math.max(1, Math.min(24, Math.round(opts?.concurrency ?? 10)));
+    const concurrency = provider.mode === 'engine' ? 1 : Math.max(1, Math.min(24, Math.round(opts?.concurrency ?? 10)));
     let nextIdx = 0;
     let workerError: unknown = null;
     const workerCount = Math.min(concurrency, tasks.length);
@@ -747,15 +793,15 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
           if (idx >= tasks.length) break;
           const task = tasks[idx];
           try {
-            const vectors = await fetchEmbeddingsBatch(
-              cfg,
+            const vectors = await this.embedTexts(
+              provider,
               task.split.map((s) => `${task.basename}\n${s.text}`),
-              { signal: opts?.signal, retryBaseDelayMs: this.retryBaseDelayMs },
+              opts?.signal,
             );
             const nextChunks: StoredVectorChunk[] = task.split.map((s, chunkIdx) => ({
-              id: `${cfg.model}::${task.normPath}#${s.chunkIndex}`,
+              id: `${provider.modelKey}::${task.normPath}#${s.chunkIndex}`,
               path: task.normPath,
-              model: cfg.model,
+              model: provider.modelKey,
               mtime: task.mtime,
               chunkIndex: s.chunkIndex,
               startLine: s.startLine,
@@ -765,7 +811,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
               snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
               vector: vectors[chunkIdx] ?? new Float32Array(0),
             }));
-            await this.store.replaceForPath(task.normPath, cfg.model, nextChunks);
+            await this.store.replaceForPath(task.normPath, provider.modelKey, nextChunks);
             for (const old of task.prev ?? []) this.chunksById.delete(old.id);
             for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
           } catch (err) {
@@ -777,16 +823,16 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       await Promise.all(workers);
     }
 
-    this.loadedModel = cfg.model;
+    this.loadedModel = provider.modelKey;
     this.rebuildQuantized();
     if (workerError) throw workerError;
     if (opts?.signal?.aborted) throw new Error('Embedding sync aborted');
   }
 
   async upsertPath(relPath: string): Promise<void> {
-    const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return;
-    await this.ensureLoaded(cfg.model);
+    const provider = this.resolveVectorProvider();
+    if (!provider) return;
+    await this.ensureLoaded(provider.modelKey);
     let normPath: string;
     try {
       normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), relPath);
@@ -834,7 +880,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       if (!extracted.ok || extracted.pages.length === 0) return;
       basename = meta.basename;
       mtime = meta.mtime;
-      split = splitPdfPageChunks(extracted.pages, cfg.chunkSize, cfg.chunkOverlap);
+      split = splitPdfPageChunks(extracted.pages, provider.chunkSize, provider.chunkOverlap);
     } else {
       const meta = this.host.getMarkdownMeta(normPath);
       if (!meta) {
@@ -854,18 +900,17 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       }
       basename = meta.basename;
       mtime = meta.mtime;
-      split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
+      split = splitMarkdownChunks(raw, provider.chunkSize, provider.chunkOverlap);
     }
     if (split.length === 0) return;
-    const vectors = await fetchEmbeddingsBatch(
-      cfg,
+    const vectors = await this.embedTexts(
+      provider,
       split.map((s) => `${basename}\n${s.text}`),
-      { retryBaseDelayMs: this.retryBaseDelayMs },
     );
     const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
-      id: `${cfg.model}::${normPath}#${s.chunkIndex}`,
+      id: `${provider.modelKey}::${normPath}#${s.chunkIndex}`,
       path: normPath,
-      model: cfg.model,
+      model: provider.modelKey,
       mtime,
       chunkIndex: s.chunkIndex,
       startLine: s.startLine,
@@ -875,7 +920,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
       vector: vectors[idx] ?? new Float32Array(0),
     }));
-    await this.store.replaceForPath(normPath, cfg.model, nextChunks);
+    await this.store.replaceForPath(normPath, provider.modelKey, nextChunks);
     for (const [id, c] of [...this.chunksById.entries()]) {
       if (c.path === normPath) this.chunksById.delete(id);
     }
@@ -938,22 +983,20 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
   }
 
   async search(opts: { query: string; limit: number; minSimilarity?: number }): Promise<RawSearchCandidate[]> {
-    const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return [];
-    await this.ensureLoaded(cfg.model);
+    const provider = this.resolveVectorProvider();
+    if (!provider) return [];
+    await this.ensureLoaded(provider.modelKey);
     if (this.chunksById.size === 0 || !opts.query.trim()) return [];
-    const [qVec] = await fetchEmbeddingsBatch(cfg, [opts.query.trim()], {
-      retryBaseDelayMs: this.retryBaseDelayMs,
-    });
+    const [qVec] = await this.embedTexts(provider, [opts.query.trim()]);
     if (!qVec) return [];
     const minSim = typeof opts.minSimilarity === 'number' && Number.isFinite(opts.minSimilarity) ? opts.minSimilarity : 0;
     return this.scoreVector(qVec, Math.max(1, opts.limit || 12), undefined, minSim);
   }
 
   async findSimilar(opts: { path: string; limit: number; minSimilarity?: number }): Promise<RawSearchCandidate[]> {
-    const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.baseURL || !cfg.model) return [];
-    await this.ensureLoaded(cfg.model);
+    const provider = this.resolveVectorProvider();
+    if (!provider) return [];
+    await this.ensureLoaded(provider.modelKey);
     const docChunks = [...this.chunksById.values()].filter((c) => c.path === opts.path && c.vector.length > 0);
     if (docChunks.length === 0) return [];
     const dim = docChunks[0].vector.length;

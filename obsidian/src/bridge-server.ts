@@ -20,7 +20,19 @@ import {
   type SanitizedProvider,
 } from './providers';
 import type { VaultKnowledgeModule } from './knowledge/module';
-import type { KnowledgeBaseConfig, KnowledgeBaseSourceMode, KnowledgeSettings, NeighborsRequest, SaveNoteRequest, SearchRequest, TierPreset } from './knowledge/types';
+import type {
+  KnowledgeBaseConfig,
+  KnowledgeBaseSourceMode,
+  KnowledgeSettings,
+  LocalModelDevice,
+  LocalModelDownloadSource,
+  LocalModelDownloadTarget,
+  NeighborsRequest,
+  SaveNoteRequest,
+  SearchRequest,
+  TierPreset,
+} from './knowledge/types';
+import type { RuntimeManifestInput } from './knowledge/onnx-runtime-manager';
 import type { WebSearchRouter } from './search/router';
 import { WEB_SEARCH_ENGINE_IDS, type AcademicSearchRequest, type AgentReachRequest, type WebSearchEngineId, type WebSearchRequest } from './search/types';
 
@@ -401,6 +413,108 @@ export async function startBridgeServer(opts: {
             const line = typeof body.line === 'number' ? body.line : undefined;
             const page = typeof body.page === 'number' ? body.page : undefined;
             const result = await km.openNote(String(body.path ?? ''), line, page);
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'GET' && pathname === '/api/vault/local-models/runtime') {
+            const runtime = await km.getOnnxRuntimeStatus();
+            sendJson(
+              res,
+              200,
+              {
+                ...runtime,
+                download: km.getModelDownloadStatus(),
+                managedModels: km.listManagedDownloadedModels(),
+              },
+              safeOrigin,
+            );
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/local-models/runtime/install') {
+            const body = await readJsonBody(req);
+            if (body.action === 'cancel') {
+              sendJson(res, 200, km.cancelOnnxRuntimeInstall(), safeOrigin);
+              return;
+            }
+            if (body.action === 'uninstall') {
+              const out = await km.uninstallOnnxRuntime();
+              sendJson(res, 200, out, safeOrigin);
+              return;
+            }
+            const baseUrl = typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim() : undefined;
+            const manifest =
+              body.manifest && typeof body.manifest === 'object' && Array.isArray((body.manifest as { files?: unknown }).files)
+                ? (body.manifest as RuntimeManifestInput)
+                : undefined;
+            const result = await km.installOnnxRuntime({
+              baseUrl,
+              manifest,
+              force: Boolean(body.force),
+            });
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/local-models/download') {
+            const body = await readJsonBody(req);
+            const catalogId = typeof body.catalogId === 'string' ? body.catalogId.trim() : '';
+            if (!catalogId) {
+              sendJson(res, 400, { error: 'catalogId is required' }, safeOrigin);
+              return;
+            }
+            const device: LocalModelDevice | undefined =
+              body.device === 'gpu' || body.device === 'cpu' ? body.device : undefined;
+            const downloadSource: LocalModelDownloadSource | undefined =
+              body.downloadSource === 'huggingface' ||
+              body.downloadSource === 'hf-mirror' ||
+              body.downloadSource === 'custom'
+                ? body.downloadSource
+                : undefined;
+            const targetMode: LocalModelDownloadTarget | undefined =
+              body.targetMode === 'shared-root' || body.targetMode === 'managed' ? body.targetMode : undefined;
+            const customDownloadUrl =
+              typeof body.customDownloadUrl === 'string' ? body.customDownloadUrl.trim() : undefined;
+            const sharedRootDir = typeof body.sharedRootDir === 'string' ? body.sharedRootDir.trim() : undefined;
+            const expectedSha256 =
+              body.expectedSha256 && typeof body.expectedSha256 === 'object' && !Array.isArray(body.expectedSha256)
+                ? (body.expectedSha256 as Record<string, string>)
+                : undefined;
+
+            const result = await km.downloadCuratedModel({
+              catalogId,
+              device,
+              downloadSource,
+              customDownloadUrl,
+              targetMode,
+              sharedRootDir,
+              expectedSha256,
+              setAsCurrent: Boolean(body.setAsCurrent),
+            });
+            await opts.onKnowledgePersist?.(km.getSettings());
+            sendJson(res, 200, result, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/local-models/download/cancel') {
+            const body = await readJsonBody(req);
+            const catalogId = typeof body.catalogId === 'string' ? body.catalogId.trim() : undefined;
+            sendJson(res, 200, km.cancelModelDownload(catalogId), safeOrigin);
+            return;
+          }
+          if (req.method === 'DELETE' && pathname === '/api/vault/local-models/downloaded') {
+            const body = await readJsonBody(req);
+            const modelId =
+              typeof body.modelId === 'string'
+                ? body.modelId
+                : (reqUrl.searchParams.get('modelId') ?? undefined);
+            const localDir =
+              typeof body.localDir === 'string'
+                ? body.localDir
+                : (reqUrl.searchParams.get('localDir') ?? undefined);
+            const catalogId =
+              typeof body.catalogId === 'string'
+                ? body.catalogId
+                : (reqUrl.searchParams.get('catalogId') ?? undefined);
+            const result = await km.deleteDownloadedModel({ modelId, localDir, catalogId });
+            await opts.onKnowledgePersist?.(km.getSettings());
             sendJson(res, 200, result, safeOrigin);
             return;
           }

@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { stripFrontmatter, BuiltInLexicalAdapter } from './lexical-adapter';
 import {
   LocalModelRegistry,
@@ -5,6 +7,25 @@ import {
   type LocalModelRegistryOptions,
   type LocalModelsSnapshot,
 } from './local-models';
+import {
+  ModelDownloader,
+  type DownloadModelRequest,
+  type ManagedDownloadedModel,
+  type ModelDownloadProgress,
+  type ModelDownloaderOptions,
+} from './model-downloader';
+import {
+  OnnxRuntimeManager,
+  type OnnxRuntimeManagerOptions,
+  type OnnxRuntimeStatus,
+  type RuntimeManifestInput,
+  type WebGpuCapability,
+} from './onnx-runtime-manager';
+import {
+  OnnxEmbeddingAdapter,
+  type OnnxAdapterDiagnostics,
+  type OnnxWorkerSessionFactory,
+} from './onnx-worker-adapter';
 import {
   assertMarkdownPath,
   assertNoExplicitNonMdExtension,
@@ -168,6 +189,9 @@ export interface LocalModelSelectResult {
   quantization?: string;
   pooling?: string;
   runtimeReadyForWave3?: boolean;
+  runtimeReady?: boolean;
+  runtimeSource?: OnnxRuntimeStatus['source'];
+  activeEngineId?: string;
   guidance: string;
   snapshot: LocalModelsSnapshot;
 }
@@ -181,10 +205,17 @@ export class VaultKnowledgeModule {
   private host: VaultHostPort;
   private settings: KnowledgeSettings;
   private pdfExtractor: PdfTextExtractor;
+  private onnxRuntime: OnnxRuntimeManager;
+  private modelDownloader: ModelDownloader;
   private localModels: LocalModelRegistry;
   private lexical: BuiltInLexicalAdapter;
   private vector: BuiltInVectorAdapter;
   private yolo: YoloPluginAdapter;
+  private activeOnnxEngine: OnnxEmbeddingAdapter | null = null;
+  private activeOnnxEngineKey = '';
+  private onnxSessionFactory?: OnnxWorkerSessionFactory;
+  private onnxIdleTimeoutMs?: number;
+  private probeWebGpuFn?: () => Promise<WebGpuCapability>;
   private onSettingsChanged?: (next: KnowledgeSettings) => void | Promise<void>;
   private lastYoloDetection: YoloDetectionResult = { present: false };
   private lastActiveBackend: ActiveBackend = 'builtin-bm25';
@@ -204,19 +235,56 @@ export class VaultKnowledgeModule {
       vectorRetryBaseDelayMs?: number;
       localModelsOpts?: LocalModelRegistryOptions;
       pdfExtractorOpts?: PdfTextExtractorOptions;
+      pluginRuntimeDir?: string | null;
+      onnxRuntimeOpts?: OnnxRuntimeManagerOptions;
+      modelDownloaderOpts?: ModelDownloaderOptions;
+      onnxSessionFactory?: OnnxWorkerSessionFactory;
+      onnxIdleTimeoutMs?: number;
+      probeWebGpu?: () => Promise<WebGpuCapability>;
     },
   ) {
     this.host = host;
     this.settings = mergeKnowledgeSettings(initialSettings ?? DEFAULT_KNOWLEDGE_SETTINGS);
     this.onSettingsChanged = opts?.onSettingsChanged;
+    this.onnxSessionFactory = opts?.onnxSessionFactory;
+    this.onnxIdleTimeoutMs = opts?.onnxIdleTimeoutMs;
+    this.probeWebGpuFn = opts?.probeWebGpu;
+
+    const cacheDir = host.getPluginCacheDir();
+    const runtimeDir =
+      opts?.pluginRuntimeDir !== undefined
+        ? opts.pluginRuntimeDir
+        : (host.getPluginRuntimeDir?.() ?? (cacheDir ? path.join(path.dirname(cacheDir), 'runtime') : null));
+
     this.pdfExtractor = new PdfTextExtractor({
-      cacheDir: host.getPluginCacheDir(),
+      cacheDir,
       ...opts?.pdfExtractorOpts,
+    });
+    this.onnxRuntime = new OnnxRuntimeManager({
+      pluginRuntimeDir: runtimeDir,
+      vaultBasePath: host.getVaultBasePath(),
+      yoloRuntimeDirOverride: opts?.localModelsOpts?.pathOverrides?.yoloRuntimeDir ?? null,
+      ...(opts?.probeWebGpu ? { probeWebGpu: opts.probeWebGpu } : {}),
+      ...opts?.onnxRuntimeOpts,
+    });
+    this.modelDownloader = new ModelDownloader({
+      pluginRuntimeDir: runtimeDir,
+      getSharedModelDirs: () => this.settings.localModels.sharedModelDirs,
+      getPreferredSharedDownloadDir: () => this.settings.localModels.preferredSharedDownloadDir,
+      ...opts?.modelDownloaderOpts,
     });
     this.localModels = new LocalModelRegistry({
       vaultBasePath: host.getVaultBasePath(),
       initialPreferences: this.settings.localModels,
+      isManagedDir: (d) => this.modelDownloader.isManagedDirectory(d),
       ...opts?.localModelsOpts,
+      pathOverrides: {
+        ...(opts?.localModelsOpts?.pathOverrides ?? {}),
+        thoughtdagModelsDir:
+          opts?.localModelsOpts?.pathOverrides?.thoughtdagModelsDir ??
+          this.modelDownloader.getManagedModelsDir() ??
+          undefined,
+      },
     });
     this.lexical = new BuiltInLexicalAdapter(host, {
       isPdfEnabled: () => this.settings.retrieval.indexPdf,
@@ -231,11 +299,65 @@ export class VaultKnowledgeModule {
         retryBaseDelayMs: opts?.vectorRetryBaseDelayMs,
         isPdfEnabled: () => this.settings.retrieval.indexPdf,
         pdfExtractor: this.pdfExtractor,
+        getEngine: () => this.getActiveOnnxEngine(),
       },
     );
     this.yolo = new YoloPluginAdapter(() => this.host.getYoloPlugin(), {
       getQueryTimeoutMs: () => this.settings.retrieval.yoloQueryTimeoutMs,
     });
+  }
+
+  private resetOnnxEngine(): void {
+    if (this.activeOnnxEngine) {
+      void this.activeOnnxEngine.dispose().catch(() => {});
+      this.activeOnnxEngine = null;
+      this.activeOnnxEngineKey = '';
+    }
+  }
+
+  private getActiveOnnxEngine(): OnnxEmbeddingAdapter | null {
+    const lm = this.settings.localModels;
+    const modelDir = lm.localOnnxModelPath?.trim();
+    const onnxFile = lm.localOnnxFile?.trim();
+    if (!modelDir || !onnxFile) return null;
+
+    const desiredKey = `${lm.selectedModelId}::${modelDir}::${onnxFile}::${lm.device}::${lm.localOnnxPooling}`;
+    if (this.activeOnnxEngine && this.activeOnnxEngineKey === desiredKey) {
+      return this.activeOnnxEngine;
+    }
+
+    this.resetOnnxEngine();
+
+    const tokenizerFile = path.join(modelDir, 'tokenizer.json');
+    const configCandidate = path.join(modelDir, 'config.json');
+    this.activeOnnxEngine = new OnnxEmbeddingAdapter({
+      target: {
+        modelId: lm.selectedModelId || path.basename(modelDir),
+        localDir: modelDir,
+        onnxFile,
+        tokenizerFile,
+        configFile: existsSync(configCandidate) ? configCandidate : null,
+        dimension: lm.localOnnxDimension,
+        quantization: lm.localOnnxQuantization || 'unknown',
+        pooling: lm.localOnnxPooling,
+      },
+      device: lm.device,
+      runtimeManager: this.onnxRuntime,
+      idleTimeoutMs: this.onnxIdleTimeoutMs,
+      probeWebGpu: this.probeWebGpuFn,
+      sessionFactory: this.onnxSessionFactory,
+    });
+    this.activeOnnxEngineKey = desiredKey;
+    return this.activeOnnxEngine;
+  }
+
+  private isVectorEmbeddingActive(): boolean {
+    return (
+      Boolean(this.getActiveOnnxEngine()) ||
+      (this.settings.embedding.enabled &&
+        Boolean(this.settings.embedding.baseURL) &&
+        Boolean(this.settings.embedding.model))
+    );
   }
 
   private async emitSettingsChanged(): Promise<void> {
@@ -284,6 +406,9 @@ export class VaultKnowledgeModule {
       },
     });
     this.localModels.updatePreferences(this.settings.localModels);
+    if (patch.localModels) {
+      this.getActiveOnnxEngine();
+    }
     return this.settings;
   }
 
@@ -294,8 +419,130 @@ export class VaultKnowledgeModule {
     }
     this.activeIndexAbort?.abort();
     this.activeIndexAbort = null;
+    this.onnxRuntime.cancelInstall();
+    this.modelDownloader.cancelDownload();
+    this.resetOnnxEngine();
     this.lexical.dispose();
     void this.pdfExtractor.dispose();
+  }
+
+  getOnnxDiagnostics(): OnnxAdapterDiagnostics | null {
+    return this.getActiveOnnxEngine()?.getDiagnostics() ?? null;
+  }
+
+  async getOnnxRuntimeStatus(): Promise<OnnxRuntimeStatus> {
+    return this.onnxRuntime.getStatus();
+  }
+
+  async installOnnxRuntime(opts?: {
+    baseUrl?: string;
+    manifest?: RuntimeManifestInput;
+    force?: boolean;
+    signal?: AbortSignal;
+    onProgress?: Parameters<OnnxRuntimeManager['install']>[0] extends infer O
+      ? O extends { onProgress?: infer P }
+        ? P
+        : never
+      : never;
+  }): Promise<OnnxRuntimeStatus> {
+    const status = await this.onnxRuntime.install(opts);
+    await this.localModels.scanAll({ probeServices: false });
+    return status;
+  }
+
+  cancelOnnxRuntimeInstall(): { cancelled: boolean } {
+    return this.onnxRuntime.cancelInstall();
+  }
+
+  async uninstallOnnxRuntime(): Promise<{ uninstalled: true; status: OnnxRuntimeStatus }> {
+    const res = await this.onnxRuntime.uninstall();
+    await this.localModels.scanAll({ probeServices: false });
+    return res;
+  }
+
+  getModelDownloadStatus(): ModelDownloadProgress | null {
+    return this.modelDownloader.getProgressSnapshot();
+  }
+
+  listManagedDownloadedModels(): ManagedDownloadedModel[] {
+    return this.modelDownloader.listManagedModels();
+  }
+
+  async downloadCuratedModel(
+    opts: Omit<DownloadModelRequest, 'device' | 'downloadSource' | 'customDownloadUrl' | 'targetMode' | 'sharedRootDir'> & {
+      device?: KnowledgeSettings['localModels']['device'];
+      downloadSource?: KnowledgeSettings['localModels']['downloadSource'];
+      customDownloadUrl?: string;
+      targetMode?: KnowledgeSettings['localModels']['downloadTarget'];
+      sharedRootDir?: string;
+      setAsCurrent?: boolean;
+    },
+  ): Promise<{
+    ok: true;
+    downloaded: ManagedDownloadedModel;
+    selected?: LocalModelSelectResult;
+    snapshot: LocalModelsSnapshot;
+  }> {
+    const lm = this.settings.localModels;
+    const downloaded = await this.modelDownloader.download({
+      catalogId: opts.catalogId,
+      device: opts.device ?? lm.device,
+      downloadSource: opts.downloadSource ?? lm.downloadSource,
+      customDownloadUrl: opts.customDownloadUrl ?? lm.customDownloadUrl,
+      targetMode: opts.targetMode ?? lm.downloadTarget,
+      sharedRootDir: opts.sharedRootDir ?? lm.preferredSharedDownloadDir,
+      expectedSha256: opts.expectedSha256,
+      signal: opts.signal,
+      onProgress: opts.onProgress,
+    });
+
+    const snapshot = await this.localModels.scanAll({ probeServices: false });
+    let selected: LocalModelSelectResult | undefined;
+    if (opts.setAsCurrent) {
+      const match = snapshot.reusable.find((m) => m.localDir === downloaded.localDir);
+      if (match) {
+        selected = await this.selectLocalModel(match.id);
+      }
+    }
+    return {
+      ok: true,
+      downloaded,
+      ...(selected ? { selected } : {}),
+      snapshot: this.localModels.getSnapshot(),
+    };
+  }
+
+  cancelModelDownload(catalogId?: string): { cancelled: boolean; catalogId?: string } {
+    return this.modelDownloader.cancelDownload(catalogId);
+  }
+
+  async deleteDownloadedModel(req: {
+    modelId?: string;
+    localDir?: string;
+    catalogId?: string;
+  }): Promise<{ ok: true; deleted: true; localDir: string; catalogId: string; snapshot: LocalModelsSnapshot }> {
+    const res = this.modelDownloader.deleteDownloadedModel(req);
+    const activeDir = this.settings.localModels.localOnnxModelPath.trim();
+    const cmpDeleted = path.resolve(res.localDir).toLowerCase();
+    const cmpActive = activeDir ? path.resolve(activeDir).toLowerCase() : '';
+    if (cmpActive && cmpActive === cmpDeleted) {
+      this.resetOnnxEngine();
+      this.settings = mergeKnowledgeSettings({
+        ...this.settings,
+        localModels: {
+          ...this.settings.localModels,
+          selectedModelId: '',
+          localOnnxModelPath: '',
+          localOnnxFile: '',
+          localOnnxDimension: null,
+          localOnnxQuantization: '',
+        },
+      });
+      this.localModels.updatePreferences(this.settings.localModels);
+      await this.emitSettingsChanged();
+    }
+    const snapshot = await this.localModels.scanAll({ probeServices: false });
+    return { ...res, snapshot };
   }
 
   async getLocalModels(opts?: { rescan?: boolean; probeServices?: boolean }): Promise<LocalModelsSnapshot> {
@@ -330,6 +577,7 @@ export class VaultKnowledgeModule {
       },
     });
     this.localModels.updatePreferences(this.settings.localModels);
+    this.getActiveOnnxEngine();
     await this.emitSettingsChanged();
     return this.localModels.getSnapshot();
   }
@@ -346,6 +594,7 @@ export class VaultKnowledgeModule {
     }
 
     if (target.kind === 'service-reusable') {
+      this.resetOnnxEngine();
       this.settings = mergeKnowledgeSettings({
         ...this.settings,
         embedding: {
@@ -390,6 +639,8 @@ export class VaultKnowledgeModule {
       },
     });
     this.localModels.updatePreferences(this.settings.localModels);
+    const engine = this.getActiveOnnxEngine();
+    const runtimeStatus = await this.onnxRuntime.getStatus({ probeGpu: false });
     await this.emitSettingsChanged();
     return {
       ok: true,
@@ -401,7 +652,12 @@ export class VaultKnowledgeModule {
       quantization: target.quantization,
       pooling: target.pooling,
       runtimeReadyForWave3: true,
-      guidance: 'Local ONNX model registered for Wave 3 zero-copy runtime loading.',
+      runtimeReady: runtimeStatus.ready,
+      runtimeSource: runtimeStatus.source,
+      activeEngineId: engine?.id,
+      guidance: runtimeStatus.ready
+        ? `Local ONNX model loaded in-place (${runtimeStatus.source === 'yolo-reused' ? 'reusing YOLO runtime' : 'ThoughtDAG managed runtime'}).`
+        : 'Local ONNX model registered. Install ONNX runtime or reuse YOLO runtime before indexing.',
       snapshot: this.localModels.getSnapshot(),
     };
   }
@@ -459,7 +715,7 @@ export class VaultKnowledgeModule {
           await this.lexical.sync(false);
           this.lexicalInitialized = true;
         }
-        if (this.settings.embedding.enabled) {
+        if (this.isVectorEmbeddingActive()) {
           await this.vector
             .sync(false, {
               signal: ac.signal,
@@ -510,7 +766,7 @@ export class VaultKnowledgeModule {
         this.pdfExtractor.invalidate(normalized);
       }
       await this.lexical.upsertPath(normalized);
-      if (this.settings.embedding.enabled) {
+      if (this.isVectorEmbeddingActive()) {
         void this.vector.upsertPath(normalized).catch(() => {});
       }
       this.pendingAutoOps.delete(normalized);
@@ -526,7 +782,7 @@ export class VaultKnowledgeModule {
         this.pdfExtractor.invalidate(normalized);
       }
       this.lexical.removePath(normalized);
-      if (this.settings.embedding.enabled) {
+      if (this.isVectorEmbeddingActive()) {
         void this.vector.removePath(normalized).catch(() => {});
       }
       this.pendingAutoOps.delete(normalized);
@@ -586,12 +842,12 @@ export class VaultKnowledgeModule {
       for (const [relPath, op] of batch) {
         if (op === 'delete') {
           this.lexical.removePath(relPath);
-          if (this.settings.embedding.enabled) {
+          if (this.isVectorEmbeddingActive()) {
             await this.vector.removePath(relPath).catch(() => {});
           }
         } else {
           await this.lexical.upsertPath(relPath);
-          if (this.settings.embedding.enabled) {
+          if (this.isVectorEmbeddingActive()) {
             await this.vector.upsertPath(relPath).catch(() => {});
           }
         }
@@ -655,7 +911,7 @@ export class VaultKnowledgeModule {
       this.lastYoloDetection.present &&
       !this.lastDegradedReason;
     if (yoloReady) return 'yolo-hybrid';
-    if (this.settings.embedding.enabled && !this.lastDegradedReason) return 'builtin-hybrid';
+    if (this.isVectorEmbeddingActive() && !this.lastDegradedReason) return 'builtin-hybrid';
     return 'builtin-bm25';
   }
 
@@ -937,6 +1193,20 @@ export class VaultKnowledgeModule {
       activeModelLabel = activeModelDimension
         ? `YOLO · ${modelTitle} (${activeModelDimension}d)`
         : `YOLO · ${modelTitle}`;
+    } else if (this.getActiveOnnxEngine()) {
+      activeModelSource = 'builtin-vector';
+      const onnxEngine = this.getActiveOnnxEngine()!;
+      const diag = onnxEngine.getDiagnostics();
+      const dim = this.vector.getDimension() || diag.dimension || 0;
+      activeModelDimension = dim > 0 ? dim : null;
+      const devLabel = diag.effectiveExecutionProvider
+        ? diag.effectiveExecutionProvider.toUpperCase()
+        : this.settings.localModels.device.toUpperCase();
+      const parts = this.settings.localModels.selectedModelId.split('::');
+      const shortName = parts[1] || this.settings.localModels.selectedModelId || path.basename(diag.localDir);
+      activeModelLabel = activeModelDimension
+        ? `ONNX · ${shortName} (${activeModelDimension}d, ${devLabel})`
+        : `ONNX · ${shortName} (${devLabel})`;
     } else if (this.settings.embedding.enabled) {
       activeModelSource = 'builtin-vector';
       const dim = this.vector.getDimension();
@@ -1110,7 +1380,7 @@ export class VaultKnowledgeModule {
 
     if (
       mode !== 'lexical' &&
-      this.settings.embedding.enabled &&
+      this.isVectorEmbeddingActive() &&
       (!yoloWorked || this.settings.backendPreference === 'builtin' || kb.sourceMode === 'builtin')
     ) {
       try {
@@ -1272,7 +1542,7 @@ export class VaultKnowledgeModule {
         }
       }
 
-      if (!simDone && this.settings.embedding.enabled) {
+      if (!simDone && this.isVectorEmbeddingActive()) {
         try {
           const vecSim = await this.vector.findSimilar({ path: srcPath, limit: limit * 3, minSimilarity: minSim });
           if (vecSim.length > 0) {
@@ -1693,7 +1963,7 @@ export class VaultKnowledgeModule {
       this.lexicalInitialized = true;
       this.initialized = true;
       this.pendingAutoOps.clear();
-      if (this.settings.embedding.enabled) {
+      if (this.isVectorEmbeddingActive()) {
         try {
           await this.vector.sync(full, {
             signal: ac.signal,

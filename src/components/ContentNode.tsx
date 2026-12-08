@@ -205,8 +205,8 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
       {/* Pure source: material feeds context, nothing flows INTO it — hence no target handle. */}
 
       {/* header: drag handle + identity + linked state + delete */}
-      <div className={`flex items-center justify-between px-4 py-2 border-b cursor-grab active:cursor-grabbing drag-handle shrink-0 ${kind === 'note' ? 'border-amber-200/70' : 'border-line/70'}`}>
-        <div className="flex items-center gap-2 min-w-0">
+      <div className={`flex items-start justify-between gap-2 px-4 py-2 border-b cursor-grab active:cursor-grabbing drag-handle shrink-0 ${kind === 'note' ? 'border-amber-200/70' : 'border-line/70'}`}>
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
           {headerIcon}
           {kind === 'link'
             ? <span className="text-2xs text-ink-muted truncate">{linkDomain}</span>
@@ -230,7 +230,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
             <>
               <span
                 data-vault-tier={vaultSource.sourceTier}
-                className={`text-2xs px-1.5 py-0.5 rounded border shrink-0 ${vaultTierStyle.badgeCls}`}
+                className={`text-2xs px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${vaultTierStyle.badgeCls}`}
               >
                 {t(vaultTierStyle.labelKey)}
               </span>
@@ -245,7 +245,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
                       }}
                       title={t('vault.openPdfPageInObsidian')}
                       data-vault-pdf-badge
-                      className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 hover:bg-rose-500/20 font-medium shrink-0 transition-colors"
+                      className="text-2xs px-1.5 py-0.5 rounded border bg-rose-500/12 text-rose-700 border-rose-500/30 hover:bg-rose-500/20 font-medium shrink-0 whitespace-nowrap transition-colors"
                     >
                       {typeof vaultSource.page === 'number'
                         ? fmt(t('vault.pdfPageBadge'), { page: vaultSource.page })
@@ -298,7 +298,7 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
             </>
           )}
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0 pt-0.5">
           {vaultSource && vaultSource.path && !isViewerMode && (
             <button
               type="button"

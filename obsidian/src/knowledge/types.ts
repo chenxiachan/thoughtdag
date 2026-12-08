@@ -14,6 +14,7 @@ export type LocalModelPooling = 'mean' | 'cls' | 'last-token';
 export type LocalModelCategory = 'onnx-reusable' | 'service-reusable' | 'incompatible-format';
 export type LocalModelSource =
   | 'yolo'
+  | 'thoughtdag'
   | 'huggingface'
   | 'modelscope'
   | 'ollama'
@@ -22,6 +23,8 @@ export type LocalModelSource =
   | 'fastembed'
   | 'nmem-rs'
   | 'shared-root';
+
+export type LocalModelDownloadTarget = 'managed' | 'shared-root';
 
 export interface EmbeddingEnginePort {
   readonly id: string;
@@ -34,6 +37,8 @@ export interface LocalModelsSettings {
   sharedModelDirs: string[];
   downloadSource: LocalModelDownloadSource;
   customDownloadUrl: string;
+  downloadTarget: LocalModelDownloadTarget;
+  preferredSharedDownloadDir: string;
   device: LocalModelDevice;
   selectedModelId: string;
   localOnnxModelPath: string;
@@ -195,6 +200,8 @@ export const DEFAULT_LOCAL_MODELS_SETTINGS: LocalModelsSettings = {
   sharedModelDirs: [],
   downloadSource: 'huggingface',
   customDownloadUrl: '',
+  downloadTarget: 'managed',
+  preferredSharedDownloadDir: '',
   device: 'cpu',
   selectedModelId: '',
   localOnnxModelPath: '',
@@ -437,6 +444,10 @@ export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null):
           ? lm.downloadSource
           : DEFAULT_LOCAL_MODELS_SETTINGS.downloadSource,
       customDownloadUrl: typeof lm.customDownloadUrl === 'string' ? lm.customDownloadUrl.trim() : '',
+      downloadTarget:
+        lm.downloadTarget === 'shared-root' ? 'shared-root' : DEFAULT_LOCAL_MODELS_SETTINGS.downloadTarget,
+      preferredSharedDownloadDir:
+        typeof lm.preferredSharedDownloadDir === 'string' ? lm.preferredSharedDownloadDir.trim() : '',
       device: lm.device === 'gpu' ? 'gpu' : 'cpu',
       selectedModelId: typeof lm.selectedModelId === 'string' ? lm.selectedModelId.trim() : '',
       localOnnxModelPath: typeof lm.localOnnxModelPath === 'string' ? lm.localOnnxModelPath.trim() : '',
@@ -600,6 +611,7 @@ export interface VaultHostPort {
   getVaultName(): string;
   getVaultBasePath(): string | null;
   getPluginCacheDir(): string | null;
+  getPluginRuntimeDir?(): string | null;
   listMarkdownMeta(): VaultFileMeta[];
   getMarkdownMeta(relPath: string): VaultFileMeta | null;
   listPdfMeta?(): VaultFileMeta[];

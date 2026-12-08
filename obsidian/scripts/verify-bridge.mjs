@@ -3,7 +3,7 @@
 // Usage: node obsidian/scripts/verify-bridge.mjs
 
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -4947,6 +4947,897 @@ try {
     km16.dispose();
 
     recordPass('Sharded lexical persistence, migration & per-KB stats (Slice 16)', 'v1->16-shard migration, 1/16 dirty-shard write, Object.create(null) prototype safety, scoped Multi-KB stats');
+  }
+
+  // 5q. Slice 17 (Wave 3 Pillar A1 & B1): OnnxRuntimeManager & ModelDownloader (YOLO runtime reuse, SHA-256, cancel, shared root, 403 external protection)
+  {
+    const rtBundle17 = resolve(tmpWork, 'onnx-rt-s17.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/onnx-runtime-manager.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: rtBundle17,
+      logLevel: 'warning',
+    });
+    const dlBundle17 = resolve(tmpWork, 'model-dl-s17.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/model-downloader.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: dlBundle17,
+      logLevel: 'warning',
+    });
+    const lmBundle17 = resolve(tmpWork, 'local-models-s17.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/local-models.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: lmBundle17,
+      logLevel: 'warning',
+    });
+
+    const { OnnxRuntimeManager, assertSafeDownloadUrl } = await import(pathToFileURL(rtBundle17).href);
+    const { ModelDownloader } = await import(pathToFileURL(dlBundle17).href);
+    const { LocalModelRegistry } = await import(pathToFileURL(lmBundle17).href);
+
+    const shaHex = (bufOrStr) => createHash('sha256').update(bufOrStr).digest('hex');
+
+    const rtEntryBytes = Buffer.from('self.onmessage = () => {};', 'utf8');
+    const rtGlueBytes = Buffer.from('// ort glue mjs', 'utf8');
+    const rtWasmBytes = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const zhConfigBytes = Buffer.from(JSON.stringify({ model_type: 'bert', hidden_size: 512, architectures: ['BertModel'] }), 'utf8');
+    const zhTokBytes = Buffer.from(JSON.stringify({ version: '1.0', model: { vocab: { '[CLS]': 101 } } }), 'utf8');
+    const zhTokCfgBytes = Buffer.from(JSON.stringify({ do_lower_case: true }), 'utf8');
+    const zhOnnxBytes = Buffer.from('MOCK_BGE_SMALL_ZH_INT8_WEIGHTS_V3', 'utf8');
+    const enConfigBytes = Buffer.from(JSON.stringify({ model_type: 'bert', hidden_size: 384, architectures: ['BertModel'] }), 'utf8');
+    const enTokBytes = Buffer.from(JSON.stringify({ version: '1.0', model: { vocab: { '[CLS]': 101 } } }), 'utf8');
+    const enFp16Bytes = Buffer.from('MOCK_BGE_SMALL_EN_FP16_WEIGHTS_V3', 'utf8');
+
+    const slowTimers = new Set();
+    let rtMockHits = 0;
+    const mirrorSrv = http.createServer((req, res) => {
+      const url = (req.url || '').split('?')[0];
+      if (url.startsWith('/runtime/')) rtMockHits++;
+      if (url === '/runtime/entry.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript', 'Content-Length': rtEntryBytes.length });
+        res.end(rtEntryBytes);
+        return;
+      }
+      if (url === '/runtime/assets/ort-wasm-simd-threaded.asyncify.mjs') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript', 'Content-Length': rtGlueBytes.length });
+        res.end(rtGlueBytes);
+        return;
+      }
+      if (url === '/runtime/assets/ort-wasm-simd-threaded.asyncify.wasm') {
+        res.writeHead(200, { 'Content-Type': 'application/wasm', 'Content-Length': rtWasmBytes.length });
+        res.end(rtWasmBytes);
+        return;
+      }
+      if (url === '/runtime/slow.wasm' || url === '/Xenova/bge-m3/resolve/main/onnx/model_quantized.onnx') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': 10240 });
+        res.write(Buffer.from('PARTIAL_STREAM_CHUNK_'));
+        const t = setInterval(() => {
+          if (!res.writableEnded) res.write(Buffer.from('MORE_DATA_'));
+        }, 40);
+        slowTimers.add(t);
+        res.on('close', () => {
+          clearInterval(t);
+          slowTimers.delete(t);
+        });
+        return;
+      }
+      const routes = {
+        '/Xenova/bge-small-zh-v1.5/resolve/main/config.json': zhConfigBytes,
+        '/Xenova/bge-small-zh-v1.5/resolve/main/tokenizer.json': zhTokBytes,
+        '/Xenova/bge-small-zh-v1.5/resolve/main/tokenizer_config.json': zhTokCfgBytes,
+        '/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx': zhOnnxBytes,
+        '/Xenova/bge-small-en-v1.5/resolve/main/config.json': enConfigBytes,
+        '/Xenova/bge-small-en-v1.5/resolve/main/tokenizer.json': enTokBytes,
+        '/Xenova/bge-small-en-v1.5/resolve/main/onnx/model_fp16.onnx': enFp16Bytes,
+        '/Xenova/bge-m3/resolve/main/config.json': zhConfigBytes,
+        '/Xenova/bge-m3/resolve/main/tokenizer.json': zhTokBytes,
+      };
+      if (url in routes) {
+        const buf = routes[url];
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
+        res.end(buf);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    });
+    await new Promise((r) => mirrorSrv.listen(0, '127.0.0.1', r));
+    const mirrorPort = mirrorSrv.address().port;
+    const mirrorBase = `http://127.0.0.1:${mirrorPort}`;
+
+    try {
+      const s17Root = resolve(tmpWork, 's17-root');
+      const s17Vault = resolve(s17Root, 'vault');
+      const yoloRtDir = resolve(s17Vault, '.obsidian/plugins/yolo/runtime/components/embedding-engine/yhash1');
+      const yoloModelsDir = resolve(s17Vault, '.obsidian/plugins/yolo/runtime/embedding-models');
+      const yoloBgeDir = resolve(yoloModelsDir, 'bge-m3-fp16/rev1');
+      const owDir = resolve(s17Root, 'home/.cache/openwhispr/embedding-models/all-MiniLM-L6-v2');
+      const sharedRoot = resolve(s17Root, 'shared-models');
+      const extSibling = resolve(sharedRoot, 'external-untouched-model');
+      const pluginRtDir = resolve(s17Root, 'plugin-runtime');
+
+      mkdirSync(resolve(yoloRtDir, 'assets'), { recursive: true });
+      writeFileSync(resolve(yoloRtDir, 'entry.js'), '// real-like yolo runtime', 'utf8');
+      writeFileSync(resolve(yoloRtDir, 'assets/ort-wasm-simd-threaded.asyncify.wasm'), rtWasmBytes);
+      mkdirSync(resolve(yoloBgeDir, 'onnx'), { recursive: true });
+      writeFileSync(resolve(yoloBgeDir, 'config.json'), JSON.stringify({ hidden_size: 1024, architectures: ['XLMRobertaModel'] }), 'utf8');
+      writeFileSync(resolve(yoloBgeDir, 'tokenizer.json'), '{}', 'utf8');
+      writeFileSync(resolve(yoloBgeDir, 'onnx/model_fp16.onnx'), 'YOLO_PROTECTED_BYTES', 'utf8');
+
+      mkdirSync(owDir, { recursive: true });
+      writeFileSync(resolve(owDir, 'config.json'), JSON.stringify({ hidden_size: 384, architectures: ['BertModel'] }), 'utf8');
+      writeFileSync(resolve(owDir, 'tokenizer.json'), '{}', 'utf8');
+      writeFileSync(resolve(owDir, 'model.onnx'), 'OPENWHISPR_PROTECTED_BYTES', 'utf8');
+
+      mkdirSync(extSibling, { recursive: true });
+      writeFileSync(resolve(extSibling, 'config.json'), JSON.stringify({ hidden_size: 384, architectures: ['BertModel'] }), 'utf8');
+      writeFileSync(resolve(extSibling, 'tokenizer.json'), '{}', 'utf8');
+      writeFileSync(resolve(extSibling, 'model.onnx'), 'UNMANAGED_SHARED_BYTES', 'utf8');
+
+      // 1) YOLO runtime zero-redundant reuse + uninstall 403 protection
+      const rtWithYolo = new OnnxRuntimeManager({
+        pluginRuntimeDir: pluginRtDir,
+        vaultBasePath: s17Vault,
+        probeWebGpu: async () => ({ supported: false, shaderF16: false }),
+      });
+      const stYolo = await rtWithYolo.getStatus();
+      assert.equal(stYolo.ready, true);
+      assert.equal(stYolo.source, 'yolo-reused');
+      assert.equal(stYolo.canUninstall, false);
+      assert.equal(stYolo.managedByThoughtdag, false);
+      assert.equal(stYolo.yoloRuntimeDetected, true);
+      const reusedInstall = await rtWithYolo.install();
+      assert.equal(reusedInstall.source, 'yolo-reused');
+      assert.equal(rtMockHits, 0, 'YOLO runtime reuse must trigger 0 download requests');
+      await assert.rejects(() => rtWithYolo.uninstall(), (e) => e && e.status === 403);
+      assert.ok(existsSync(resolve(yoloRtDir, 'entry.js')), 'YOLO runtime files must remain untouched');
+
+      // 2) Self-managed runtime: SHA mismatch rejection, cancel cleanup, valid install + uninstall
+      const pluginRtDir2 = resolve(s17Root, 'plugin-runtime-2');
+      const rtSelf = new OnnxRuntimeManager({
+        pluginRuntimeDir: pluginRtDir2,
+        vaultBasePath: null,
+        probeWebGpu: async () => ({ supported: true, shaderF16: true }),
+      });
+      assert.equal((await rtSelf.getStatus()).ready, false);
+
+      await assert.rejects(
+        () => rtSelf.install({
+          baseUrl: `${mirrorBase}/runtime`,
+          manifest: {
+            files: [{ relPath: 'entry.js', sha256: '0'.repeat(64) }],
+          },
+        }),
+        (e) => e && e.status === 422,
+        'Runtime SHA-256 mismatch must throw 422',
+      );
+      assert.equal(existsSync(resolve(pluginRtDir2, 'embedding-engine')), false, 'Failed runtime install leaves no partial dir');
+
+      const cancelRtTimer = setTimeout(() => { rtSelf.cancelInstall(); }, 60);
+      await assert.rejects(
+        () => rtSelf.install({
+          baseUrl: `${mirrorBase}/runtime`,
+          manifest: { files: [{ relPath: 'slow.wasm' }] },
+        }),
+      );
+      clearTimeout(cancelRtTimer);
+      assert.equal(existsSync(resolve(pluginRtDir2, 'embedding-engine')), false, 'Cancelled runtime install leaves no partial dir or .tmp');
+
+      const rtEvents = [];
+      const installedSt = await rtSelf.install({
+        baseUrl: `${mirrorBase}/runtime`,
+        manifest: {
+          version: '1.21.0-mock',
+          files: [
+            { relPath: 'entry.js', sha256: shaHex(rtEntryBytes) },
+            { relPath: 'assets/ort-wasm-simd-threaded.asyncify.mjs', sha256: shaHex(rtGlueBytes) },
+            { relPath: 'assets/ort-wasm-simd-threaded.asyncify.wasm', sha256: shaHex(rtWasmBytes) },
+          ],
+        },
+        onProgress: (p) => rtEvents.push(p),
+      });
+      assert.equal(installedSt.ready, true);
+      assert.equal(installedSt.source, 'thoughtdag-managed');
+      assert.equal(installedSt.managedByThoughtdag, true);
+      assert.equal(installedSt.canUninstall, true);
+      assert.equal(installedSt.webgpuSupported, true);
+      assert.equal(installedSt.shaderF16, true);
+      assert.ok(rtEvents.some((p) => p.phase === 'ready' && p.percent === 100));
+      assert.ok(existsSync(resolve(pluginRtDir2, 'embedding-engine/manifest.json')));
+
+      const uninstRes = await rtSelf.uninstall();
+      assert.equal(uninstRes.uninstalled, true);
+      assert.equal(uninstRes.status.ready, false);
+
+      // 3) SSRF & URL guard assertions
+      for (const badUrl of [
+        'file:///C:/Windows/System32/drivers/etc/hosts',
+        'http://169.254.169.254/latest/meta-data',
+        'http://huggingface.co/model',
+        'https://localhost/model',
+        'https://10.0.0.5/model',
+        'https://192.168.1.2/model',
+        'https://user:pass@huggingface.co/model',
+      ]) {
+        assert.throws(() => assertSafeDownloadUrl(badUrl), (e) => e && e.status === 400, `Expected SSRF block for ${badUrl}`);
+      }
+
+      // 4) ModelDownloader: managed download, shared-root download, SHA mismatch, cancel, 403 external protection
+      const downloader = new ModelDownloader({
+        pluginRuntimeDir: pluginRtDir2,
+        getSharedModelDirs: () => [sharedRoot],
+      });
+      const reg17 = new LocalModelRegistry({
+        vaultBasePath: s17Vault,
+        homeDir: resolve(s17Root, 'home'),
+        initialPreferences: { sharedModelDirs: [sharedRoot] },
+        isManagedDir: (d) => downloader.isManagedDirectory(d),
+        pathOverrides: {
+          yoloModelsDir,
+          thoughtdagModelsDir: downloader.getManagedModelsDir(),
+          hfCacheDir: resolve(s17Root, 'empty-hf'),
+          modelScopeCacheDir: resolve(s17Root, 'empty-ms'),
+          ollamaModelsDir: resolve(s17Root, 'empty-ollama'),
+          lmStudioDirs: [],
+          knownAppDirs: [{ source: 'openwhispr', dir: resolve(s17Root, 'home/.cache/openwhispr/embedding-models') }],
+        },
+      });
+
+      const dlProgress = [];
+      const managedRec = await downloader.download({
+        catalogId: 'Xenova/bge-small-zh-v1.5',
+        device: 'cpu',
+        downloadSource: 'custom',
+        customDownloadUrl: mirrorBase,
+        targetMode: 'managed',
+        expectedSha256: {
+          'config.json': shaHex(zhConfigBytes),
+          'tokenizer.json': shaHex(zhTokBytes),
+          'tokenizer_config.json': shaHex(zhTokCfgBytes),
+          'onnx/model_quantized.onnx': shaHex(zhOnnxBytes),
+        },
+        onProgress: (p) => dlProgress.push(p),
+      });
+      assert.equal(managedRec.quantization, 'int8');
+      assert.equal(managedRec.targetMode, 'managed');
+      assert.ok(dlProgress.some((p) => p.phase === 'ready' && p.percent === 100));
+      assert.ok(existsSync(resolve(managedRec.localDir, '.thoughtdag-managed.json')));
+
+      const sharedRec = await downloader.download({
+        catalogId: 'Xenova/bge-small-en-v1.5',
+        device: 'gpu',
+        downloadSource: 'custom',
+        customDownloadUrl: mirrorBase,
+        targetMode: 'shared-root',
+        sharedRootDir: sharedRoot,
+        expectedSha256: {
+          'config.json': shaHex(enConfigBytes),
+          'tokenizer.json': shaHex(enTokBytes),
+          'onnx/model_fp16.onnx': shaHex(enFp16Bytes),
+        },
+      });
+      assert.equal(sharedRec.quantization, 'fp16');
+      assert.equal(sharedRec.targetMode, 'shared-root');
+      assert.ok(sharedRec.localDir.startsWith(sharedRoot));
+      assert.ok(existsSync(resolve(sharedRec.localDir, 'onnx/model_fp16.onnx')));
+
+      const snap17 = await reg17.scanAll({ probeServices: false });
+      const zhDisc = snap17.reusable.find((m) => m.localDir === managedRec.localDir);
+      const enDisc = snap17.reusable.find((m) => m.localDir === sharedRec.localDir);
+      const sibDisc = snap17.reusable.find((m) => m.localDir === extSibling);
+      assert.equal(zhDisc?.source, 'thoughtdag');
+      assert.equal(zhDisc?.managedByThoughtdag, true);
+      assert.equal(enDisc?.source, 'shared-root');
+      assert.equal(enDisc?.managedByThoughtdag, true);
+      assert.equal(sibDisc?.managedByThoughtdag, undefined, 'Unmanaged sibling in shared-root must never be marked managed');
+
+      // SHA mismatch rejection + zero residue
+      await assert.rejects(
+        () => downloader.download({
+          catalogId: 'Xenova/bge-small-en-v1.5',
+          device: 'gpu',
+          downloadSource: 'custom',
+          customDownloadUrl: mirrorBase,
+          targetMode: 'managed',
+          expectedSha256: { 'onnx/model_fp16.onnx': 'f'.repeat(64) },
+        }),
+        (e) => e && e.status === 422,
+      );
+      assert.equal(
+        existsSync(resolve(downloader.getManagedModelsDir(), 'Xenova/bge-small-en-v1.5-fp16')),
+        false,
+        'SHA-failed model directory must be cleaned up',
+      );
+
+      // Cancel slow model download + zero residue
+      const cancelDlTimer = setTimeout(() => { downloader.cancelDownload('Xenova/bge-m3'); }, 80);
+      await assert.rejects(
+        () => downloader.download({
+          catalogId: 'Xenova/bge-m3',
+          device: 'cpu',
+          downloadSource: 'custom',
+          customDownloadUrl: mirrorBase,
+          targetMode: 'managed',
+        }),
+      );
+      clearTimeout(cancelDlTimer);
+      assert.equal(
+        existsSync(resolve(downloader.getManagedModelsDir(), 'Xenova/bge-m3-int8')),
+        false,
+        'Cancelled model download must clean partial directory and .tmp files',
+      );
+
+      // External directory protection Iron Law: YOLO, OpenWhispr, unmanaged shared-root MUST throw 403 and stay untouched
+      assert.throws(() => downloader.deleteDownloadedModel({ localDir: yoloBgeDir }), (e) => e && e.status === 403);
+      assert.throws(() => downloader.deleteDownloadedModel({ modelId: `openwhispr::all-MiniLM-L6-v2::${owDir}` }), (e) => e && e.status === 403);
+      assert.throws(() => downloader.deleteDownloadedModel({ localDir: extSibling }), (e) => e && e.status === 403);
+      assert.equal(readFileSync(resolve(yoloBgeDir, 'onnx/model_fp16.onnx'), 'utf8'), 'YOLO_PROTECTED_BYTES');
+      assert.equal(readFileSync(resolve(owDir, 'model.onnx'), 'utf8'), 'OPENWHISPR_PROTECTED_BYTES');
+      assert.equal(readFileSync(resolve(extSibling, 'model.onnx'), 'utf8'), 'UNMANAGED_SHARED_BYTES');
+
+      // Managed deletion succeeds cleanly
+      const delManaged = downloader.deleteDownloadedModel({ modelId: zhDisc.id });
+      assert.equal(delManaged.deleted, true);
+      assert.equal(existsSync(managedRec.localDir), false);
+      const delShared = downloader.deleteDownloadedModel({ localDir: sharedRec.localDir });
+      assert.equal(delShared.deleted, true);
+      assert.equal(existsSync(sharedRec.localDir), false);
+      assert.equal(readFileSync(resolve(extSibling, 'model.onnx'), 'utf8'), 'UNMANAGED_SHARED_BYTES');
+
+      recordPass('OnnxRuntimeManager & ModelDownloader (Slice 17)', 'YOLO 0-request runtime reuse, atomic install/SHA-256/cancel, shared-root, 403 external dir protection');
+    } finally {
+      for (const t of slowTimers) clearInterval(t);
+      await new Promise((r) => mirrorSrv.close(r));
+    }
+  }
+
+  // 5r. Slice 18 (Wave 3 Pillar A2): OnnxEmbeddingAdapter 0-byte in-place loading, pooling/L2, GPU->WASM fallback, idle TTL & offline VaultKnowledgeModule integration
+  {
+    const onnxBundle18 = resolve(tmpWork, 'onnx-adapter-s18.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/onnx-worker-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: onnxBundle18,
+      logLevel: 'warning',
+    });
+    const modBundle18 = resolve(tmpWork, 'module-s18.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle18,
+      logLevel: 'warning',
+    });
+
+    const { OnnxEmbeddingAdapter, poolTokenEmbeddings, l2NormalizeVector, buildWorkerBootstrapSource } = await import(
+      pathToFileURL(onnxBundle18).href
+    );
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle18).href);
+
+    // 1) Pure pooling + L2 math against independent hand-computed values
+    const hidden = new Float32Array([3, 1, 1, 3, 99, 99]); // 3 tokens x 2 dims, token 2 masked out
+    const mask = [1, 1, 0];
+    const pMean = l2NormalizeVector(poolTokenEmbeddings(hidden, 3, 2, mask, 'mean'));
+    assert.ok(Math.abs(pMean[0] - Math.SQRT1_2) < 1e-5 && Math.abs(pMean[1] - Math.SQRT1_2) < 1e-5);
+    const pCls = l2NormalizeVector(poolTokenEmbeddings(hidden, 3, 2, mask, 'cls'));
+    assert.ok(Math.abs(pCls[0] - 3 / Math.sqrt(10)) < 1e-5 && Math.abs(pCls[1] - 1 / Math.sqrt(10)) < 1e-5);
+    const pLast = l2NormalizeVector(poolTokenEmbeddings(hidden, 3, 2, mask, 'last-token'));
+    assert.ok(Math.abs(pLast[0] - 1 / Math.sqrt(10)) < 1e-5 && Math.abs(pLast[1] - 3 / Math.sqrt(10)) < 1e-5);
+    assert.ok(buildWorkerBootstrapSource('console.log(1);').includes('delete globalThis.process'));
+
+    // 2) 0-byte in-place load from external OpenWhispr-style directory + GPU->WASM fallback + Idle TTL
+    const s18Root = resolve(tmpWork, 's18-root');
+    const extModelDir = resolve(s18Root, 'ext-openwhispr/all-MiniLM-L6-v2');
+    const s18Vault = resolve(s18Root, 'vault');
+    const s18Outside = resolve(s18Root, 'outside');
+    const s18Runtime = resolve(s18Root, 'plugin-runtime');
+    mkdirSync(extModelDir, { recursive: true });
+    mkdirSync(resolve(s18Vault, '02_Zettelkasten'), { recursive: true });
+    mkdirSync(resolve(s18Vault, '40_Archives'), { recursive: true });
+    mkdirSync(s18Outside, { recursive: true });
+    mkdirSync(s18Runtime, { recursive: true });
+
+    const magicOnnx = Buffer.from('ONNX_INPLACE_ZERO_COPY_MAGIC_BYTES');
+    const tokJson = Buffer.from(JSON.stringify({ version: '1.0', model: { type: 'WordPiece' } }), 'utf8');
+    const cfgJson = Buffer.from(JSON.stringify({ hidden_size: 4, architectures: ['BertModel'] }), 'utf8');
+    const onnxPath = resolve(extModelDir, 'model.onnx');
+    const tokPath = resolve(extModelDir, 'tokenizer.json');
+    const cfgPath = resolve(extModelDir, 'config.json');
+    writeFileSync(onnxPath, magicOnnx);
+    writeFileSync(tokPath, tokJson);
+    writeFileSync(cfgPath, cfgJson);
+
+    const beforeFiles = readdirSync(extModelDir).sort();
+    const beforeMtime = statSync(onnxPath).mtimeMs;
+
+    const observedInits = [];
+    const gpuFailFactory = async (payload) => {
+      observedInits.push({
+        provider: payload.executionProvider,
+        onnxBytes: Buffer.from(payload.onnxBuffer).toString('utf8'),
+        tokBytes: Buffer.from(payload.tokenizerBuffer).toString('utf8'),
+        cfgBytes: Buffer.from(payload.configBuffer).toString('utf8'),
+        isStandaloneArrayBuffer: payload.onnxBuffer instanceof ArrayBuffer,
+        byteLength: payload.onnxBuffer.byteLength,
+      });
+      if (payload.executionProvider === 'webgpu') {
+        throw new Error('Mock WebGPU shader-f16 init failure');
+      }
+      return {
+        embed: async (texts) => ({
+          tokenOutputs: texts.map((t) => ({
+            hiddenStates: t.toLowerCase().includes('semanticvectorneedle')
+              ? new Float32Array([4, 0, 0, 0, 4, 0, 0, 0])
+              : new Float32Array([0, 4, 0, 0, 0, 4, 0, 0]),
+            seqLen: 2,
+            hiddenDim: 4,
+            attentionMask: [1, 1],
+          })),
+        }),
+        dispose: () => {},
+      };
+    };
+
+    const adapterNoGpu = new OnnxEmbeddingAdapter({
+      target: {
+        modelId: 'all-MiniLM-L6-v2',
+        localDir: extModelDir,
+        onnxFile: onnxPath,
+        tokenizerFile: tokPath,
+        configFile: cfgPath,
+        dimension: 4,
+        quantization: 'fp32',
+        pooling: 'mean',
+      },
+      device: 'gpu',
+      probeWebGpu: async () => ({ supported: false, shaderF16: false }),
+      sessionFactory: gpuFailFactory,
+    });
+    await adapterNoGpu.embed(['probe no webgpu']);
+    assert.equal(adapterNoGpu.getDiagnostics().effectiveExecutionProvider, 'wasm');
+    assert.ok(adapterNoGpu.getDiagnostics().fallbackNotice?.includes('WebGPU unavailable'));
+    await adapterNoGpu.dispose();
+    observedInits.length = 0;
+
+    const adapter18 = new OnnxEmbeddingAdapter({
+      target: {
+        modelId: 'all-MiniLM-L6-v2',
+        localDir: extModelDir,
+        onnxFile: onnxPath,
+        tokenizerFile: tokPath,
+        configFile: cfgPath,
+        dimension: 4,
+        quantization: 'fp32',
+        pooling: 'mean',
+      },
+      device: 'gpu',
+      idleTimeoutMs: 90,
+      probeWebGpu: async () => ({ supported: true, shaderF16: true }),
+      sessionFactory: gpuFailFactory,
+    });
+
+    const out1 = await adapter18.embed(['SemanticVectorNeedle local embedding test']);
+    assert.equal(out1.length, 1);
+    const norm1 = Math.hypot(...out1[0]);
+    assert.ok(Math.abs(norm1 - 1) < 1e-5, 'Output vector must be L2 normalized');
+    assert.equal(observedInits[0].provider, 'webgpu');
+    assert.equal(observedInits[1].provider, 'wasm', 'Failed WebGPU must seamlessly fall back to wasm');
+    assert.equal(observedInits[1].onnxBytes, 'ONNX_INPLACE_ZERO_COPY_MAGIC_BYTES');
+    assert.equal(observedInits[1].isStandaloneArrayBuffer, true);
+    assert.equal(observedInits[1].byteLength, magicOnnx.length);
+    assert.equal(adapter18.getDiagnostics().effectiveExecutionProvider, 'wasm');
+    assert.ok(adapter18.getDiagnostics().fallbackNotice?.includes('CPU/WASM'));
+
+    // Verify 0 writes & 0 copies
+    assert.deepEqual(readdirSync(extModelDir).sort(), beforeFiles);
+    assert.equal(statSync(onnxPath).mtimeMs, beforeMtime);
+    assert.equal(readdirSync(s18Runtime).length, 0, 'Plugin runtime dir must receive 0 copied model weights');
+
+    // Idle TTL expiration & transparent restart
+    await new Promise((r) => setTimeout(r, 170));
+    const midDiag = adapter18.getDiagnostics();
+    assert.equal(midDiag.sessionActive, false, 'Idle session must auto-release after TTL');
+    assert.equal(midDiag.idleDisposeCount, 1);
+    await adapter18.embed(['wakeup query']);
+    assert.equal(adapter18.getDiagnostics().initCount, 2, 'Next embed must transparently restart session');
+    assert.equal(adapter18.getDiagnostics().sessionActive, true);
+    await adapter18.dispose();
+
+    // 3) Full offline BuiltInVectorAdapter + VaultKnowledgeModule integration with policy/symlink locks
+    writeFileSync(
+      resolve(s18Vault, '02_Zettelkasten/l1-needle.md'),
+      '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Alpha Offline\n\nOffline SemanticVectorNeedle knowledge concept.',
+      'utf8',
+    );
+    writeFileSync(
+      resolve(s18Vault, '02_Zettelkasten/l1-other.md'),
+      '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Unrelated Cooking\n\nPasta recipe ingredients only.',
+      'utf8',
+    );
+    writeFileSync(
+      resolve(s18Vault, '02_Zettelkasten/private-secret.md'),
+      '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\ntags: [private]\n---\n# Secret\n\nSemanticVectorNeedle #private forbidden secret.',
+      'utf8',
+    );
+    writeFileSync(
+      resolve(s18Vault, '40_Archives/archived.md'),
+      '# Archive\n\nSemanticVectorNeedle archived content must never embed.',
+      'utf8',
+    );
+    writeFileSync(resolve(s18Outside, 'escaped.md'), '# Escaped\n\nSemanticVectorNeedle symlink leak.', 'utf8');
+    let s18Symlink = false;
+    try {
+      symlinkSync(resolve(s18Outside, 'escaped.md'), resolve(s18Vault, '02_Zettelkasten/escaped.md'), 'file');
+      s18Symlink = true;
+    } catch {
+      /* symlink may require elevated perms on Windows */
+    }
+
+    const s18Files = new Map([
+      ['02_Zettelkasten/l1-needle.md', readFileSync(resolve(s18Vault, '02_Zettelkasten/l1-needle.md'), 'utf8')],
+      ['02_Zettelkasten/l1-other.md', readFileSync(resolve(s18Vault, '02_Zettelkasten/l1-other.md'), 'utf8')],
+      ['02_Zettelkasten/private-secret.md', readFileSync(resolve(s18Vault, '02_Zettelkasten/private-secret.md'), 'utf8')],
+      ['40_Archives/archived.md', readFileSync(resolve(s18Vault, '40_Archives/archived.md'), 'utf8')],
+      ...(s18Symlink ? [['02_Zettelkasten/escaped.md', readFileSync(resolve(s18Outside, 'escaped.md'), 'utf8')]] : []),
+    ]);
+
+    const embeddedInputs = [];
+    const s18Host = {
+      getVaultId: () => 's18-vault',
+      getVaultName: () => 'S18Vault',
+      getVaultBasePath: () => s18Vault,
+      getPluginCacheDir: () => resolve(s18Root, 'cache'),
+      getPluginRuntimeDir: () => s18Runtime,
+      listMarkdownMeta: () => [...s18Files.keys()].map((p) => ({
+        path: p,
+        basename: p.split('/').pop().replace(/\.md$/, ''),
+        mtime: 1000,
+        size: 120,
+        aliases: [],
+        tags: p.includes('private-secret') ? ['private'] : [],
+        headings: [],
+        frontmatter: p.startsWith('02_Zettelkasten/')
+          ? { source_tier: 'L1', authorship: 'user_original', profile_eligible: true }
+          : {},
+      })),
+      getMarkdownMeta: (p) => s18Files.has(p)
+        ? {
+            path: p,
+            basename: p.split('/').pop().replace(/\.md$/, ''),
+            mtime: 1000,
+            size: 120,
+            aliases: [],
+            tags: p.includes('private-secret') ? ['private'] : [],
+            headings: [],
+            frontmatter: p.startsWith('02_Zettelkasten/')
+              ? { source_tier: 'L1', authorship: 'user_original', profile_eligible: true }
+              : {},
+          }
+        : null,
+      readNote: async (p) => s18Files.get(p) ?? null,
+      fileExists: async (p) => s18Files.has(p),
+      getMtime: async (p) => ({ exists: s18Files.has(p), mtime: 1000 }),
+      listFolders: () => ['02_Zettelkasten', '40_Archives'],
+      getResolvedLinks: () => ({}),
+      openNote: async () => {},
+      createFile: async () => ({ mtime: 1000 }),
+      appendFile: async () => ({ mtime: 1000 }),
+      readVaultPolicyFile: async () => null,
+      getYoloPlugin: () => null,
+    };
+
+    const km18 = new VaultKnowledgeModule(
+      s18Host,
+      {
+        tierPreset: 'l1-only',
+        embedding: { enabled: false, baseURL: 'http://127.0.0.1:1/unreachable', apiKey: '', model: 'none', chunkSize: 1000, chunkOverlap: 200 },
+        policy: {
+          ignorePaths: ['.obsidian', '.trash', '.smart-env', 'node_modules', '40_Archives'],
+          excludeTags: ['private'],
+        },
+      },
+      {
+        pluginRuntimeDir: s18Runtime,
+        localModelsOpts: {
+          vaultBasePath: s18Vault,
+          homeDir: s18Root,
+          pathOverrides: {
+            yoloModelsDir: resolve(s18Root, 'no-yolo'),
+            hfCacheDir: resolve(s18Root, 'no-hf'),
+            modelScopeCacheDir: resolve(s18Root, 'no-ms'),
+            ollamaModelsDir: resolve(s18Root, 'no-ollama'),
+            lmStudioDirs: [],
+            knownAppDirs: [{ source: 'openwhispr', dir: resolve(s18Root, 'ext-openwhispr') }],
+          },
+        },
+        probeWebGpu: async () => ({ supported: false, shaderF16: false }),
+        onnxSessionFactory: async (payload) => ({
+          embed: async (texts) => {
+            embeddedInputs.push(...texts);
+            return {
+              embeddings: texts.map((t) =>
+                t.toLowerCase().includes('semanticvectorneedle') ? [1, 0, 0, 0] : [0, 1, 0, 0],
+              ),
+            };
+          },
+          dispose: () => {},
+        }),
+      },
+    );
+
+    const snap18 = await km18.getLocalModels({ rescan: true, probeServices: false });
+    const owModel18 = snap18.reusable.find((m) => m.localDir === extModelDir);
+    assert.ok(owModel18, 'OpenWhispr external ONNX model must be discovered');
+    const sel18 = await km18.selectLocalModel(owModel18.id);
+    assert.equal(sel18.kind, 'onnx-reusable');
+
+    const status18 = await km18.reindex({ action: 'rebuild' });
+    assert.equal(status18.activeBackend, 'builtin-hybrid');
+    assert.equal(status18.activeModelSource, 'builtin-vector');
+    assert.ok(status18.activeModelLabel.includes('ONNX ·'), `Unexpected model label: ${status18.activeModelLabel}`);
+    assert.ok(embeddedInputs.some((x) => x.includes('l1-needle')), 'Valid L1 note must be embedded offline');
+    assert.ok(
+      !embeddedInputs.some((x) => x.includes('forbidden secret') || x.includes('archived content') || x.includes('symlink leak')),
+      'Archive, #private, and escaping symlink docs must never reach EmbeddingEnginePort',
+    );
+
+    const semRes18 = await km18.search({ query: 'SemanticVectorNeedle', mode: 'semantic', tierPreset: 'l1-only', minSimilarity: 0.5 });
+    assert.equal(semRes18.activeBackend, 'builtin-hybrid');
+    assert.equal(semRes18.results.length, 1);
+    assert.equal(semRes18.results[0].path, '02_Zettelkasten/l1-needle.md');
+    assert.equal(semRes18.results[0].backend, 'vector');
+    assert.ok(
+      !semRes18.results.some((r) => r.path.includes('private') || r.path.includes('archived') || r.path.includes('escaped')),
+      'Forbidden docs must not appear in search results',
+    );
+    km18.dispose();
+
+    recordPass('OnnxEmbeddingAdapter 0-byte in-place & offline vector integration (Slice 18)', '0 writes to external dir, mean/cls/last-token + L2, GPU->WASM fallback, idle TTL restart, offline policy-guarded vector search');
+  }
+
+  // 5s. Slice 19 (Wave 3 Pillar C): Wave 3 HTTP control plane security, E2E download/delete & 3-file dist check
+  {
+    const modBundle19 = resolve(tmpWork, 'module-s19.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle19,
+      logLevel: 'warning',
+    });
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle19).href);
+
+    const rtEntry19 = Buffer.from('self.onmessage = () => {};', 'utf8');
+    const rtMjs19 = Buffer.from('// wasm glue', 'utf8');
+    const rtWasm19 = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const cfg19 = Buffer.from(JSON.stringify({ model_type: 'bert', hidden_size: 512, architectures: ['BertModel'] }), 'utf8');
+    const tok19 = Buffer.from(JSON.stringify({ version: '1.0' }), 'utf8');
+    const onnx19 = Buffer.from('MOCK_HTTP_ZH_INT8_ONNX', 'utf8');
+
+    const srv19 = http.createServer((req, res) => {
+      const u = (req.url || '').split('?')[0];
+      const map = {
+        '/rt/entry.js': rtEntry19,
+        '/rt/assets/ort-wasm-simd-threaded.asyncify.mjs': rtMjs19,
+        '/rt/assets/ort-wasm-simd-threaded.asyncify.wasm': rtWasm19,
+        '/Xenova/bge-small-zh-v1.5/resolve/main/config.json': cfg19,
+        '/Xenova/bge-small-zh-v1.5/resolve/main/tokenizer.json': tok19,
+        '/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx': onnx19,
+      };
+      if (u in map) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': map[u].length });
+        res.end(map[u]);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => srv19.listen(0, '127.0.0.1', r));
+    const srv19Port = srv19.address().port;
+    const srv19Base = `http://127.0.0.1:${srv19Port}`;
+
+    const s19Root = resolve(tmpWork, 's19-root');
+    const s19Vault = resolve(s19Root, 'vault');
+    const s19Runtime = resolve(s19Root, 'runtime');
+    const s19YoloDir = resolve(s19Vault, '.obsidian/plugins/yolo/runtime/embedding-models/bge-m3-fp16/rev1');
+    mkdirSync(resolve(s19YoloDir, 'onnx'), { recursive: true });
+    writeFileSync(resolve(s19YoloDir, 'config.json'), JSON.stringify({ hidden_size: 1024, architectures: ['XLMRobertaModel'] }), 'utf8');
+    writeFileSync(resolve(s19YoloDir, 'tokenizer.json'), '{}', 'utf8');
+    writeFileSync(resolve(s19YoloDir, 'onnx/model_fp16.onnx'), 'YOLO_HTTP_PROTECTED', 'utf8');
+
+    const km19 = new VaultKnowledgeModule(
+      {
+        getVaultId: () => 's19-vault',
+        getVaultName: () => 'S19Vault',
+        getVaultBasePath: () => s19Vault,
+        getPluginCacheDir: () => resolve(s19Root, 'cache'),
+        getPluginRuntimeDir: () => s19Runtime,
+        listMarkdownMeta: () => [],
+        getMarkdownMeta: () => null,
+        readNote: async () => null,
+        fileExists: async () => false,
+        getMtime: async () => ({ exists: false, mtime: 0 }),
+        listFolders: () => [],
+        getResolvedLinks: () => ({}),
+        openNote: async () => {},
+        createFile: async () => ({ mtime: 1 }),
+        appendFile: async () => ({ mtime: 1 }),
+        readVaultPolicyFile: async () => null,
+        getYoloPlugin: () => null,
+      },
+      null,
+      {
+        pluginRuntimeDir: s19Runtime,
+        localModelsOpts: {
+          vaultBasePath: s19Vault,
+          homeDir: s19Root,
+          pathOverrides: {
+            yoloModelsDir: resolve(s19Vault, '.obsidian/plugins/yolo/runtime/embedding-models'),
+            hfCacheDir: resolve(s19Root, 'no-hf'),
+            modelScopeCacheDir: resolve(s19Root, 'no-ms'),
+            ollamaModelsDir: resolve(s19Root, 'no-ollama'),
+            lmStudioDirs: [],
+            knownAppDirs: [],
+          },
+        },
+        probeWebGpu: async () => ({ supported: false, shaderF16: false }),
+      },
+    );
+
+    const p19 = await getFreePort();
+    const tok19Hdr = randomBytes(32).toString('hex');
+    const b19 = await startBridgeServer({
+      port: p19,
+      sessionToken: tok19Hdr,
+      assets: syntheticAssets,
+      knowledge: km19,
+    });
+    const b19Host = `127.0.0.1:${p19}`;
+    const b19Origin = `http://127.0.0.1:${p19}`;
+    const b19Headers = { 'Content-Type': 'application/json', 'X-ThoughtDAG-Token': tok19Hdr };
+
+    try {
+      // 4-layer auth checks across all 5 Wave 3 endpoints
+      for (const [method, path] of [
+        ['GET', '/api/vault/local-models/runtime'],
+        ['POST', '/api/vault/local-models/runtime/install'],
+        ['POST', '/api/vault/local-models/download'],
+        ['POST', '/api/vault/local-models/download/cancel'],
+        ['DELETE', '/api/vault/local-models/downloaded'],
+      ]) {
+        const noTok = await rawHttpRequest({ port: p19, method, path, headers: { Host: b19Host } });
+        assert.equal(noTok.status, 401, `${method} ${path} missing token -> 401`);
+        const badOrig = await rawHttpRequest({
+          port: p19,
+          method,
+          path,
+          headers: { Host: b19Host, Origin: 'https://evil.example', 'X-ThoughtDAG-Token': tok19Hdr },
+        });
+        assert.equal(badOrig.status, 403, `${method} ${path} bad origin -> 403`);
+        const badHost = await rawHttpRequest({
+          port: p19,
+          method,
+          path,
+          headers: { Host: 'evil.example:8080', 'X-ThoughtDAG-Token': tok19Hdr },
+        });
+        assert.equal(badHost.status, 403, `${method} ${path} bad host -> 403`);
+      }
+
+      // SSRF & traversal rejection over HTTP
+      const badRtUrl = await fetch(`${b19Origin}/api/vault/local-models/runtime/install`, {
+        method: 'POST',
+        headers: b19Headers,
+        body: JSON.stringify({ baseUrl: 'http://169.254.169.254/latest' }),
+      });
+      assert.equal(badRtUrl.status, 400);
+
+      const badDlUrl = await fetch(`${b19Origin}/api/vault/local-models/download`, {
+        method: 'POST',
+        headers: b19Headers,
+        body: JSON.stringify({
+          catalogId: 'Xenova/bge-small-zh-v1.5',
+          downloadSource: 'custom',
+          customDownloadUrl: 'file:///C:/Windows/System32',
+        }),
+      });
+      assert.equal(badDlUrl.status, 400);
+
+      const badCatalog = await fetch(`${b19Origin}/api/vault/local-models/download`, {
+        method: 'POST',
+        headers: b19Headers,
+        body: JSON.stringify({ catalogId: '../evil-escape' }),
+      });
+      assert.equal(badCatalog.status, 400);
+
+      // End-to-end runtime install + model download + external 403 + managed 200 delete
+      const rtInstallRes = await fetch(`${b19Origin}/api/vault/local-models/runtime/install`, {
+        method: 'POST',
+        headers: b19Headers,
+        body: JSON.stringify({ baseUrl: `${srv19Base}/rt` }),
+      });
+      assert.equal(rtInstallRes.status, 200);
+      const rtInstallJson = await rtInstallRes.json();
+      assert.equal(rtInstallJson.ready, true);
+      assert.equal(rtInstallJson.source, 'thoughtdag-managed');
+
+      const dlRes = await fetch(`${b19Origin}/api/vault/local-models/download`, {
+        method: 'POST',
+        headers: b19Headers,
+        body: JSON.stringify({
+          catalogId: 'Xenova/bge-small-zh-v1.5',
+          device: 'cpu',
+          downloadSource: 'custom',
+          customDownloadUrl: srv19Base,
+          setAsCurrent: true,
+        }),
+      });
+      assert.equal(dlRes.status, 200);
+      const dlJson = await dlRes.json();
+      assert.equal(dlJson.ok, true);
+      assert.equal(dlJson.selected?.kind, 'onnx-reusable');
+
+      const rtGet = await (await fetch(`${b19Origin}/api/vault/local-models/runtime`, { headers: b19Headers })).json();
+      assert.equal(rtGet.ready, true);
+      assert.equal(rtGet.managedModels.length, 1);
+
+      const cancelRes = await (await fetch(`${b19Origin}/api/vault/local-models/download/cancel`, {
+        method: 'POST',
+        headers: b19Headers,
+        body: JSON.stringify({}),
+      })).json();
+      assert.equal(cancelRes.cancelled, false);
+
+      // External YOLO delete refused 403
+      const delYolo = await fetch(`${b19Origin}/api/vault/local-models/downloaded`, {
+        method: 'DELETE',
+        headers: b19Headers,
+        body: JSON.stringify({ localDir: s19YoloDir }),
+      });
+      assert.equal(delYolo.status, 403, 'DELETE external YOLO path must return 403');
+      assert.equal(readFileSync(resolve(s19YoloDir, 'onnx/model_fp16.onnx'), 'utf8'), 'YOLO_HTTP_PROTECTED');
+
+      // Managed model delete succeeds 200
+      const delManaged = await fetch(`${b19Origin}/api/vault/local-models/downloaded`, {
+        method: 'DELETE',
+        headers: b19Headers,
+        body: JSON.stringify({ localDir: dlJson.downloaded.localDir }),
+      });
+      assert.equal(delManaged.status, 200);
+      assert.equal((await delManaged.json()).deleted, true);
+
+      // Production 3-file dist contract check (no 27 MB WASM bundled into main.js)
+      const distPath = resolve(obsidianDir, 'dist');
+      if (existsSync(distPath)) {
+        const distEntries = readdirSync(distPath).sort();
+        assert.deepEqual(distEntries, ['main.js', 'manifest.json', 'styles.css'], 'obsidian/dist must strictly contain 3 files');
+        const mainSize = statSync(resolve(distPath, 'main.js')).size;
+        assert.ok(mainSize < 10 * 1024 * 1024, `dist/main.js (${mainSize} B) must not bundle 27 MB onnxruntime-web WASM`);
+      }
+
+      recordPass('Wave 3 HTTP control plane security & 3-file contract (Slice 19)', '5 new endpoints 401/403 auth, SSRF/traversal 400, external delete 403, dist 3-file <10MiB');
+    } finally {
+      b19.stop();
+      km19.dispose();
+      await new Promise((r) => srv19.close(r));
+    }
   }
 
   console.log(`\nALL ${results.length} VERIFICATION CHECKS PASSED`);

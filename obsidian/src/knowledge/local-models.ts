@@ -8,6 +8,7 @@ import {
   type LocalModelCategory,
   type LocalModelDevice,
   type LocalModelDownloadSource,
+  type LocalModelDownloadTarget,
   type LocalModelPooling,
   type LocalModelsSettings,
   type LocalModelSource,
@@ -41,6 +42,7 @@ export interface DiscoveredLocalModel {
   baseUrl?: string;
   modelName?: string;
   serviceOnline?: boolean;
+  managedByThoughtdag?: boolean;
   formatLabel: string;
   reason?: string;
 }
@@ -92,6 +94,8 @@ export interface LocalModelsSnapshot {
   sharedModelDirs: string[];
   downloadSource: LocalModelDownloadSource;
   customDownloadUrl: string;
+  downloadTarget: LocalModelDownloadTarget;
+  preferredSharedDownloadDir: string;
   device: LocalModelDevice;
   selectedModelId: string;
   localOnnxModelPath: string;
@@ -102,6 +106,7 @@ export interface LocalModelsSnapshot {
 export interface LocalModelPathOverrides {
   yoloModelsDir?: string;
   yoloRuntimeDir?: string;
+  thoughtdagModelsDir?: string;
   hfCacheDir?: string;
   modelScopeCacheDir?: string;
   ollamaModelsDir?: string;
@@ -119,6 +124,7 @@ export interface ModelDiscoveryContext {
   ollamaBaseUrl: string;
   lmStudioBaseUrl: string;
   pathOverrides?: LocalModelPathOverrides;
+  isManagedDir?: (dir: string) => boolean;
 }
 
 export interface ModelDiscoveryResult {
@@ -142,6 +148,7 @@ export interface LocalModelRegistryOptions {
   serviceTimeoutMs?: number;
   pathOverrides?: LocalModelPathOverrides;
   adapters?: ModelDiscoveryAdapter[];
+  isManagedDir?: (dir: string) => boolean;
 }
 
 export const CURATED_DOWNLOAD_ENDPOINTS: Record<Exclude<LocalModelDownloadSource, 'custom'>, string> = {
@@ -149,7 +156,12 @@ export const CURATED_DOWNLOAD_ENDPOINTS: Record<Exclude<LocalModelDownloadSource
   'hf-mirror': 'https://hf-mirror.com',
 };
 
-const BASE_CURATED_CATALOG: ReadonlyArray<Omit<CuratedEmbeddingModel, 'discoveredLocally' | 'matchedLocalModelIds' | 'matchedCategory'>> = [
+export type BaseCuratedCatalogEntry = Omit<
+  CuratedEmbeddingModel,
+  'discoveredLocally' | 'matchedLocalModelIds' | 'matchedCategory'
+>;
+
+export const BASE_CURATED_CATALOG: ReadonlyArray<BaseCuratedCatalogEntry> = [
   {
     id: 'Xenova/bge-small-en-v1.5',
     name: 'BGE-Small-EN v1.5',
@@ -235,6 +247,10 @@ const BASE_CURATED_CATALOG: ReadonlyArray<Omit<CuratedEmbeddingModel, 'discovere
     pooling: 'last-token',
   },
 ];
+
+export function getCuratedModelSpec(catalogId: string): BaseCuratedCatalogEntry | null {
+  return BASE_CURATED_CATALOG.find((item) => item.id === catalogId) ?? null;
+}
 
 const NON_EMBEDDING_PATTERNS = [
   'kompress',
@@ -461,6 +477,11 @@ function hasPositiveEmbeddingSignal(
   return false;
 }
 
+function hasThoughtdagManagedMarker(dir: string): boolean {
+  const marker = safeReadJson(path.join(dir, '.thoughtdag-managed.json'));
+  return marker?.managedBy === 'thoughtdag';
+}
+
 function inspectModelDirectory(opts: {
   dir: string;
   source: LocalModelSource;
@@ -468,9 +489,15 @@ function inspectModelDirectory(opts: {
   displayName?: string;
   fromYoloEmbeddingCache?: boolean;
   yoloManifest?: Record<string, unknown> | null;
+  isManagedDir?: (dir: string) => boolean;
 }): DiscoveredLocalModel | null {
   const st = safeStat(opts.dir);
   if (!st?.isDirectory()) return null;
+
+  const managedByThoughtdag =
+    (opts.source === 'thoughtdag' || opts.source === 'shared-root') &&
+    hasThoughtdagManagedMarker(opts.dir) &&
+    (opts.isManagedDir ? opts.isManagedDir(opts.dir) : true);
 
   const configPath = path.join(opts.dir, 'config.json');
   const config = safeStat(configPath)?.isFile() ? safeReadJson(configPath) : null;
@@ -520,7 +547,7 @@ function inspectModelDirectory(opts: {
       };
     }
 
-    if (hasPositiveEmbeddingSignal(opts.dir, opts.modelId, config, Boolean(opts.fromYoloEmbeddingCache))) {
+    if (hasPositiveEmbeddingSignal(opts.dir, opts.modelId, config, Boolean(opts.fromYoloEmbeddingCache) || managedByThoughtdag)) {
       const quant = inferQuantizationFromFile(path.basename(primaryOnnx));
       return {
         id: `${opts.source}::${opts.modelId}::${opts.dir}`,
@@ -537,6 +564,7 @@ function inspectModelDirectory(opts: {
         onnxFile: primaryOnnx,
         tokenizerFile: tokenizerPath,
         configFile: config ? configPath : null,
+        ...(managedByThoughtdag ? { managedByThoughtdag: true } : {}),
         formatLabel: formatLabelForOnnx(quant),
       };
     }
@@ -1102,13 +1130,24 @@ class LmStudioDiscoveryAdapter implements ModelDiscoveryAdapter {
 class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
   readonly id = 'known-apps-and-shared';
 
-  private scanRoot(dir: string, source: LocalModelSource, out: DiscoveredLocalModel[]): void {
+  private scanRoot(
+    dir: string,
+    source: LocalModelSource,
+    out: DiscoveredLocalModel[],
+    isManagedDir?: (dir: string) => boolean,
+  ): void {
     if (!dir || !safeStat(dir)?.isDirectory()) return;
 
+    const directMarker = safeReadJson(path.join(dir, '.thoughtdag-managed.json'));
     const direct = inspectModelDirectory({
       dir,
       source,
-      modelId: path.basename(dir),
+      modelId:
+        typeof directMarker?.catalogId === 'string' && directMarker.catalogId.trim()
+          ? directMarker.catalogId.trim()
+          : path.basename(dir),
+      displayName: typeof directMarker?.name === 'string' && directMarker.name.trim() ? directMarker.name.trim() : undefined,
+      isManagedDir,
     });
     if (direct) {
       out.push(direct);
@@ -1124,10 +1163,16 @@ class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
         const fileModel = inspectStandaloneFile(full, source);
         if (fileModel) out.push(fileModel);
       } else if (st.isDirectory()) {
+        const nestedMarker = safeReadJson(path.join(full, '.thoughtdag-managed.json'));
         const nested = inspectModelDirectory({
           dir: full,
           source,
-          modelId: entry,
+          modelId:
+            typeof nestedMarker?.catalogId === 'string' && nestedMarker.catalogId.trim()
+              ? nestedMarker.catalogId.trim()
+              : entry,
+          displayName: typeof nestedMarker?.name === 'string' && nestedMarker.name.trim() ? nestedMarker.name.trim() : undefined,
+          isManagedDir,
         });
         if (nested) {
           out.push(nested);
@@ -1141,10 +1186,17 @@ class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
               const fm = inspectStandaloneFile(subPath, source);
               if (fm) out.push(fm);
             } else if (subSt.isDirectory()) {
+              const deepMarker = safeReadJson(path.join(subPath, '.thoughtdag-managed.json'));
               const deepModel = inspectModelDirectory({
                 dir: subPath,
                 source,
-                modelId: `${entry}/${sub}`,
+                modelId:
+                  typeof deepMarker?.catalogId === 'string' && deepMarker.catalogId.trim()
+                    ? deepMarker.catalogId.trim()
+                    : `${entry}/${sub}`,
+                displayName:
+                  typeof deepMarker?.name === 'string' && deepMarker.name.trim() ? deepMarker.name.trim() : undefined,
+                isManagedDir,
               });
               if (deepModel) out.push(deepModel);
             }
@@ -1156,6 +1208,11 @@ class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
 
   async discover(ctx: ModelDiscoveryContext): Promise<ModelDiscoveryResult> {
     const models: DiscoveredLocalModel[] = [];
+    const thoughtdagDir = ctx.pathOverrides?.thoughtdagModelsDir;
+    if (thoughtdagDir) {
+      this.scanRoot(thoughtdagDir, 'thoughtdag', models, ctx.isManagedDir);
+    }
+
     const appRoots: Array<{ source: LocalModelSource; dir: string }> = ctx.pathOverrides?.knownAppDirs ?? [
       { source: 'openwhispr', dir: path.join(ctx.homeDir, '.cache', 'openwhispr', 'embedding-models') },
       { source: 'fastembed', dir: path.join(ctx.homeDir, '.cache', 'fastembed') },
@@ -1167,7 +1224,7 @@ class KnownAppAndSharedRootAdapter implements ModelDiscoveryAdapter {
     }
 
     for (const sharedDir of ctx.sharedModelDirs) {
-      this.scanRoot(sharedDir, 'shared-root', models);
+      this.scanRoot(sharedDir, 'shared-root', models, ctx.isManagedDir);
     }
 
     return { models };
@@ -1204,6 +1261,7 @@ export class LocalModelRegistry {
   private serviceTimeoutMs: number;
   private pathOverrides?: LocalModelPathOverrides;
   private adapters: ModelDiscoveryAdapter[];
+  private isManagedDir?: (dir: string) => boolean;
   private lastScannedAt: string | null = null;
   private lastDiscovered: DiscoveredLocalModel[] = [];
   private lastYoloRuntimeReady = false;
@@ -1223,6 +1281,7 @@ export class LocalModelRegistry {
     this.lmStudioBaseUrl = opts?.lmStudioBaseUrl ?? 'http://127.0.0.1:1234';
     this.serviceTimeoutMs = opts?.serviceTimeoutMs ?? 1200;
     this.pathOverrides = opts?.pathOverrides;
+    this.isManagedDir = opts?.isManagedDir;
     this.adapters = opts?.adapters ?? [
       new YoloCacheDiscoveryAdapter(),
       new HuggingFaceHubDiscoveryAdapter(),
@@ -1292,6 +1351,8 @@ export class LocalModelRegistry {
       sharedModelDirs: [...this.preferences.sharedModelDirs],
       downloadSource: this.preferences.downloadSource,
       customDownloadUrl: this.preferences.customDownloadUrl,
+      downloadTarget: this.preferences.downloadTarget,
+      preferredSharedDownloadDir: this.preferences.preferredSharedDownloadDir,
       device: this.preferences.device,
       selectedModelId: this.preferences.selectedModelId,
       localOnnxModelPath: this.preferences.localOnnxModelPath,
@@ -1311,6 +1372,7 @@ export class LocalModelRegistry {
       ollamaBaseUrl: this.ollamaBaseUrl,
       lmStudioBaseUrl: this.lmStudioBaseUrl,
       pathOverrides: this.pathOverrides,
+      isManagedDir: this.isManagedDir,
     };
 
     const results = await Promise.all(
