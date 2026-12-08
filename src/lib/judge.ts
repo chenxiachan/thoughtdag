@@ -10,7 +10,7 @@ import { backgroundCall } from './background-model';
 import { API_BASE } from './constants';
 import { storedProviders } from './runtime-providers';
 import { toast, useUiStore } from './ui-store';
-import { getModelsOnce, type ModelData } from './use-models';
+import { modelsCached } from './use-models';
 import { t, fmt } from '../i18n';
 
 export type JudgeQuestion =
@@ -35,21 +35,17 @@ export interface JudgeSettings {
   /** the switch: wanted at all (on by default); a provider still has to be reachable */
   enabled: boolean;
   provider: JudgeProviderId;
-  /** the provider in use before the judge was switched off, so switching on restores it */
-  prevProvider?: JudgeProviderId;
   openrouterKey: string;
   typesafeKey: string;
   cloudflareAccount: string;
   cloudflareToken: string;
   dashscopeKey: string;
-  /** Bailian Workspace ID (e.g. llm-xxx) or Base URL / API Host for decision-model. */
+  /** Bailian workspace ID (llm-…), or the full /systemone address */
   dashscopeWorkspace?: string;
-  /** Model id for Bailian Decision Model; empty falls back to decision-model. */
+  /** Model id for the Bailian decision model; empty falls back to decision-model. */
   dashscopeModel?: string;
-  /** Bailian region for workspace-scoped decision gateway (e.g. cn-beijing). */
+  /** The region a workspace ID is reached in */
   dashscopeRegion?: DashScopeRegion;
-  /** True once the user explicitly chooses a Bailian region in settings. */
-  dashscopeRegionExplicit?: boolean;
   customUrl: string;
   customKey: string;
   /** Model id a custom System One endpoint expects; empty falls back to jev-latest. */
@@ -193,70 +189,22 @@ export const DASHSCOPE_REGIONS = [
 ] as const;
 export type DashScopeRegion = (typeof DASHSCOPE_REGIONS)[number];
 
-export const DASHSCOPE_MODELS = ['decision-model', 'decision-model-preview'] as const;
-
 export function normalizeDashScopeRegion(region?: string): DashScopeRegion {
   if (region && (DASHSCOPE_REGIONS as readonly string[]).includes(region)) return region as DashScopeRegion;
   return 'cn-beijing';
 }
 
-export function extractBailianRegion(input?: string): DashScopeRegion | null {
-  const s = (input ?? '').trim();
-  if (!s) return null;
-  const m = s.match(/\.([a-z0-9-]+)\.maas\.aliyuncs\.com\b/i);
-  if (m && (DASHSCOPE_REGIONS as readonly string[]).includes(m[1].toLowerCase())) {
-    return m[1].toLowerCase() as DashScopeRegion;
-  }
-  return null;
-}
-
-/**
- * Resolve a Bailian Decision Model workspace ID, API Host, OpenAI-compatible
- * Base URL, DashScope Base URL, or full System One URL to its canonical
- * `.../compatible-mode/v1/systemone` endpoint.
- */
+/** The Bailian decision endpoint: a workspace ID becomes its /systemone address in the
+ *  chosen region; a full http(s) address is used as it is. */
 export function resolveDashScopeEndpoint(workspaceOrUrl?: string, region?: string): string | null {
   const raw = (workspaceOrUrl ?? '').trim();
-  if (!raw) return null;
-  const reg = normalizeDashScopeRegion(region);
-
-  if (/^[a-zA-Z0-9][a-zA-Z0-9_-]{1,127}$/.test(raw)) {
-    return `https://${raw}.${reg}.maas.aliyuncs.com/compatible-mode/v1/systemone`;
-  }
-
-  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-  let u: URL;
-  try {
-    u = new URL(withScheme);
-  } catch {
-    return null;
-  }
-  if (!/^https?:$/.test(u.protocol) || !u.hostname) return null;
-  const p = u.pathname.replace(/\/+$/, '');
-  if (!p || p === '/api/v1' || p === '/api' || p === '/v1' || p === '/compatible-mode' || p === '/compatible-mode/v1') {
-    u.pathname = '/compatible-mode/v1/systemone';
-  } else if (/\/systemone$/i.test(p)) {
-    u.pathname = p;
-  } else {
-    u.pathname = `${p}/systemone`;
-  }
-  return u.href;
+  if (/^https?:\/\/\S+$/i.test(raw)) return raw;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{1,127}$/.test(raw)) return null;
+  return `https://${raw}.${normalizeDashScopeRegion(region)}.maas.aliyuncs.com/compatible-mode/v1/systemone`;
 }
 
 export function dashscopeModelOf(s: JudgeSettings): string {
-  const m = s.dashscopeModel?.trim();
-  if (!m) return 'decision-model';
-  return m;
-}
-
-/** The region a Bailian call goes to: the one in a pasted host, else the one chosen in
- *  settings, else the region of the key the app already holds. The settings row shows
- *  this same value. */
-export function dashscopeRegionOf(s: JudgeSettings, stored = storedDashScopeKey()): DashScopeRegion {
-  return extractBailianRegion(s.dashscopeWorkspace)
-    ?? (s.dashscopeRegionExplicit
-      ? normalizeDashScopeRegion(s.dashscopeRegion)
-      : (stored?.region ?? normalizeDashScopeRegion(s.dashscopeRegion)));
+  return s.dashscopeModel?.trim() || 'decision-model';
 }
 
 /** The key the app already holds for OpenRouter (a runtime provider), if any. */
@@ -268,67 +216,8 @@ export function storedOpenRouterKey(): string {
   } catch { return ''; }
 }
 
-/** The key the app already holds for DashScope / Bailian (a runtime provider), if any. */
-export function storedDashScopeKey(): { key: string; workspace?: string; region?: DashScopeRegion } | null {
-  try {
-    const p = storedProviders().find((x) => (x.preset === 'dashscope' || /(?:dashscope(-intl)?|maas)\.aliyuncs\.com/i.test(x.baseURL ?? '')) && x.apiKey?.trim());
-    if (!p) return null;
-    const base = (p.baseURL ?? '').trim();
-    const region = extractBailianRegion(base) ?? (/dashscope-intl\.aliyuncs\.com/i.test(base) ? 'ap-southeast-1' : 'cn-beijing');
-    const workspace = /\.maas\.aliyuncs\.com/i.test(base) ? base : undefined;
-    return {
-      key: p.apiKey.trim(),
-      ...(workspace ? { workspace } : {}),
-      region,
-    };
-  } catch { return null; }
-}
-
-let envDashscopeAvailable = false;
-let envDashscopePrimed = false;
-let envPrimeRetries = 0;
-let envPrimeTimer: ReturnType<typeof setTimeout> | null = null;
-const MAX_ENV_PRIME_RETRIES = 10;
-export function hasEnvDashScope(): boolean { return envDashscopeAvailable; }
-export function setEnvDashScope(v: boolean): void { envDashscopeAvailable = v; }
-function primeEnvDashScope(): void {
-  if (envDashscopePrimed || typeof window === 'undefined' || typeof fetch !== 'function') return;
-  let req: Promise<ModelData | null>;
-  try {
-    req = getModelsOnce();
-  } catch (e) {
-    if (e instanceof ReferenceError) {
-      if (/before initialization/i.test(e.message) && envPrimeRetries < MAX_ENV_PRIME_RETRIES) {
-        if (envPrimeTimer === null) {
-          const delay = envPrimeRetries === 0 ? 0 : Math.min(80, envPrimeRetries * 15);
-          envPrimeRetries += 1;
-          envPrimeTimer = setTimeout(() => {
-            envPrimeTimer = null;
-            primeEnvDashScope();
-          }, delay);
-        }
-        return;
-      }
-      envDashscopePrimed = true;
-      return;
-    }
-    throw e;
-  }
-  envDashscopePrimed = true;
-  if (envPrimeTimer !== null) {
-    clearTimeout(envPrimeTimer);
-    envPrimeTimer = null;
-  }
-  void req.then((md) => {
-    const hasEnv = !!(md?.capabilities as { dashscopeEnv?: boolean } | undefined)?.dashscopeEnv;
-    if (hasEnv) setEnvDashScope(true);
-  }).catch(() => {});
-}
-if (typeof window !== 'undefined' && typeof fetch === 'function') {
-  queueMicrotask(() => {
-    primeEnvDashScope();
-  });
-}
+/** The local proxy holds DASHSCOPE_API_KEY (.env): it says so in the model list it sent. */
+function dashscopeEnv(): boolean { return !!modelsCached()?.capabilities?.dashscopeEnv; }
 
 export function judgeSettings(): JudgeSettings { return useUiStore.getState().judge; }
 
@@ -368,14 +257,7 @@ export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
     case 'openrouter': return !!(s.openrouterKey || storedOpenRouterKey());
     case 'typesafe': return !!s.typesafeKey;
     case 'cloudflare': return !!(s.cloudflareAccount && s.cloudflareToken);
-    case 'dashscope': {
-      const stored = storedDashScopeKey();
-      const endpoint = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, dashscopeRegionOf(s, stored));
-      if (!endpoint) return false;
-      if (s.dashscopeKey?.trim() || stored?.key || envDashscopeAvailable) return true;
-      primeEnvDashScope();
-      return false;
-    }
+    case 'dashscope': return !!resolveDashScopeEndpoint(s.dashscopeWorkspace, s.dashscopeRegion) && !!(s.dashscopeKey?.trim() || dashscopeEnv());
     case 'custom': return /^https?:\/\//.test(s.customUrl);
     case 'llm': return true;
     default: return false;
@@ -388,7 +270,7 @@ export function judgeConfigured(s: JudgeSettings = judgeSettings()): boolean {
 export function judgeCall(s: JudgeSettings = judgeSettings()): WhyJudgeCall | null {
   if (!judgeAvailable(s) || s.provider === 'llm' || s.provider === 'none') return null;
   // The host calls the judge directly, so a key that only the local proxy holds (.env) cannot reach it.
-  if (effectiveProvider(s) === 'dashscope' && !(s.dashscopeKey?.trim() || storedDashScopeKey()?.key)) return null;
+  if (effectiveProvider(s) === 'dashscope' && !s.dashscopeKey?.trim()) return null;
   const w = wireFor(s, {}, {});
   const model = (w.body as { model?: string }).model;
   return { url: w.url, headers: w.headers, ...(model ? { model } : {}), ...(s.provider === 'cloudflare' ? { wrap: 'cloudflare' as const } : {}) };
@@ -412,10 +294,9 @@ function wireFor(s: JudgeSettings, state: unknown, questions: Record<string, Jud
         unwrap: (j) => (j && typeof j === 'object' && 'result' in j ? (j as { result: unknown }).result : j),
       };
     case 'dashscope': {
-      const stored = storedDashScopeKey();
-      const url = resolveDashScopeEndpoint(s.dashscopeWorkspace || stored?.workspace, dashscopeRegionOf(s, stored));
-      if (!url) throw new Error('Bailian Workspace ID or Base URL is required');
-      const key = s.dashscopeKey?.trim() || stored?.key || '';
+      const url = resolveDashScopeEndpoint(s.dashscopeWorkspace, s.dashscopeRegion);
+      if (!url) throw new Error('Bailian workspace ID or endpoint is required');
+      const key = s.dashscopeKey?.trim();
       return {
         url,
         headers: key ? { Authorization: `Bearer ${key}` } : {},
@@ -459,11 +340,6 @@ export function cleanForJudge<T>(v: T): T {
 export async function judge(rawState: unknown, questions: Record<string, JudgeQuestion>, opts: { settings?: JudgeSettings; signal?: AbortSignal; timeoutMs?: number; force?: boolean } = {}): Promise<JudgeResult> {
   const s = opts.settings ?? judgeSettings();
   const ep = effectiveProvider(s);
-  if (ep === 'dashscope' && s.enabled !== false && s.provider !== 'off' && (opts.force || Date.now() >= tripUntil) && !judgeConfigured(s)) {
-    const md = await getModelsOnce().catch(() => null);
-    const hasEnv = !!(md?.capabilities as { dashscopeEnv?: boolean } | undefined)?.dashscopeEnv;
-    if (hasEnv) setEnvDashScope(true);
-  }
   if (opts.force ? !judgeConfigured(s) : !judgeAvailable(s)) throw new Error('no judge configured');
   const state = cleanForJudge(rawState);
   const t0 = Date.now();

@@ -53,17 +53,17 @@ let mockHandler = null;
 
 try {
   const judgeMod = await vite.ssrLoadModule('/src/lib/judge.ts');
+  const { setModelsCache } = await vite.ssrLoadModule('/src/lib/use-models.ts');
+  // what the local proxy's model list says about DASHSCOPE_API_KEY in .env
+  const setEnvDashScope = (on) => setModelsCache({ models: [], default: null, capabilities: { webSearch: false, searchEngine: '', scholarSearch: false, vision: false, dashscopeEnv: on } });
   const enMod = await vite.ssrLoadModule('/src/i18n/en.ts');
   const zhMod = await vite.ssrLoadModule('/src/i18n/zh.ts');
 
   const {
     DEFAULT_JUDGE,
-    DASHSCOPE_MODELS,
     DASHSCOPE_REGIONS,
     JUDGE_LABELS,
     normalizeDashScopeRegion,
-    dashscopeRegionOf,
-    extractBailianRegion,
     resolveDashScopeEndpoint,
     dashscopeModelOf,
     judgeConfigured,
@@ -71,7 +71,6 @@ try {
     judgeCall,
     judgeSelfTest,
     judgeReset,
-    setEnvDashScope,
   } = judgeMod;
 
   console.log('bailian decision-model unit & proxy tests\n');
@@ -79,7 +78,6 @@ try {
   await test('defaults use decision-model and cn-beijing across all 6 official regions', () => {
     assert.equal(DEFAULT_JUDGE.dashscopeModel, 'decision-model');
     assert.equal(DEFAULT_JUDGE.dashscopeRegion, 'cn-beijing');
-    assert.deepEqual([...DASHSCOPE_MODELS], ['decision-model', 'decision-model-preview']);
     assert.equal(DASHSCOPE_REGIONS.length, 6);
     assert.equal(JUDGE_LABELS.dashscope, 'DashScope · decision-model');
   });
@@ -91,30 +89,24 @@ try {
     assert.equal(dashscopeModelOf({ ...DEFAULT_JUDGE, dashscopeModel: 'decision-model-preview' }), 'decision-model-preview');
   });
 
-  await test('resolveDashScopeEndpoint accepts Workspace ID, API Host, OpenAI URL, DashScope URL, and full System One URL', () => {
-    const expected = 'https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone';
-    assert.equal(resolveDashScopeEndpoint('llm-demo0workspace1234', 'cn-beijing'), expected);
-    assert.equal(resolveDashScopeEndpoint('llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com', 'ap-southeast-1'), expected);
-    assert.equal(resolveDashScopeEndpoint('https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'cn-beijing'), expected);
-    assert.equal(resolveDashScopeEndpoint('https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/api/v1', 'cn-beijing'), expected);
-    assert.equal(resolveDashScopeEndpoint(expected, 'cn-beijing'), expected);
-    assert.equal(
-      resolveDashScopeEndpoint('llm-sg01', 'ap-southeast-1'),
-      'https://llm-sg01.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/systemone',
-    );
-    assert.equal(extractBailianRegion('https://llm-sg01.eu-central-1.maas.aliyuncs.com/compatible-mode/v1'), 'eu-central-1');
+  await test('resolveDashScopeEndpoint takes a workspace ID in a region, or a full address as it is', () => {
+    assert.equal(resolveDashScopeEndpoint('llm-demo0workspace1234', 'cn-beijing'), 'https://llm-demo0workspace1234.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone');
+    assert.equal(resolveDashScopeEndpoint('llm-sg01', 'ap-southeast-1'), 'https://llm-sg01.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/systemone');
+    assert.equal(resolveDashScopeEndpoint('llm-sg01', 'nowhere-1'), 'https://llm-sg01.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone');
+    const full = 'https://llm-ws1.us-east-1.maas.aliyuncs.com/compatible-mode/v1/systemone';
+    assert.equal(resolveDashScopeEndpoint(`  ${full} `, 'cn-beijing'), full);
+    assert.equal(resolveDashScopeEndpoint('llm-ws1.cn-beijing.maas.aliyuncs.com', 'cn-beijing'), null);
+    assert.equal(resolveDashScopeEndpoint('', 'cn-beijing'), null);
   });
 
-  await test('the region a call uses is the one the settings row shows', () => {
-    const base = { ...DEFAULT_JUDGE, provider: 'dashscope', dashscopeKey: 'sk-dash', dashscopeWorkspace: 'llm-ws1' };
-    const storedSg = { key: 'sk-stored', region: 'ap-southeast-1' };
-    // not chosen in settings: follows the key the app already holds
-    assert.equal(dashscopeRegionOf(base, storedSg), 'ap-southeast-1');
-    // chosen in settings: wins over the stored key
-    assert.equal(dashscopeRegionOf({ ...base, dashscopeRegion: 'eu-central-1', dashscopeRegionExplicit: true }, storedSg), 'eu-central-1');
-    // a pasted host names its own region
-    assert.equal(dashscopeRegionOf({ ...base, dashscopeWorkspace: 'https://llm-ws1.us-east-1.maas.aliyuncs.com/compatible-mode/v1' }, storedSg), 'us-east-1');
-    assert.equal(dashscopeRegionOf(base, null), 'cn-beijing');
+  await test('a key saved for chat models is not borrowed', () => {
+    setEnvDashScope(false);
+    localStorage.setItem('thoughtdag.providers', JSON.stringify([{ id: 'p1', preset: 'dashscope', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKey: 'sk-chat' }]));
+    try {
+      assert.equal(judgeConfigured({ ...DEFAULT_JUDGE, provider: 'dashscope', dashscopeKey: '', dashscopeWorkspace: 'llm-ws1' }), false);
+    } finally {
+      localStorage.removeItem('thoughtdag.providers');
+    }
   });
 
   await test('topic labelling gets no judge when only the proxy holds the key', () => {

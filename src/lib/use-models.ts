@@ -29,6 +29,8 @@ export interface Capabilities {
   anysearch?: boolean;
   /** DeepSeek's Search API can serve as the engine (a DeepSeek key is configured). */
   deepseekSearch?: boolean;
+  /** The local proxy holds DASHSCOPE_API_KEY, so a Bailian decision call can go without a key. */
+  dashscopeEnv?: boolean;
   scholarSearch: boolean;
   vision: boolean;
 }
@@ -39,6 +41,9 @@ export type ModelData = { models: ModelInfo[]; default: string | null; capabilit
 let cache: ModelData | null = null;
 let inflight: Promise<ModelData | null> | null = null;
 const listeners = new Set<(d: ModelData) => void>();
+
+/** The model list as it stands, without asking (null until the first answer). */
+export function modelsCached(): ModelData | null { return cache; }
 
 /** Imperative access to the same per-session model cache (e.g. picking an extraction model). */
 export function getModelsOnce(): Promise<ModelData | null> {
