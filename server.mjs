@@ -657,6 +657,17 @@ const app = express();
 // and localhost dev ports; the listen() call binds loopback only. The hosted
 // Worker deployment shares none of this file's process-spawning code.
 const ALLOWED_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
+// Loopback ONLY by default: opt into LAN exposure explicitly with HOST=0.0.0.0.
+const HOST = process.env.HOST || '127.0.0.1';
+// CORS does not cover a page that points its own domain at 127.0.0.1 (DNS
+// rebinding): the browser then treats its calls as same-origin. The Host
+// header still names that domain, so on loopback only this machine's own
+// names get through. With HOST set to a network address, which names reach
+// the proxy is the person's choice, and nothing is checked.
+if (/^(127\.0\.0\.1|localhost|::1)$/i.test(HOST)) {
+  const LOCAL_NAME = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+  app.use((req, res, next) => (LOCAL_NAME.test(req.headers.host ?? '') ? next() : res.status(403).json({ error: 'This proxy answers to localhost only' })));
+}
 app.use(cors({
   origin(origin, cb) {
     // no Origin header = same-origin / curl / server-to-server: allow
@@ -1446,10 +1457,9 @@ if (process.env.SERVE_DIST) {
   });
 }
 
-// Loopback ONLY by default: this process can spawn subprocesses, so it must
-// never be reachable from the network. Opt into LAN exposure explicitly with
-// HOST=0.0.0.0 (understanding the risk) — the default keeps it on 127.0.0.1.
-const HOST = process.env.HOST || '127.0.0.1';
+// Loopback ONLY by default (HOST, read where the Host check is set up): this
+// process can spawn subprocesses, so it must never be reachable from the
+// network unless the person sets HOST=0.0.0.0 understanding the risk.
 app.listen(PORT, HOST, () => {
   console.log(`ThoughtDAG proxy (Vercel AI SDK) running on http://localhost:${PORT}`);
   console.log(`Models: ${Object.keys(modelRegistry).join(', ')}`);
