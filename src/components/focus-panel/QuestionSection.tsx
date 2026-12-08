@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { useStore } from '../../store';
 import { isImeComposing } from '../../utils';
 import { useT } from '../../i18n';
 import { isViewerMode } from '../../lib/viewer';
 import { toast } from '../../lib/ui-store';
+import { scrollKey } from '../../lib/scroll-memory';
+import { useScrollMemory } from '../../lib/use-scroll-memory';
 import SearchToggles from '../ui/SearchToggles';
 import ThinkingChip from '../ui/ThinkingChip';
 import { Markdown } from '../Markdown';
@@ -37,6 +39,9 @@ export default function QuestionSection({
   // the draft starts as the question itself: an edit begun on the card (its double-click sets the shared
   // flag) opens here with the text in place; the panel remounts on every edit start (index.tsx keys it)
   const [editValue, setEditValue] = useState(question);
+  const questionRef = useRef<HTMLDivElement>(null);
+  const showQuestionView = !((isEditing || awaiting) && !isViewerMode);
+  useScrollMemory(questionRef, scrollKey.panelQuestion(nodeId), { active: showQuestionView, restoreTrigger: question });
 
   const handleDoubleClickQuestion = () => {
     setEditValue(question);
@@ -135,6 +140,7 @@ export default function QuestionSection({
         </>
       ) : (
         <div
+          ref={questionRef}
           onDoubleClick={handleDoubleClickQuestion}
           className="question-md markdown-body text-sm text-ink font-semibold cursor-pointer hover:bg-wash rounded-xl px-2 py-1.5 -mx-1 transition-colors max-h-[240px] overflow-y-auto"
         >
