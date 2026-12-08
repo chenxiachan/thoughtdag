@@ -261,7 +261,7 @@ export interface ToolPrefs {
  *  OpenRouter interface searches as `:online`, without tools); browser-direct
  *  lanes carry none; the proxy declares a tool group whenever it is on. */
 export function declaresTools(modelId: string | undefined, prefs: ToolPrefs): boolean {
-  if (IN_OBSIDIAN) return false;
+  if (IN_OBSIDIAN) return !!(prefs.web || prefs.scholar);
   if (IN_HARNESS) return !!prefs.web && !storedProviders().some((p) => p.models.some((m) => m.id === modelId));
   if (directProvider(modelId)) return false;
   return !!(prefs.web || prefs.scholar || prefs.mcp);

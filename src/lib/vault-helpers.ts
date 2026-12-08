@@ -39,11 +39,66 @@ export function canNodeSaveBackAsL1Body(node: ThoughtNode): boolean {
   }
   if (kind === 'note') {
     if (node.data.vaultSource) {
-      return node.data.vaultSource.sourceTier === 'L1';
+      return (
+        node.data.vaultSource.sourceTier === 'L1' &&
+        node.data.vaultSource.profileEligible !== false &&
+        !node.data.vaultSource.externalUrl
+      );
     }
     return true;
   }
   return false;
+}
+
+export interface ExternalSearchCardInput {
+  title: string;
+  url: string;
+  snippet: string;
+  engine: string;
+  source?: string;
+  publishedDate?: string;
+  publishedAt?: string;
+  authors?: string[] | string;
+}
+
+/**
+ * Format an external web/academic/platform search hit into a canvas material card
+ * with immutable L3 external-reference anti-pollution metadata (cannot be saved back as L1).
+ */
+export function buildExternalSearchCardContent(item: ExternalSearchCardInput): {
+  markdown: string;
+  vaultSource: NonNullable<ThoughtNode['data']['vaultSource']>;
+} {
+  const title = item.title.trim() || item.url || 'External Search Result';
+  const sourceLabel = (item.source || item.engine || 'web').trim();
+  const dateStr = (item.publishedDate || item.publishedAt || '').trim();
+  const authorsStr = Array.isArray(item.authors)
+    ? item.authors.filter(Boolean).join(', ')
+    : (item.authors || '').trim();
+  const metaBits = [sourceLabel];
+  if (authorsStr) metaBits.push(authorsStr);
+  if (dateStr) metaBits.push(dateStr);
+  const urlLine = item.url ? `\n> URL: ${item.url}` : '';
+  const body = item.snippet.trim();
+  const markdown = body
+    ? `# ${title}\n\n> External Reference (${metaBits.join(' · ')})${urlLine}\n\n${body}`
+    : `# ${title}\n\n> External Reference (${metaBits.join(' · ')})${urlLine}`;
+
+  return {
+    markdown,
+    vaultSource: {
+      path: '',
+      title,
+      mtime: Date.now(),
+      sourceTier: 'L3',
+      authorship: 'external_reference',
+      profileEligible: false,
+      externalUrl: item.url,
+      searchEngine: item.engine,
+      platform: sourceLabel,
+      syncedAt: new Date().toISOString(),
+    },
+  };
 }
 
 export function sanitizeDisplayFileName(raw: string): string {

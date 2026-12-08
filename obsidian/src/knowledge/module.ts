@@ -1,5 +1,4 @@
-import { stripFrontmatter } from './lexical-adapter';
-import { BuiltInLexicalAdapter } from './lexical-adapter';
+import { stripFrontmatter, BuiltInLexicalAdapter } from './lexical-adapter';
 import {
   assertMarkdownPath,
   assertNoExplicitNonMdExtension,
@@ -24,6 +23,10 @@ import {
   VaultSecurityError,
   mergeKnowledgeSettings,
   type ActiveBackend,
+  type KnowledgeBaseConfig,
+  type KnowledgeBaseRuntimeInfo,
+  type KnowledgeBaseSourceMode,
+  type KnowledgeBaseStatusBadge,
   type KnowledgeSettings,
   type NeighborHit,
   type NeighborRelation,
@@ -37,6 +40,7 @@ import {
   type VaultFileMeta,
   type VaultHostPort,
   type VaultNotePayload,
+  type VaultPolicyConfig,
   type VaultStatusPayload,
 } from './types';
 import { BuiltInVectorAdapter } from './vector-adapter';
@@ -95,9 +99,58 @@ function formatStampHm(d: Date): string {
   return `${formatDateYmd(d)} ${hh}:${mi}`;
 }
 
+function folderPrefixMatches(a: string, b: string): boolean {
+  const la = a.toLowerCase();
+  const lb = b.toLowerCase();
+  return la === lb || la.startsWith(`${lb}/`) || lb.startsWith(`${la}/`);
+}
+
+function intersectFolderLists(globalList: string[], kbList: string[]): string[] {
+  if (globalList.length === 0) return [...kbList];
+  if (kbList.length === 0) return [...globalList];
+  const out: string[] = [];
+  for (const k of kbList) {
+    for (const g of globalList) {
+      if (folderPrefixMatches(k, g)) {
+        out.push(k.length >= g.length ? k : g);
+      }
+    }
+  }
+  return out.length > 0 ? [...new Set(out)] : ['__thoughtdag_empty_scope__'];
+}
+
+function sanitizeInputFolders(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const norm = normalizeVaultFolderPath(item);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+function slugifyKbId(name: string, existingIds: Set<string>): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'kb';
+  if (!existingIds.has(base)) return base;
+  for (let i = 2; i < 1000; i++) {
+    const cand = `${base}-${i}`;
+    if (!existingIds.has(cand)) return cand;
+  }
+  return `kb-${Date.now()}`;
+}
+
 /**
- * Deep module encapsulating vault knowledge indexing, fail-closed policy filtering,
- * multi-adapter RRF retrieval, graph-neighbor resolution, and safe note write-back.
+ * Deep module encapsulating vault knowledge indexing, Multi-KB policy boundaries,
+ * fail-closed filtering, multi-adapter RRF retrieval, graph-neighbor resolution,
+ * debounced auto-updates, and safe note write-back.
  */
 export class VaultKnowledgeModule {
   private host: VaultHostPort;
@@ -105,17 +158,44 @@ export class VaultKnowledgeModule {
   private lexical: BuiltInLexicalAdapter;
   private vector: BuiltInVectorAdapter;
   private yolo: YoloPluginAdapter;
+  private onSettingsChanged?: (next: KnowledgeSettings) => void | Promise<void>;
   private lastYoloDetection: YoloDetectionResult = { present: false };
   private lastActiveBackend: ActiveBackend = 'builtin-bm25';
   private lastDegradedReason: string | null = null;
   private initialized = false;
+  private lexicalInitialized = false;
+  private indexingRunning = false;
+  private activeIndexAbort: AbortController | null = null;
+  private pendingAutoOps = new Map<string, 'upsert' | 'delete'>();
+  private autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(host: VaultHostPort, initialSettings?: Partial<KnowledgeSettings> | null) {
+  constructor(
+    host: VaultHostPort,
+    initialSettings?: Partial<KnowledgeSettings> | null,
+    opts?: {
+      onSettingsChanged?: (next: KnowledgeSettings) => void | Promise<void>;
+      vectorRetryBaseDelayMs?: number;
+    },
+  ) {
     this.host = host;
     this.settings = mergeKnowledgeSettings(initialSettings ?? DEFAULT_KNOWLEDGE_SETTINGS);
+    this.onSettingsChanged = opts?.onSettingsChanged;
     this.lexical = new BuiltInLexicalAdapter(host);
-    this.vector = new BuiltInVectorAdapter(host, () => this.settings.embedding, () => this.settings.policy);
-    this.yolo = new YoloPluginAdapter(() => this.host.getYoloPlugin());
+    this.vector = new BuiltInVectorAdapter(
+      host,
+      () => this.settings.embedding,
+      () => this.settings.policy,
+      { retryBaseDelayMs: opts?.vectorRetryBaseDelayMs },
+    );
+    this.yolo = new YoloPluginAdapter(() => this.host.getYoloPlugin(), {
+      getQueryTimeoutMs: () => this.settings.retrieval.yoloQueryTimeoutMs,
+    });
+  }
+
+  private async emitSettingsChanged(): Promise<void> {
+    if (this.onSettingsChanged) {
+      await this.onSettingsChanged(this.settings);
+    }
   }
 
   getSettings(): KnowledgeSettings {
@@ -123,12 +203,30 @@ export class VaultKnowledgeModule {
   }
 
   updateSettings(patch: Partial<KnowledgeSettings>): KnowledgeSettings {
+    let nextKbs = patch.knowledgeBases ?? this.settings.knowledgeBases;
+    let nextTier = patch.tierPreset ?? this.settings.tierPreset;
+
+    if (patch.tierPreset && !patch.knowledgeBases && !patch.activeKbId) {
+      nextKbs = nextKbs.map((kb) =>
+        kb.id === this.settings.activeKbId ? { ...kb, tierPreset: patch.tierPreset! } : kb,
+      );
+    } else if (patch.activeKbId && !patch.tierPreset) {
+      const target = nextKbs.find((kb) => kb.id === patch.activeKbId);
+      if (target) nextTier = target.tierPreset;
+    }
+
     this.settings = mergeKnowledgeSettings({
       ...this.settings,
       ...patch,
+      tierPreset: nextTier,
+      knowledgeBases: nextKbs,
       embedding: {
         ...this.settings.embedding,
         ...(patch.embedding ?? {}),
+      },
+      retrieval: {
+        ...this.settings.retrieval,
+        ...(patch.retrieval ?? {}),
       },
       policy: {
         ...this.settings.policy,
@@ -139,18 +237,84 @@ export class VaultKnowledgeModule {
   }
 
   dispose(): void {
+    if (this.autoUpdateTimer) {
+      clearTimeout(this.autoUpdateTimer);
+      this.autoUpdateTimer = null;
+    }
+    this.activeIndexAbort?.abort();
+    this.activeIndexAbort = null;
     this.lexical.dispose();
+  }
+
+  private resolveKb(kbId?: string): KnowledgeBaseConfig {
+    const requested = kbId?.trim();
+    if (requested) {
+      const found = this.settings.knowledgeBases.find((kb) => kb.id === requested);
+      if (found) return found;
+    }
+    return (
+      this.settings.knowledgeBases.find((kb) => kb.id === this.settings.activeKbId) ??
+      this.settings.knowledgeBases[0] ??
+      DEFAULT_KNOWLEDGE_SETTINGS.knowledgeBases[0]
+    );
+  }
+
+  private effectivePolicyForKb(kb: KnowledgeBaseConfig): VaultPolicyConfig {
+    const base = this.settings.policy;
+    const includeFolders = intersectFolderLists(base.includeFolders, kb.includeFolders);
+    const excludeFolders = [...new Set([...base.excludeFolders, ...kb.excludeFolders])];
+    const writeWhitelistFolders =
+      kb.writeWhitelistFolders && kb.writeWhitelistFolders.length > 0
+        ? intersectFolderLists(base.writeWhitelistFolders, kb.writeWhitelistFolders)
+        : [...base.writeWhitelistFolders];
+    return {
+      ...base,
+      includeFolders,
+      excludeFolders,
+      writeWhitelistFolders,
+    };
+  }
+
+  private shouldUseYoloForKb(kb: KnowledgeBaseConfig): boolean {
+    if (!this.settings.yoloEnabled || this.settings.backendPreference === 'builtin') {
+      return false;
+    }
+    return kb.sourceMode === 'yolo-mirror' || kb.id === 'default';
+  }
+
+  private targetYoloKbIdsForKb(kb: KnowledgeBaseConfig): string[] | undefined {
+    if (kb.yoloKbIds && kb.yoloKbIds.length > 0) return kb.yoloKbIds;
+    if (kb.yoloKbId?.trim()) return [kb.yoloKbId.trim()];
+    if (this.settings.yoloKbId?.trim()) return [this.settings.yoloKbId.trim()];
+    return undefined;
   }
 
   async initialize(): Promise<void> {
     if (!this.initialized) {
-      await this.lexical.sync(false);
-      if (this.settings.embedding.enabled) {
-        await this.vector.sync(false).catch(() => {
-          /* optional embedding sync errors stay non-fatal */
-        });
+      this.indexingRunning = true;
+      const ac = new AbortController();
+      this.activeIndexAbort = ac;
+      try {
+        if (!this.lexicalInitialized) {
+          await this.lexical.sync(false);
+          this.lexicalInitialized = true;
+        }
+        if (this.settings.embedding.enabled) {
+          await this.vector
+            .sync(false, {
+              signal: ac.signal,
+              concurrency: this.settings.retrieval.embeddingConcurrency,
+            })
+            .catch(() => {
+              /* optional embedding sync errors stay non-fatal */
+            });
+        }
+        this.initialized = true;
+        this.pendingAutoOps.clear();
+      } finally {
+        if (this.activeIndexAbort === ac) this.activeIndexAbort = null;
+        this.indexingRunning = false;
       }
-      this.initialized = true;
     }
     await this.refreshYoloDetection();
   }
@@ -168,6 +332,7 @@ export class VaultKnowledgeModule {
       if (this.settings.embedding.enabled) {
         void this.vector.upsertPath(normalized).catch(() => {});
       }
+      this.pendingAutoOps.delete(normalized);
     } catch {
       /* restricted paths ignored */
     }
@@ -180,6 +345,7 @@ export class VaultKnowledgeModule {
       if (this.settings.embedding.enabled) {
         void this.vector.removePath(normalized).catch(() => {});
       }
+      this.pendingAutoOps.delete(normalized);
     } catch {
       /* restricted paths ignored */
     }
@@ -188,6 +354,70 @@ export class VaultKnowledgeModule {
   async onFileRenamed(oldPath: string, newPath: string): Promise<void> {
     this.onFileDeleted(oldPath);
     await this.onFileCreatedOrModified(newPath);
+  }
+
+  enqueueAutoUpdate(event: { type: 'upsert' | 'delete' | 'rename'; path: string; oldPath?: string }): void {
+    try {
+      if (event.type === 'rename' && event.oldPath) {
+        const oldNorm = normalizeVaultRelPath(event.oldPath);
+        if (oldNorm.toLowerCase().endsWith('.md')) {
+          this.pendingAutoOps.set(oldNorm, 'delete');
+        }
+      }
+      const norm = normalizeVaultRelPath(event.path);
+      if (norm.toLowerCase().endsWith('.md')) {
+        this.pendingAutoOps.set(norm, event.type === 'delete' ? 'delete' : 'upsert');
+      }
+    } catch {
+      return;
+    }
+
+    if (!this.settings.retrieval.autoUpdateEnabled) {
+      return;
+    }
+    this.scheduleAutoUpdateFlush();
+  }
+
+  private scheduleAutoUpdateFlush(): void {
+    if (this.autoUpdateTimer) clearTimeout(this.autoUpdateTimer);
+    const delay = this.settings.retrieval.autoUpdateDebounceMs;
+    this.autoUpdateTimer = setTimeout(() => {
+      this.autoUpdateTimer = null;
+      void this.flushPendingAutoUpdates();
+    }, delay);
+  }
+
+  private async flushPendingAutoUpdates(): Promise<void> {
+    if (!this.settings.retrieval.autoUpdateEnabled) return;
+    if (this.pendingAutoOps.size === 0) return;
+    if (this.indexingRunning) {
+      this.scheduleAutoUpdateFlush();
+      return;
+    }
+
+    const batch = [...this.pendingAutoOps.entries()];
+    this.pendingAutoOps.clear();
+    this.indexingRunning = true;
+    try {
+      for (const [relPath, op] of batch) {
+        if (op === 'delete') {
+          this.lexical.removePath(relPath);
+          if (this.settings.embedding.enabled) {
+            await this.vector.removePath(relPath).catch(() => {});
+          }
+        } else {
+          await this.lexical.upsertPath(relPath);
+          if (this.settings.embedding.enabled) {
+            await this.vector.upsertPath(relPath).catch(() => {});
+          }
+        }
+      }
+    } finally {
+      this.indexingRunning = false;
+      if (this.pendingAutoOps.size > 0 && this.settings.retrieval.autoUpdateEnabled) {
+        this.scheduleAutoUpdateFlush();
+      }
+    }
   }
 
   async importVaultPolicy(): Promise<{ loaded: boolean; path: string | null; ruleCount: number }> {
@@ -202,6 +432,7 @@ export class VaultKnowledgeModule {
       policyLoaded: true,
       policySourcePath: file.path,
     });
+    await this.emitSettingsChanged();
     return {
       loaded: true,
       path: file.path,
@@ -210,28 +441,33 @@ export class VaultKnowledgeModule {
   }
 
   private async ensureLexicalReady(): Promise<void> {
-    if (!this.initialized) {
+    if (!this.lexicalInitialized) {
       await this.lexical.sync(false);
-      this.initialized = true;
+      this.lexicalInitialized = true;
     }
   }
 
-  private async classifyWithRawFallback(meta: VaultFileMeta, rawContent?: string | null) {
+  private async classifyWithRawFallback(
+    meta: VaultFileMeta,
+    rawContent?: string | null,
+    policyOverride?: VaultPolicyConfig,
+  ) {
+    const pol = policyOverride ?? this.settings.policy;
     let text = rawContent;
     const needFm = !meta.frontmatter || Object.keys(meta.frontmatter).length === 0;
     const needTags =
       meta.tags.length === 0 &&
-      (this.settings.policy.excludeTags.length > 0 || this.settings.policy.includeTags.length > 0);
+      (pol.excludeTags.length > 0 || pol.includeTags.length > 0);
     if (text === undefined && (needFm || needTags)) {
       text = await this.host.readNote(meta.path);
     }
-    return classifyNoteWithContent({ path: meta.path, frontmatter: meta.frontmatter, tags: meta.tags }, text, this.settings.policy);
+    return classifyNoteWithContent({ path: meta.path, frontmatter: meta.frontmatter, tags: meta.tags }, text, pol);
   }
 
-  private resolvePlannedBackend(): ActiveBackend {
+  private resolvePlannedBackend(kb?: KnowledgeBaseConfig): ActiveBackend {
+    const targetKb = kb ?? this.resolveKb();
     const yoloReady =
-      this.settings.yoloEnabled &&
-      this.settings.backendPreference !== 'builtin' &&
+      this.shouldUseYoloForKb(targetKb) &&
       this.lastYoloDetection.present &&
       !this.lastDegradedReason;
     if (yoloReady) return 'yolo-hybrid';
@@ -239,17 +475,299 @@ export class VaultKnowledgeModule {
     return 'builtin-bm25';
   }
 
+  private buildKbRuntimeInfo(
+    kb: KnowledgeBaseConfig,
+    isActive: boolean,
+    lexPaths: string[],
+    lexLastUpdatedAt: string | null,
+  ): KnowledgeBaseRuntimeInfo {
+    const effPolicy = this.effectivePolicyForKb(kb);
+    let indexedDocs = 0;
+    for (const p of lexPaths) {
+      if (!isPathIgnoredByPolicy(p, effPolicy)) indexedDocs++;
+    }
+
+    let vectorChunks = 0;
+    let estimatedMb = 0;
+    let pendingChanges = 0;
+    for (const p of this.pendingAutoOps.keys()) {
+      if (!isPathIgnoredByPolicy(p, effPolicy)) pendingChanges++;
+    }
+
+    const yoloMode = this.shouldUseYoloForKb(kb) && this.lastYoloDetection.present;
+    if (yoloMode && kb.sourceMode === 'yolo-mirror') {
+      const targetIds = this.targetYoloKbIdsForKb(kb);
+      const yoloKbs = this.lastYoloDetection.kbList ?? [];
+      const matched = targetIds && targetIds.length > 0
+        ? yoloKbs.filter((yk) => targetIds.includes(yk.id))
+        : yoloKbs.slice(0, 1);
+      if (matched.some((m) => m.stats)) {
+        let yoloDocs = 0;
+        let yoloPending = 0;
+        for (const m of matched) {
+          if (!m.stats) continue;
+          yoloDocs += m.stats.indexedDocs;
+          vectorChunks += m.stats.vectorChunks;
+          estimatedMb += m.stats.estimatedMb;
+          yoloPending += m.stats.pendingChanges;
+        }
+        if (yoloDocs > 0) indexedDocs = yoloDocs;
+        pendingChanges += yoloPending;
+        estimatedMb = Number(estimatedMb.toFixed(2));
+      } else {
+        const vecStats = this.vector.getStats((p) => !isPathIgnoredByPolicy(p, effPolicy));
+        vectorChunks = vecStats.chunkCount;
+        estimatedMb = vecStats.estimatedMb;
+      }
+    } else {
+      const vecStats = this.vector.getStats((p) => !isPathIgnoredByPolicy(p, effPolicy));
+      vectorChunks = vecStats.chunkCount;
+      estimatedMb = vecStats.estimatedMb;
+    }
+
+    let status: KnowledgeBaseStatusBadge = 'ready';
+    let degradedReason: string | null | undefined;
+    if (this.indexingRunning && isActive) {
+      status = 'indexing';
+    } else if (this.lastDegradedReason && (kb.sourceMode === 'yolo-mirror' || isActive)) {
+      status = 'degraded';
+      degradedReason = this.lastDegradedReason;
+    } else if (pendingChanges > 0) {
+      status = 'stale';
+    }
+
+    return {
+      config: { ...kb },
+      active: isActive,
+      status,
+      indexedDocs,
+      vectorChunks,
+      estimatedMb,
+      pendingChanges,
+      lastUpdatedAt: lexLastUpdatedAt,
+      ...(degradedReason ? { degradedReason } : {}),
+    };
+  }
+
+  async listKnowledgeBases(): Promise<KnowledgeBaseRuntimeInfo[]> {
+    await this.ensureLexicalReady();
+    await this.refreshYoloDetection();
+    const lexPaths = this.lexical.listIndexedPaths();
+    const lexStats = this.lexical.getStats();
+    return this.settings.knowledgeBases.map((kb) =>
+      this.buildKbRuntimeInfo(kb, kb.id === this.settings.activeKbId, lexPaths, lexStats.lastUpdatedAt),
+    );
+  }
+
+  async createKnowledgeBase(input: {
+    id?: string;
+    name: string;
+    includeFolders?: string[];
+    excludeFolders?: string[];
+    tierPreset?: TierPreset;
+    sourceMode?: KnowledgeBaseSourceMode;
+    yoloKbId?: string;
+    yoloKbIds?: string[];
+    writeWhitelistFolders?: string[];
+    description?: string;
+  }): Promise<KnowledgeBaseRuntimeInfo> {
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!name) {
+      throw new VaultSecurityError(400, 'Knowledge base name must not be empty');
+    }
+    const existingIds = new Set(this.settings.knowledgeBases.map((k) => k.id));
+    const requestedId = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : '';
+    const id = requestedId && !existingIds.has(requestedId) ? requestedId : slugifyKbId(name, existingIds);
+
+    const tierPreset: TierPreset =
+      input.tierPreset === 'l1-only' || input.tierPreset === 'l1-l2' || input.tierPreset === 'all' || input.tierPreset === 'custom'
+        ? input.tierPreset
+        : 'l1-only';
+    const sourceMode: KnowledgeBaseSourceMode = input.sourceMode === 'yolo-mirror' ? 'yolo-mirror' : 'builtin';
+
+    const nextKb: KnowledgeBaseConfig = {
+      id,
+      name: name.slice(0, 80),
+      includeFolders: sanitizeInputFolders(input.includeFolders),
+      excludeFolders: sanitizeInputFolders(input.excludeFolders),
+      tierPreset,
+      sourceMode,
+      ...(typeof input.yoloKbId === 'string' && input.yoloKbId.trim() ? { yoloKbId: input.yoloKbId.trim() } : {}),
+      ...(Array.isArray(input.yoloKbIds) && input.yoloKbIds.length > 0
+        ? { yoloKbIds: input.yoloKbIds.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()) }
+        : {}),
+      ...(Array.isArray(input.writeWhitelistFolders)
+        ? { writeWhitelistFolders: sanitizeInputFolders(input.writeWhitelistFolders) }
+        : {}),
+      ...(typeof input.description === 'string' && input.description.trim()
+        ? { description: input.description.trim() }
+        : {}),
+    };
+
+    this.updateSettings({
+      knowledgeBases: [...this.settings.knowledgeBases, nextKb],
+    });
+    await this.emitSettingsChanged();
+    const list = await this.listKnowledgeBases();
+    return list.find((k) => k.config.id === nextKb.id)!;
+  }
+
+  async updateKnowledgeBase(
+    id: string,
+    patch: Partial<Omit<KnowledgeBaseConfig, 'id'>>,
+  ): Promise<KnowledgeBaseRuntimeInfo> {
+    const idx = this.settings.knowledgeBases.findIndex((k) => k.id === id);
+    if (idx < 0) {
+      throw new VaultSecurityError(404, `Knowledge base not found: ${id}`);
+    }
+    const prev = this.settings.knowledgeBases[idx];
+    const nextName =
+      typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim().slice(0, 80) : prev.name;
+    const updated: KnowledgeBaseConfig = {
+      ...prev,
+      name: nextName,
+      includeFolders:
+        patch.includeFolders !== undefined ? sanitizeInputFolders(patch.includeFolders) : prev.includeFolders,
+      excludeFolders:
+        patch.excludeFolders !== undefined ? sanitizeInputFolders(patch.excludeFolders) : prev.excludeFolders,
+      tierPreset:
+        patch.tierPreset === 'l1-only' ||
+        patch.tierPreset === 'l1-l2' ||
+        patch.tierPreset === 'all' ||
+        patch.tierPreset === 'custom'
+          ? patch.tierPreset
+          : prev.tierPreset,
+      sourceMode:
+        patch.sourceMode === 'yolo-mirror' || patch.sourceMode === 'builtin'
+          ? patch.sourceMode
+          : prev.sourceMode,
+      ...(patch.yoloKbId !== undefined
+        ? patch.yoloKbId.trim()
+          ? { yoloKbId: patch.yoloKbId.trim() }
+          : { yoloKbId: undefined }
+        : {}),
+      ...(patch.yoloKbIds !== undefined
+        ? {
+            yoloKbIds: patch.yoloKbIds.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()),
+          }
+        : {}),
+      ...(patch.writeWhitelistFolders !== undefined
+        ? { writeWhitelistFolders: sanitizeInputFolders(patch.writeWhitelistFolders) }
+        : {}),
+    };
+
+    const nextKbs = [...this.settings.knowledgeBases];
+    nextKbs[idx] = updated;
+    this.updateSettings({
+      knowledgeBases: nextKbs,
+      ...(id === this.settings.activeKbId ? { tierPreset: updated.tierPreset } : {}),
+    });
+    await this.emitSettingsChanged();
+    const list = await this.listKnowledgeBases();
+    return list.find((k) => k.config.id === id)!;
+  }
+
+  async deleteKnowledgeBase(id: string): Promise<{ deleted: true; activeKbId: string }> {
+    if (this.settings.knowledgeBases.length <= 1) {
+      throw new VaultSecurityError(400, 'Cannot delete the last remaining knowledge base');
+    }
+    const idx = this.settings.knowledgeBases.findIndex((k) => k.id === id);
+    if (idx < 0) {
+      throw new VaultSecurityError(404, `Knowledge base not found: ${id}`);
+    }
+    const nextKbs = this.settings.knowledgeBases.filter((k) => k.id !== id);
+    const nextActive =
+      this.settings.activeKbId === id ? nextKbs[0] : this.resolveKb(this.settings.activeKbId);
+    this.updateSettings({
+      knowledgeBases: nextKbs,
+      activeKbId: nextActive.id,
+      tierPreset: nextActive.tierPreset,
+    });
+    await this.emitSettingsChanged();
+    return { deleted: true, activeKbId: nextActive.id };
+  }
+
+  async setActiveKnowledgeBase(id: string): Promise<VaultStatusPayload> {
+    const target = this.settings.knowledgeBases.find((k) => k.id === id);
+    if (!target) {
+      throw new VaultSecurityError(404, `Knowledge base not found: ${id}`);
+    }
+    this.updateSettings({
+      activeKbId: target.id,
+      tierPreset: target.tierPreset,
+    });
+    await this.emitSettingsChanged();
+    return this.getStatus();
+  }
+
+  cancelIndex(): { cancelled: boolean } {
+    if (!this.activeIndexAbort) return { cancelled: false };
+    this.activeIndexAbort.abort();
+    return { cancelled: true };
+  }
+
+  async clearIndex(): Promise<VaultStatusPayload> {
+    this.cancelIndex();
+    this.lexical.clear();
+    await this.vector.clear();
+    this.lexicalInitialized = true;
+    this.initialized = true;
+    this.pendingAutoOps.clear();
+    this.lastDegradedReason = null;
+    return this.getStatus();
+  }
+
+  private async checkPolicyFileDetected(): Promise<boolean> {
+    if (await this.host.fileExists('vault-policy.json')) return true;
+    const fallback = await this.host.readVaultPolicyFile().catch(() => null);
+    return Boolean(fallback);
+  }
+
   async getStatus(): Promise<VaultStatusPayload> {
     await this.ensureLexicalReady();
     const prevPresent = this.lastYoloDetection.present;
     await this.refreshYoloDetection();
-    if (prevPresent && !this.lastYoloDetection.present && this.settings.yoloEnabled && this.settings.backendPreference !== 'builtin') {
+    const activeKb = this.resolveKb();
+    if (prevPresent && !this.lastYoloDetection.present && this.shouldUseYoloForKb(activeKb)) {
       this.lastDegradedReason = 'YOLO plugin unloaded; using built-in retrieval';
     } else if (!prevPresent && this.lastYoloDetection.present) {
       this.lastDegradedReason = null;
     }
+
     const lexStats = this.lexical.getStats();
-    this.lastActiveBackend = this.resolvePlannedBackend();
+    const lexPaths = this.lexical.listIndexedPaths();
+    this.lastActiveBackend = this.resolvePlannedBackend(activeKb);
+    const kbs = this.settings.knowledgeBases.map((kb) =>
+      this.buildKbRuntimeInfo(kb, kb.id === activeKb.id, lexPaths, lexStats.lastUpdatedAt),
+    );
+    const policyFileDetected = await this.checkPolicyFileDetected();
+
+    let activeModelLabel = 'Built-in BM25 (CJK)';
+    let activeModelDimension: number | null = null;
+    let activeModelSource: 'yolo' | 'builtin-vector' | 'builtin-bm25' = 'builtin-bm25';
+    if (this.lastActiveBackend === 'yolo-hybrid' && this.lastYoloDetection.present) {
+      activeModelSource = 'yolo';
+      activeModelDimension = this.lastYoloDetection.embeddingDimension ?? null;
+      const modelTitle =
+        this.lastYoloDetection.embeddingModelName ||
+        this.lastYoloDetection.embeddingModelId ||
+        'YOLO Semantic';
+      activeModelLabel = activeModelDimension
+        ? `YOLO · ${modelTitle} (${activeModelDimension}d)`
+        : `YOLO · ${modelTitle}`;
+    } else if (this.settings.embedding.enabled) {
+      activeModelSource = 'builtin-vector';
+      const dim = this.vector.getDimension();
+      activeModelDimension = dim > 0 ? dim : null;
+      activeModelLabel = activeModelDimension
+        ? `${this.settings.embedding.model} (${activeModelDimension}d)`
+        : this.settings.embedding.model;
+    }
+
+    const totalPending = Math.max(
+      this.pendingAutoOps.size,
+      kbs.find((k) => k.active)?.pendingChanges ?? 0,
+    );
 
     return {
       vaultName: this.host.getVaultName(),
@@ -257,10 +775,20 @@ export class VaultKnowledgeModule {
       activeBackend: this.lastActiveBackend,
       tierPreset: this.settings.tierPreset,
       backendPreference: this.settings.backendPreference,
+      activeKbId: activeKb.id,
+      knowledgeBases: kbs,
+      activeModelLabel,
+      activeModelDimension,
+      activeModelSource,
+      autoUpdateEnabled: this.settings.retrieval.autoUpdateEnabled,
+      indexing: this.indexingRunning,
+      pendingChanges: totalPending,
+      lastUpdatedAt: lexStats.lastUpdatedAt,
       indexedCount: lexStats.indexedCount,
       vectorIndexedCount: this.vector.getChunkCount(),
       cacheBytes: lexStats.cacheBytes,
       policyLoaded: this.settings.policyLoaded,
+      policyFileDetected,
       policySourcePath: this.settings.policySourcePath,
       yoloDetected: this.lastYoloDetection,
       yoloEnabled: this.settings.yoloEnabled,
@@ -268,6 +796,9 @@ export class VaultKnowledgeModule {
       degradedReason: this.lastDegradedReason,
       defaultWriteFolder: this.settings.defaultWriteFolder,
       folders: this.host.listFolders(),
+      retrieval: { ...this.settings.retrieval },
+      chunkSize: this.settings.embedding.chunkSize,
+      chunkOverlap: this.settings.embedding.chunkOverlap,
     };
   }
 
@@ -285,8 +816,14 @@ export class VaultKnowledgeModule {
       };
     }
 
-    const tierPreset: TierPreset = req.tierPreset ?? this.settings.tierPreset;
-    const limit = Math.max(1, Math.min(50, req.limit ?? 12));
+    const kb = this.resolveKb(req.kbId);
+    const effectivePolicy = this.effectivePolicyForKb(kb);
+    const tierPreset: TierPreset = req.tierPreset ?? kb.tierPreset ?? this.settings.tierPreset;
+    const limit = Math.max(1, Math.min(50, req.limit ?? this.settings.retrieval.topK ?? 10));
+    const minSim =
+      typeof req.minSimilarity === 'number' && Number.isFinite(req.minSimilarity)
+        ? Math.max(0, Math.min(1, req.minSimilarity))
+        : this.settings.retrieval.minSimilarity;
     const query = (req.query ?? '').trim();
     const mode = req.mode ?? 'hybrid';
 
@@ -303,7 +840,7 @@ export class VaultKnowledgeModule {
         }
         if (!normPath.toLowerCase().endsWith('.md')) continue;
         const content = await this.host.readNote(normPath);
-        const cls = await this.classifyWithRawFallback({ ...meta, path: normPath }, content);
+        const cls = await this.classifyWithRawFallback({ ...meta, path: normPath }, content, effectivePolicy);
         if (!isAllowedByTierPreset(cls, tierPreset)) continue;
         if (!matchesRequestFilters(normPath, cls.tags, req)) continue;
         const body = content ? stripFrontmatter(content).body.replace(/\s+/g, ' ').trim() : '';
@@ -321,10 +858,10 @@ export class VaultKnowledgeModule {
         });
         if (hits.length >= limit) break;
       }
-      return { results: hits, activeBackend: this.resolvePlannedBackend(), degradedReason: this.lastDegradedReason };
+      return { results: hits, activeBackend: this.resolvePlannedBackend(kb), degradedReason: this.lastDegradedReason };
     }
 
-    const scope = buildScopeForPreset(this.settings.policy, tierPreset, req.folders, req.excludePaths);
+    const scope = buildScopeForPreset(effectivePolicy, tierPreset, req.folders, req.excludePaths);
     const overFetch = Math.max(limit * 4, 24);
     const rrfLists: Array<{ backend: 'bm25' | 'vector' | 'yolo'; items: RawSearchCandidate[] }> = [];
 
@@ -333,10 +870,7 @@ export class VaultKnowledgeModule {
       if (bm25Hits.length > 0) rrfLists.push({ backend: 'bm25', items: bm25Hits });
     }
 
-    const wantYolo =
-      mode !== 'lexical' &&
-      this.settings.yoloEnabled &&
-      this.settings.backendPreference !== 'builtin';
+    const wantYolo = mode !== 'lexical' && this.shouldUseYoloForKb(kb);
     let yoloWorked = false;
     let vectorWorked = false;
     let degradedReason: string | null = null;
@@ -344,11 +878,13 @@ export class VaultKnowledgeModule {
     if (wantYolo) {
       await this.refreshYoloDetection();
       if (this.lastYoloDetection.present) {
+        const kbIds = this.targetYoloKbIdsForKb(kb);
         const yoloOutcome = await this.yolo.search({
           query,
           limit: overFetch,
-          kbId: this.settings.yoloKbId || undefined,
+          kbIds,
           scope,
+          minSimilarity: minSim,
         });
         if (yoloOutcome.ok) {
           yoloWorked = true;
@@ -360,15 +896,19 @@ export class VaultKnowledgeModule {
           degradedReason = yoloOutcome.reason ?? 'YOLO retrieval unavailable';
           this.lastDegradedReason = degradedReason;
         }
-      } else if (this.settings.backendPreference === 'yolo') {
+      } else if (this.settings.backendPreference === 'yolo' || kb.sourceMode === 'yolo-mirror') {
         degradedReason = 'YOLO plugin not detected; using built-in retrieval';
         this.lastDegradedReason = degradedReason;
       }
     }
 
-    if (mode !== 'lexical' && this.settings.embedding.enabled && (!yoloWorked || this.settings.backendPreference === 'builtin')) {
+    if (
+      mode !== 'lexical' &&
+      this.settings.embedding.enabled &&
+      (!yoloWorked || this.settings.backendPreference === 'builtin' || kb.sourceMode === 'builtin')
+    ) {
       try {
-        const vecHits = await this.vector.search({ query, limit: overFetch });
+        const vecHits = await this.vector.search({ query, limit: overFetch, minSimilarity: minSim });
         vectorWorked = true;
         if (vecHits.length > 0) rrfLists.push({ backend: 'vector', items: vecHits });
       } catch (err) {
@@ -401,7 +941,7 @@ export class VaultKnowledgeModule {
       }
       const meta = this.host.getMarkdownMeta(normPath);
       if (!meta) continue;
-      const cls = await this.classifyWithRawFallback(meta);
+      const cls = await this.classifyWithRawFallback(meta, undefined, effectivePolicy);
       if (!isAllowedByTierPreset(cls, tierPreset)) continue;
       if (!matchesRequestFilters(meta.path, cls.tags, req)) continue;
 
@@ -409,6 +949,7 @@ export class VaultKnowledgeModule {
         path: meta.path,
         title: meta.basename,
         lineRange: item.lineRange,
+        ...(typeof item.page === 'number' ? { page: item.page } : {}),
         snippet: item.snippet,
         score: item.score,
         sourceTier: cls.sourceTier,
@@ -430,8 +971,10 @@ export class VaultKnowledgeModule {
     degradedReason: string | null;
   }> {
     await this.ensureLexicalReady();
+    const kb = this.resolveKb(req.kbId);
+    const effectivePolicy = this.effectivePolicyForKb(kb);
     const srcPath = assertMarkdownPath(assertWithinVaultRoot(this.host.getVaultBasePath(), req.path));
-    if (isPathIgnoredByPolicy(srcPath, this.settings.policy)) {
+    if (isPathIgnoredByPolicy(srcPath, effectivePolicy)) {
       throw new VaultSecurityError(403, `Note is excluded by vault policy: ${srcPath}`);
     }
     const srcMeta = this.host.getMarkdownMeta(srcPath);
@@ -439,8 +982,12 @@ export class VaultKnowledgeModule {
       throw new VaultSecurityError(404, `Note not found: ${srcPath}`);
     }
 
-    const tierPreset: TierPreset = req.tierPreset ?? this.settings.tierPreset;
-    const limit = Math.max(1, Math.min(30, req.limit ?? 8));
+    const tierPreset: TierPreset = req.tierPreset ?? kb.tierPreset ?? this.settings.tierPreset;
+    const limit = Math.max(1, Math.min(30, req.limit ?? Math.min(30, this.settings.retrieval.topK || 8)));
+    const minSim =
+      typeof req.minSimilarity === 'number' && Number.isFinite(req.minSimilarity)
+        ? Math.max(0, Math.min(1, req.minSimilarity))
+        : this.settings.retrieval.minSimilarity;
     const includeOutlinks = req.includeOutlinks !== false;
     const includeBacklinks = req.includeBacklinks !== false;
     const includeSemantic = req.includeSemantic !== false;
@@ -467,19 +1014,20 @@ export class VaultKnowledgeModule {
 
     const semanticCandidates = new Map<string, RawSearchCandidate>();
     let degradedReason: string | null = this.lastDegradedReason;
-    let activeBackend: ActiveBackend = this.resolvePlannedBackend();
+    let activeBackend: ActiveBackend = this.resolvePlannedBackend(kb);
 
     if (includeSemantic) {
       degradedReason = null;
       activeBackend = 'builtin-bm25';
       let simDone = false;
-      if (this.settings.yoloEnabled && this.settings.backendPreference !== 'builtin') {
+      if (this.shouldUseYoloForKb(kb)) {
         await this.refreshYoloDetection();
         if (this.lastYoloDetection.present) {
           const yoloSim = await this.yolo.findSimilar({
             path: srcPath,
             limit: limit * 3,
-            kbId: this.settings.yoloKbId || undefined,
+            kbIds: this.targetYoloKbIdsForKb(kb),
+            minSimilarity: minSim,
           });
           if (yoloSim.ok) {
             simDone = true;
@@ -495,7 +1043,7 @@ export class VaultKnowledgeModule {
 
       if (!simDone && this.settings.embedding.enabled) {
         try {
-          const vecSim = await this.vector.findSimilar({ path: srcPath, limit: limit * 3 });
+          const vecSim = await this.vector.findSimilar({ path: srcPath, limit: limit * 3, minSimilarity: minSim });
           if (vecSim.length > 0) {
             simDone = true;
             activeBackend = 'builtin-hybrid';
@@ -530,7 +1078,7 @@ export class VaultKnowledgeModule {
       if (!meta) continue;
       const rawContent = await this.host.readNote(normPath);
       if (rawContent === null) continue;
-      const cls = await this.classifyWithRawFallback(meta, rawContent);
+      const cls = await this.classifyWithRawFallback(meta, rawContent, effectivePolicy);
       if (!isAllowedByTierPreset(cls, tierPreset)) continue;
 
       const relation = relationMap.get(normPath) ?? 'semantic';
@@ -550,6 +1098,7 @@ export class VaultKnowledgeModule {
         score: Number(((sem?.score ?? 0.5) + relationBonus).toFixed(6)),
         mtime: meta.mtime,
         lineRange: sem?.lineRange ?? [1, 1],
+        ...(typeof sem?.page === 'number' ? { page: sem.page } : {}),
       });
     }
 
@@ -646,8 +1195,8 @@ export class VaultKnowledgeModule {
     return { ok: true, path: norm };
   }
 
-  private assertWriteFolderAllowed(folderRel: string): void {
-    const whitelist = this.settings.policy.writeWhitelistFolders;
+  private assertWriteFolderAllowed(folderRel: string, policy: VaultPolicyConfig): void {
+    const whitelist = policy.writeWhitelistFolders;
     if (!whitelist || whitelist.length === 0) return;
     const normalizedFolder = folderRel.toLowerCase();
     const ok = whitelist.some((allowed) => {
@@ -668,6 +1217,7 @@ export class VaultKnowledgeModule {
       throw new VaultSecurityError(400, 'Note content must not be empty');
     }
 
+    const activePolicy = this.effectivePolicyForKb(this.resolveKb());
     const basePath = this.host.getVaultBasePath();
     const now = new Date();
     const refs = buildReferencesSection(req.sourcePaths);
@@ -678,18 +1228,18 @@ export class VaultKnowledgeModule {
       if (folderNorm) {
         assertWithinVaultRoot(basePath, folderNorm);
       }
-      this.assertWriteFolderAllowed(folderNorm);
+      this.assertWriteFolderAllowed(folderNorm, activePolicy);
 
       const safeFile = sanitizeNoteFileName(req.fileName ?? 'thoughtdag-note');
       const targetRel = folderNorm ? `${folderNorm}/${safeFile}` : safeFile;
       assertMarkdownPath(assertWithinVaultRoot(basePath, targetRel));
 
-      if (isPathIgnoredByPolicy(targetRel, this.settings.policy, { ignoreIncludeRules: true })) {
+      if (isPathIgnoredByPolicy(targetRel, activePolicy, { ignoreIncludeRules: true })) {
         throw new VaultSecurityError(403, `Target path is excluded by vault policy: ${targetRel}`);
       }
       const writeCls = classifyNote(
         { path: targetRel, frontmatter: {}, tags: extractTagsFromContent(rawBody) },
-        { ...this.settings.policy, includeFolders: [], includeTags: [] },
+        { ...activePolicy, includeFolders: [], includeTags: [] },
       );
       if (writeCls.ignored || writeCls.sourceTier === 'ignore') {
         throw new VaultSecurityError(403, `Target note is excluded by vault policy: ${targetRel}`);
@@ -736,9 +1286,9 @@ export class VaultKnowledgeModule {
         })();
     const targetRel = assertMarkdownPath(assertWithinVaultRoot(basePath, rawTarget));
     const parentFolder = targetRel.includes('/') ? targetRel.slice(0, targetRel.lastIndexOf('/')) : '';
-    this.assertWriteFolderAllowed(parentFolder);
+    this.assertWriteFolderAllowed(parentFolder, activePolicy);
 
-    if (isPathIgnoredByPolicy(targetRel, this.settings.policy)) {
+    if (isPathIgnoredByPolicy(targetRel, activePolicy)) {
       throw new VaultSecurityError(403, `Target path is excluded by vault policy: ${targetRel}`);
     }
 
@@ -757,15 +1307,15 @@ export class VaultKnowledgeModule {
       frontmatter: {},
     };
     const existingContent = await this.host.readNote(targetRel);
-    const existingCls = await this.classifyWithRawFallback(existingMeta, existingContent);
+    const existingCls = await this.classifyWithRawFallback(existingMeta, existingContent, activePolicy);
     if (existingCls.ignored || existingCls.sourceTier === 'ignore') {
       throw new VaultSecurityError(403, `Target note is excluded by vault policy: ${targetRel}`);
     }
-    if (this.settings.policy.excludeTags.length > 0) {
+    if (activePolicy.excludeTags.length > 0) {
       const appendTags = extractTagsFromContent(rawBody);
-      const excludedSet = new Set(this.settings.policy.excludeTags.map((tg) => tg.trim().replace(/^#/, '').toLowerCase()));
+      const excludedSet = new Set(activePolicy.excludeTags.map((tg) => tg.trim().replace(/^#/, '').toLowerCase()));
       if (appendTags.some((tg) => excludedSet.has(tg))) {
-        throw new VaultSecurityError(403, `Appended content contains excluded tag`);
+        throw new VaultSecurityError(403, 'Appended content contains excluded tag');
       }
     }
 
@@ -782,21 +1332,51 @@ export class VaultKnowledgeModule {
     };
   }
 
-  async reindex(opts?: { full?: boolean; importPolicy?: boolean }): Promise<VaultStatusPayload> {
+  async reindex(opts?: {
+    full?: boolean;
+    importPolicy?: boolean;
+    action?: 'sync' | 'rebuild' | 'clear' | 'cancel';
+  }): Promise<VaultStatusPayload> {
+    if (opts?.action === 'cancel') {
+      this.cancelIndex();
+      return this.getStatus();
+    }
+    if (opts?.action === 'clear') {
+      return this.clearIndex();
+    }
+
+    const full = Boolean(opts?.full) || opts?.action === 'rebuild';
     this.lastDegradedReason = null;
     this.yolo.clearDegradedReason();
     if (opts?.importPolicy) {
       await this.importVaultPolicy();
     }
-    await this.lexical.sync(Boolean(opts?.full));
-    this.initialized = true;
-    if (this.settings.embedding.enabled) {
-      try {
-        await this.vector.sync(Boolean(opts?.full));
-      } catch (err) {
-        this.lastDegradedReason = `Embedding sync unavailable: ${err instanceof Error ? err.message : String(err)}`;
+
+    this.cancelIndex();
+    const ac = new AbortController();
+    this.activeIndexAbort = ac;
+    this.indexingRunning = true;
+
+    try {
+      await this.lexical.sync(full);
+      this.lexicalInitialized = true;
+      this.initialized = true;
+      this.pendingAutoOps.clear();
+      if (this.settings.embedding.enabled) {
+        try {
+          await this.vector.sync(full, {
+            signal: ac.signal,
+            concurrency: this.settings.retrieval.embeddingConcurrency,
+          });
+        } catch (err) {
+          this.lastDegradedReason = `Embedding sync unavailable: ${err instanceof Error ? err.message : String(err)}`;
+        }
       }
+    } finally {
+      if (this.activeIndexAbort === ac) this.activeIndexAbort = null;
+      this.indexingRunning = false;
     }
+
     return this.getStatus();
   }
 }

@@ -22,6 +22,8 @@ export default function VaultQuickSearchModal({
   const open = useVaultStore((s) => s.quickSearchOpen);
   const setOpen = useVaultStore((s) => s.setQuickSearchOpen);
   const tierPreset = useVaultStore((s) => s.tierPreset);
+  const activeKbId = useVaultStore((s) => s.activeKbId);
+  const topK = useVaultStore((s) => s.status?.retrieval?.topK);
   const locateNode = useVaultStore((s) => s.locateNode);
 
   const [query, setQuery] = useState('');
@@ -47,7 +49,8 @@ export default function VaultQuickSearchModal({
         query: query.trim(),
         mode: 'hybrid',
         tierPreset,
-        limit: 16,
+        kbId: activeKbId,
+        limit: topK ?? 16,
       })
         .then((res) => {
           if (reqSeq.current !== seq) return;
@@ -62,7 +65,7 @@ export default function VaultQuickSearchModal({
         });
     }, delay);
     return () => clearTimeout(timer);
-  }, [open, query, tierPreset]);
+  }, [open, query, tierPreset, activeKbId, topK]);
 
   const close = () => {
     setOpen(false);

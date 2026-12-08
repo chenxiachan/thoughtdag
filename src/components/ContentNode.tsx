@@ -234,37 +234,56 @@ export default function ContentNode({ id, data, selected }: NodeProps<ThoughtNod
               >
                 {t(vaultTierStyle.labelKey)}
               </span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void openVaultNote(vaultSource.path, vaultSource.startLine);
-                }}
-                title={t('vault.openInObsidian')}
-                data-vault-path-btn
-                className="text-2xs font-mono text-accent bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded-md truncate max-w-[145px] transition-colors shrink"
-              >
-                {vaultSource.path}
-              </button>
-              {vaultStale && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void refreshVaultNoteCard(id);
-                  }}
-                  title={t('vault.refreshNote')}
-                  data-vault-refresh-btn
-                  className="text-2xs bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 px-1.5 py-0.5 rounded-md flex items-center gap-1 font-medium shrink-0 transition-colors"
-                >
-                  <RefreshCw size={10} strokeWidth={2} /> {t('vault.noteUpdated')}
-                </button>
+              {vaultSource.path ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void openVaultNote(vaultSource.path, vaultSource.startLine);
+                    }}
+                    title={t('vault.openInObsidian')}
+                    data-vault-path-btn
+                    className="text-2xs font-mono text-accent bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded-md truncate max-w-[145px] transition-colors shrink"
+                  >
+                    {vaultSource.path}
+                  </button>
+                  {vaultStale && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void refreshVaultNoteCard(id);
+                      }}
+                      title={t('vault.refreshNote')}
+                      data-vault-refresh-btn
+                      className="text-2xs bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 px-1.5 py-0.5 rounded-md flex items-center gap-1 font-medium shrink-0 transition-colors"
+                    >
+                      <RefreshCw size={10} strokeWidth={2} /> {t('vault.noteUpdated')}
+                    </button>
+                  )}
+                </>
+              ) : (
+                vaultSource.externalUrl && (
+                  <a
+                    href={vaultSource.externalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    title={t('vault.openExternalSource')}
+                    data-external-source-link
+                    className="text-2xs font-mono text-accent bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded-md inline-flex items-center gap-1 truncate max-w-[155px] transition-colors shrink"
+                  >
+                    <span className="truncate">{vaultSource.platform || vaultSource.searchEngine || 'External'}</span>
+                    <ExternalLink size={10} strokeWidth={1.75} className="shrink-0" />
+                  </a>
+                )
               )}
             </>
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
-          {vaultSource && !isViewerMode && (
+          {vaultSource && vaultSource.path && !isViewerMode && (
             <button
               type="button"
               onClick={(e) => {

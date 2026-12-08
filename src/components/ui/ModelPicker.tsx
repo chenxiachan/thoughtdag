@@ -14,6 +14,7 @@ const runtimeLabelOf = (id: string): string => { const rt = runtimeOf(id); if (r
 const loadOpenRuntimes = (): Set<string> => { try { const v = JSON.parse(localStorage.getItem(OPEN_RUNTIMES_KEY) ?? '[]'); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); } };
 import { refreshStoredProviders, pushProviders, storedProviders } from '../../lib/runtime-providers';
 import { IN_HARNESS, IN_OBSIDIAN } from '../../lib/embedded';
+import { openObsidianPluginSettings } from '../../lib/obsidian-search';
 import { apiVisionModels } from '../../lib/background-model';
 import { fmt } from '../../i18n';
 import { useT } from '../../i18n';
@@ -411,8 +412,25 @@ function GlobalCapabilities() {
               would be dead controls there (#72) */}
           {caps?.webSearch && IN_HARNESS ? (
             <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t('caps.webSearchViaInterface')}</p>
-          ) : caps?.webSearch && IN_OBSIDIAN ? (
-            <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t('caps.webSearchViaGateway')}</p>
+          ) : IN_OBSIDIAN ? (
+            <div className="mt-0.5 space-y-1">
+              <p className="text-2xs text-ink-faint leading-relaxed">
+                {caps?.webSearch
+                  ? fmt(t('caps.webSearchObsidianActive'), { engine: caps.searchEngine })
+                  : t('caps.webSearchOffHost')}
+              </p>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openObsidianPluginSettings();
+                }}
+                data-obsidian-open-search-settings
+                className="text-2xs text-accent hover:underline"
+              >
+                {t('caps.configureSearchServices')}
+              </button>
+            </div>
           ) : caps?.webSearch ? (
             <select
               value={searchEnginePref}
@@ -428,7 +446,7 @@ function GlobalCapabilities() {
               {(caps.deepseekSearch || searchEnginePref === 'deepseek') && <option value="deepseek">{t('caps.engineDeepseek')}</option>}
             </select>
           ) : (
-            <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t(IN_HARNESS || IN_OBSIDIAN ? 'caps.webSearchOffHost' : 'caps.webSearchOff')}</p>
+            <p className="text-2xs text-ink-faint leading-relaxed mt-0.5">{t(IN_HARNESS ? 'caps.webSearchOffHost' : 'caps.webSearchOff')}</p>
           )}
           {!IN_HARNESS && !IN_OBSIDIAN && caps?.webSearch && searchEnginePref === 'anysearch' && anysearchKeyRow('caps.anysearchHintQuota')}
           {!IN_HARNESS && !IN_OBSIDIAN && caps?.webSearch && searchEnginePref === 'deepseek' && (
@@ -437,9 +455,9 @@ function GlobalCapabilities() {
           {!IN_HARNESS && !IN_OBSIDIAN && !caps?.webSearch && anysearchKeyRow('caps.anysearchHintEnable')}
         </div>
       </div>
-      {!IN_OBSIDIAN && (
+      {(!IN_OBSIDIAN || caps?.scholarSearch) && (
         <div className="px-3 py-1 flex items-start gap-2">
-          {dot(true)}
+          {dot(!IN_OBSIDIAN || Boolean(caps?.scholarSearch))}
           <p className="text-2xs text-ink-faint leading-relaxed flex-1">
             <span className="text-ink-muted font-medium">{t('caps.scholar')}</span>{' · '}{t('caps.scholarDesc')}
           </p>

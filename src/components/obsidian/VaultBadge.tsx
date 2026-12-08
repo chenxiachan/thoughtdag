@@ -18,9 +18,12 @@ export default function VaultBadge() {
   const loading = useVaultStore((s) => s.loading);
   const tierPreset = useVaultStore((s) => s.tierPreset);
   const backendPreference = useVaultStore((s) => s.backendPreference);
+  const activeKbId = useVaultStore((s) => s.activeKbId);
   const autoRetrieve = useVaultStore((s) => s.autoRetrieveBeforeAsk);
   const setTierPreset = useVaultStore((s) => s.setTierPreset);
   const setBackendPreference = useVaultStore((s) => s.setBackendPreference);
+  const setActiveKb = useVaultStore((s) => s.setActiveKb);
+  const importPolicy = useVaultStore((s) => s.importPolicy);
   const setAutoRetrieve = useVaultStore((s) => s.setAutoRetrieveBeforeAsk);
   const triggerReindex = useVaultStore((s) => s.triggerReindex);
   const setQuickSearchOpen = useVaultStore((s) => s.setQuickSearchOpen);
@@ -66,12 +69,16 @@ export default function VaultBadge() {
   if (!IN_OBSIDIAN) return null;
 
   const vaultName = status?.vaultName || 'Vault';
+  const kbs = status?.knowledgeBases ?? [];
+  const activeKb = kbs.find((k) => k.config.id === activeKbId) ?? kbs.find((k) => k.active);
+  const badgeLabel = kbs.length > 1 && activeKb ? activeKb.config.name : vaultName;
   const mounted = status?.mounted ?? true;
   const activeBackend = status?.activeBackend ?? 'builtin-bm25';
   const degraded = Boolean(status?.degradedReason);
+  const policyUnimported = Boolean(status?.policyFileDetected && !status?.policyLoaded);
   const dotCls = !mounted
     ? 'bg-ink-faint'
-    : degraded
+    : degraded || policyUnimported
       ? 'bg-amber-500'
       : 'bg-green-500';
 
@@ -92,7 +99,7 @@ export default function VaultBadge() {
       >
         <BookOpen size={14} strokeWidth={1.75} className="text-accent shrink-0" />
         <span className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`} />
-        <span className="font-medium max-w-[80px] truncate">{vaultName}</span>
+        <span className="font-medium max-w-[92px] truncate">{badgeLabel}</span>
         <span className="text-ink-faint">·</span>
         <span className="text-2xs text-ink-muted whitespace-nowrap">
           {mounted ? t(`vault.backend.${activeBackend}`) : t('vault.badgeUnmounted')}
@@ -109,22 +116,45 @@ export default function VaultBadge() {
           <div
             ref={popoverRef}
             style={{ top: popoverPos.top, left: popoverPos.left }}
-            className="fixed w-[296px] max-w-[calc(100vw-32px)] bg-card border border-line rounded-xl shadow-2xl p-3 z-[80] space-y-3"
+            className="fixed w-[312px] max-w-[calc(100vw-32px)] bg-card border border-line rounded-xl shadow-2xl p-3 z-[80] space-y-3"
             data-vault-popover
           >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              {degraded ? (
+              {degraded || policyUnimported ? (
                 <ShieldAlert size={14} className="text-amber-600 shrink-0" />
               ) : (
                 <ShieldCheck size={14} className="text-green-600 shrink-0" />
               )}
-              <span className="text-xs font-semibold text-ink truncate">{vaultName}</span>
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-ink truncate">{vaultName}</div>
+                {status?.activeModelLabel && (
+                  <div className="text-2xs text-ink-faint truncate">{status.activeModelLabel}</div>
+                )}
+              </div>
             </div>
-            <span className="text-2xs text-ink-faint font-mono">
-              {fmt(t('vault.statsDocs'), { n: status?.indexedCount ?? 0 })}
+            <span className="text-2xs text-ink-faint font-mono shrink-0">
+              {fmt(t('vault.statsDocs'), { n: activeKb?.indexedDocs ?? status?.indexedCount ?? 0 })}
             </span>
           </div>
+
+          {policyUnimported && (
+            <div
+              className="text-2xs text-amber-800 bg-amber-500/10 border border-amber-500/35 rounded-lg px-2.5 py-2 space-y-1.5"
+              data-vault-policy-warn
+            >
+              <p className="leading-snug">{t('vault.policyUnimportedWarn')}</p>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void importPolicy()}
+                data-vault-import-policy-btn
+                className="text-2xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 px-2 py-1 rounded-md transition-colors disabled:opacity-40"
+              >
+                {t('vault.policyImportBtn')}
+              </button>
+            </div>
+          )}
 
           {degraded && status?.degradedReason && (
             <div
@@ -132,6 +162,34 @@ export default function VaultBadge() {
               data-vault-degraded-banner
             >
               {fmt(t('vault.degradedNotice'), { reason: status.degradedReason })}
+            </div>
+          )}
+
+          {kbs.length > 0 && (
+            <div>
+              <div className="text-2xs text-ink-faint mb-1.5">{t('vault.kbLabel')}</div>
+              <div className="space-y-1 max-h-[120px] overflow-y-auto">
+                {kbs.map((kb) => {
+                  const isCur = kb.config.id === activeKbId;
+                  return (
+                    <button
+                      key={kb.config.id}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void setActiveKb(kb.config.id)}
+                      data-vault-kb-option={kb.config.id}
+                      className={`w-full text-left text-2xs px-2 py-1.5 rounded-lg border flex items-center justify-between gap-2 transition-colors ${
+                        isCur
+                          ? 'bg-accent/10 text-accent border-accent/40 font-medium'
+                          : 'border-line text-ink-muted hover:bg-wash'
+                      }`}
+                    >
+                      <span className="truncate">{kb.config.name}</span>
+                      <span className="text-2xs text-ink-faint font-mono shrink-0">{kb.indexedDocs}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 

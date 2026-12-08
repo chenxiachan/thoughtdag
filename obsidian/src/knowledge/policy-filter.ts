@@ -634,7 +634,8 @@ export function buildScopeForPreset(
   }
 
   return {
-    ...(folders && folders.length > 0 ? { folders } : {}),
+    files: [],
+    folders: folders && folders.length > 0 ? folders : [],
     exclude: [...exclude],
   };
 }

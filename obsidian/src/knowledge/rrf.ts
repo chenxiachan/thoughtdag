@@ -10,6 +10,7 @@ export interface FusedCandidate {
   score: number;
   snippet: string;
   lineRange: [number, number];
+  page?: number;
   backend: 'bm25' | 'vector' | 'yolo' | 'hybrid';
 }
 
@@ -26,6 +27,7 @@ export function fuseRrf(lists: RrfInputList[], k = 60): FusedCandidate[] {
       rrfScore: number;
       snippet: string;
       lineRange: [number, number];
+      page?: number;
       backends: Set<'bm25' | 'vector' | 'yolo'>;
       bestRawScore: number;
     }
@@ -41,6 +43,7 @@ export function fuseRrf(lists: RrfInputList[], k = 60): FusedCandidate[] {
           rrfScore: contrib,
           snippet: item.snippet,
           lineRange: item.lineRange,
+          ...(typeof item.page === 'number' ? { page: item.page } : {}),
           backends: new Set([list.backend]),
           bestRawScore: item.score,
         });
@@ -50,6 +53,7 @@ export function fuseRrf(lists: RrfInputList[], k = 60): FusedCandidate[] {
         if ((!existing.snippet && item.snippet) || item.score > existing.bestRawScore) {
           if (item.snippet) existing.snippet = item.snippet;
           if (item.lineRange[0] > 0) existing.lineRange = item.lineRange;
+          if (typeof item.page === 'number') existing.page = item.page;
           existing.bestRawScore = item.score;
         }
       }
@@ -66,6 +70,7 @@ export function fuseRrf(lists: RrfInputList[], k = 60): FusedCandidate[] {
         score: Number(entry.rrfScore.toFixed(6)),
         snippet: entry.snippet,
         lineRange: entry.lineRange,
+        ...(typeof entry.page === 'number' ? { page: entry.page } : {}),
         backend,
       };
     });

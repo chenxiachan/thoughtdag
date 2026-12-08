@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assertWithinVaultRoot } from './path-guard';
 import type { RawSearchCandidate, RetrievalAdapter, VaultFileMeta, VaultHostPort } from './types';
@@ -191,6 +191,30 @@ export class BuiltInLexicalAdapter implements RetrievalAdapter {
       cacheBytes: this.cacheBytes,
       lastUpdatedAt: this.lastUpdatedAt,
     };
+  }
+
+  listIndexedPaths(): string[] {
+    return [...this.docs.keys()];
+  }
+
+  clear(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.docs.clear();
+    this.postings.clear();
+    this.avgDocLen = 1;
+    this.cacheBytes = 0;
+    this.lastUpdatedAt = null;
+    const file = this.cacheFilePath();
+    if (file && existsSync(file)) {
+      try {
+        unlinkSync(file);
+      } catch {
+        /* ignore unlink errors */
+      }
+    }
   }
 
   private cacheFilePath(): string | null {

@@ -307,11 +307,58 @@ class IndexedDbVectorStore implements VectorStorePort {
   }
 }
 
-async function fetchEmbeddingsBatch(
+const MAX_EMBEDDING_RETRIES = 3;
+const DEFAULT_RETRY_BASE_MS = 400;
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Embedding sync aborted'));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Embedding sync aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(headerVal: string | string[] | undefined): number | null {
+  const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(30_000, Math.round(secs * 1000));
+  }
+  return null;
+}
+
+class RetryableEmbeddingError extends Error {
+  status: number;
+  retryAfterMs: number | null;
+  constructor(status: number, message: string, retryAfterMs: number | null) {
+    super(message);
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+async function fetchEmbeddingsOnce(
   cfg: EmbeddingConfig,
   inputs: string[],
-  timeoutMs = 20_000,
+  timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Float32Array[]> {
+  if (signal?.aborted) {
+    throw new Error('Embedding request aborted');
+  }
   const base = cfg.baseURL.replace(/\/+$/, '');
   const endpoint = base.endsWith('/embeddings') ? base : `${base}/embeddings`;
   const url = new URL(endpoint);
@@ -323,6 +370,7 @@ async function fetchEmbeddingsBatch(
   if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
 
   const rawBody = await new Promise<string>((resolve, reject) => {
+    let settled = false;
     const transport = url.protocol === 'https:' ? https : http;
     const req = transport.request(
       url,
@@ -331,19 +379,46 @@ async function fetchEmbeddingsBatch(
         const chunks: Buffer[] = [];
         res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         res.on('end', () => {
+          signal?.removeEventListener('abort', onAbort);
+          if (settled) return;
+          settled = true;
           const text = Buffer.concat(chunks).toString('utf8');
-          if ((res.statusCode ?? 500) >= 400) {
-            reject(new Error(`Embedding HTTP ${res.statusCode}: ${text.slice(0, 200)}`));
+          const status = res.statusCode ?? 500;
+          if (status === 429 || status === 503) {
+            const retryAfter = parseRetryAfterMs(res.headers['retry-after']);
+            reject(new RetryableEmbeddingError(status, `Embedding HTTP ${status}: ${text.slice(0, 200)}`, retryAfter));
+            return;
+          }
+          if (status >= 400) {
+            reject(new Error(`Embedding HTTP ${status}: ${text.slice(0, 200)}`));
             return;
           }
           resolve(text);
         });
       },
     );
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      req.destroy(new Error('Embedding request aborted'));
+      reject(new Error('Embedding request aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     req.on('timeout', () => {
-      req.destroy(new Error('Embedding request timed out'));
+      signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        req.destroy(new Error('Embedding request timed out'));
+        reject(new Error('Embedding request timed out'));
+      }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
     req.write(payload);
     req.end();
   });
@@ -363,12 +438,39 @@ async function fetchEmbeddingsBatch(
   throw new Error('Unexpected embeddings response payload');
 }
 
+async function fetchEmbeddingsBatch(
+  cfg: EmbeddingConfig,
+  inputs: string[],
+  opts?: { timeoutMs?: number; signal?: AbortSignal; retryBaseDelayMs?: number },
+): Promise<Float32Array[]> {
+  const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const baseDelay = opts?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_MS;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= MAX_EMBEDDING_RETRIES; attempt++) {
+    try {
+      return await fetchEmbeddingsOnce(cfg, inputs, timeoutMs, opts?.signal);
+    } catch (err) {
+      lastErr = err;
+      if (opts?.signal?.aborted) throw err;
+      if (err instanceof RetryableEmbeddingError && attempt < MAX_EMBEDDING_RETRIES) {
+        const delayMs = err.retryAfterMs !== null ? err.retryAfterMs : Math.min(30_000, baseDelay * Math.pow(2, attempt));
+        await sleepWithSignal(delayMs, opts?.signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 export class BuiltInVectorAdapter implements RetrievalAdapter {
   readonly id = 'vector' as const;
 
   private host: VaultHostPort;
   private getConfig: () => EmbeddingConfig;
   private getPolicy: () => VaultPolicyConfig;
+  private retryBaseDelayMs: number;
   private store: VectorStorePort;
   private chunksById = new Map<string, StoredVectorChunk>();
   private quantized: QuantizedEntry[] = [];
@@ -378,10 +480,12 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     host: VaultHostPort,
     getConfig: () => EmbeddingConfig,
     getPolicy: () => VaultPolicyConfig = () => DEFAULT_POLICY_CONFIG,
+    opts?: { retryBaseDelayMs?: number },
   ) {
     this.host = host;
     this.getConfig = getConfig;
     this.getPolicy = getPolicy;
+    this.retryBaseDelayMs = opts?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_MS;
     this.store =
       typeof indexedDB !== 'undefined'
         ? new IndexedDbVectorStore(host.getVaultId())
@@ -390,6 +494,50 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
 
   getChunkCount(): number {
     return this.chunksById.size;
+  }
+
+  getDimension(): number {
+    for (const c of this.chunksById.values()) {
+      if (c.vector.length > 0) return c.vector.length;
+    }
+    return 0;
+  }
+
+  getStats(pathFilter?: (p: string) => boolean): {
+    docCount: number;
+    chunkCount: number;
+    vectorBytes: number;
+    estimatedMb: number;
+    dimension: number;
+  } {
+    const docs = new Set<string>();
+    let chunkCount = 0;
+    let dimension = 0;
+    for (const chunk of this.chunksById.values()) {
+      if (pathFilter && !pathFilter(chunk.path)) continue;
+      docs.add(chunk.path);
+      chunkCount++;
+      if (dimension === 0 && chunk.vector.length > 0) {
+        dimension = chunk.vector.length;
+      }
+    }
+    if (dimension === 0) dimension = this.getDimension();
+    const vectorBytes = chunkCount * dimension * 4;
+    const estimatedMb = dimension > 0 ? Number(((chunkCount * (dimension + 4)) / 1e6).toFixed(2)) : 0;
+    return {
+      docCount: docs.size,
+      chunkCount,
+      vectorBytes,
+      estimatedMb,
+      dimension,
+    };
+  }
+
+  async clear(): Promise<void> {
+    await this.store.clearAll();
+    this.chunksById.clear();
+    this.quantized = [];
+    this.loadedModel = '';
   }
 
   private rebuildQuantized(): void {
@@ -411,7 +559,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     this.rebuildQuantized();
   }
 
-  async sync(full = false): Promise<void> {
+  async sync(full = false, opts?: { signal?: AbortSignal; concurrency?: number }): Promise<void> {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.baseURL || !cfg.model) return;
     if (full) {
@@ -433,7 +581,16 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     const policy = this.getPolicy();
     const metas = this.host.listMarkdownMeta();
     const livePaths = new Set<string>();
+    const tasks: Array<{
+      normPath: string;
+      basename: string;
+      mtime: number;
+      split: MarkdownChunk[];
+      prev?: StoredVectorChunk[];
+    }> = [];
+
     for (const meta of metas) {
+      if (opts?.signal?.aborted) break;
       let normPath: string;
       try {
         normPath = assertWithinVaultRoot(this.host.getVaultBasePath(), meta.path);
@@ -472,26 +629,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       livePaths.add(normPath);
       const split = splitMarkdownChunks(raw, cfg.chunkSize, cfg.chunkOverlap);
       if (split.length === 0) continue;
-
-      const vectors = await fetchEmbeddingsBatch(
-        cfg,
-        split.map((s) => `${meta.basename}\n${s.text}`),
-      );
-      const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
-        id: `${cfg.model}::${normPath}#${s.chunkIndex}`,
-        path: normPath,
-        model: cfg.model,
-        mtime: meta.mtime,
-        chunkIndex: s.chunkIndex,
-        startLine: s.startLine,
-        endLine: s.endLine,
-        contentHash: s.contentHash,
-        snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
-        vector: vectors[idx] ?? new Float32Array(0),
-      }));
-      await this.store.replaceForPath(normPath, cfg.model, nextChunks);
-      for (const old of prev ?? []) this.chunksById.delete(old.id);
-      for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
+      tasks.push({ normPath, basename: meta.basename, mtime: meta.mtime, split, prev });
     }
 
     for (const p of existingByPath.keys()) {
@@ -501,8 +639,51 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       }
     }
 
+    const concurrency = Math.max(1, Math.min(24, Math.round(opts?.concurrency ?? 10)));
+    let nextIdx = 0;
+    let workerError: unknown = null;
+    const workerCount = Math.min(concurrency, tasks.length);
+
+    if (workerCount > 0 && !opts?.signal?.aborted) {
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (!opts?.signal?.aborted && !workerError) {
+          const idx = nextIdx++;
+          if (idx >= tasks.length) break;
+          const task = tasks[idx];
+          try {
+            const vectors = await fetchEmbeddingsBatch(
+              cfg,
+              task.split.map((s) => `${task.basename}\n${s.text}`),
+              { signal: opts?.signal, retryBaseDelayMs: this.retryBaseDelayMs },
+            );
+            const nextChunks: StoredVectorChunk[] = task.split.map((s, chunkIdx) => ({
+              id: `${cfg.model}::${task.normPath}#${s.chunkIndex}`,
+              path: task.normPath,
+              model: cfg.model,
+              mtime: task.mtime,
+              chunkIndex: s.chunkIndex,
+              startLine: s.startLine,
+              endLine: s.endLine,
+              contentHash: s.contentHash,
+              snippet: s.text.replace(/\s+/g, ' ').trim().slice(0, 220),
+              vector: vectors[chunkIdx] ?? new Float32Array(0),
+            }));
+            await this.store.replaceForPath(task.normPath, cfg.model, nextChunks);
+            for (const old of task.prev ?? []) this.chunksById.delete(old.id);
+            for (const nc of nextChunks) this.chunksById.set(nc.id, nc);
+          } catch (err) {
+            if (!workerError) workerError = err;
+            break;
+          }
+        }
+      });
+      await Promise.all(workers);
+    }
+
     this.loadedModel = cfg.model;
     this.rebuildQuantized();
+    if (workerError) throw workerError;
+    if (opts?.signal?.aborted) throw new Error('Embedding sync aborted');
   }
 
   async upsertPath(relPath: string): Promise<void> {
@@ -546,6 +727,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     const vectors = await fetchEmbeddingsBatch(
       cfg,
       split.map((s) => `${meta.basename}\n${s.text}`),
+      { retryBaseDelayMs: this.retryBaseDelayMs },
     );
     const nextChunks: StoredVectorChunk[] = split.map((s, idx) => ({
       id: `${cfg.model}::${normPath}#${s.chunkIndex}`,
@@ -579,7 +761,12 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
     if (removed) this.rebuildQuantized();
   }
 
-  private scoreVector(queryVec: Float32Array, limit: number, excludePath?: string): RawSearchCandidate[] {
+  private scoreVector(
+    queryVec: Float32Array,
+    limit: number,
+    excludePath?: string,
+    minSimilarity = 0,
+  ): RawSearchCandidate[] {
     if (this.quantized.length === 0 || queryVec.length === 0) return [];
     const { q: qQuery, scale: qScale } = quantizeInt8(queryVec);
     const shortlistLimit = Math.max(limit * 4, 32);
@@ -597,6 +784,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       const chunk = this.chunksById.get(cand.id);
       if (!chunk || chunk.vector.length === 0) continue;
       const exact = dotFloat32(queryVec, chunk.vector);
+      if (minSimilarity > 0 && exact < minSimilarity) continue;
       const prev = byPath.get(chunk.path);
       if (!prev || exact > prev.score) {
         byPath.set(chunk.path, {
@@ -614,17 +802,20 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       .slice(0, limit);
   }
 
-  async search(opts: { query: string; limit: number }): Promise<RawSearchCandidate[]> {
+  async search(opts: { query: string; limit: number; minSimilarity?: number }): Promise<RawSearchCandidate[]> {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.baseURL || !cfg.model) return [];
     await this.ensureLoaded(cfg.model);
     if (this.chunksById.size === 0 || !opts.query.trim()) return [];
-    const [qVec] = await fetchEmbeddingsBatch(cfg, [opts.query.trim()]);
+    const [qVec] = await fetchEmbeddingsBatch(cfg, [opts.query.trim()], {
+      retryBaseDelayMs: this.retryBaseDelayMs,
+    });
     if (!qVec) return [];
-    return this.scoreVector(qVec, Math.max(1, opts.limit || 12));
+    const minSim = typeof opts.minSimilarity === 'number' && Number.isFinite(opts.minSimilarity) ? opts.minSimilarity : 0;
+    return this.scoreVector(qVec, Math.max(1, opts.limit || 12), undefined, minSim);
   }
 
-  async findSimilar(opts: { path: string; limit: number }): Promise<RawSearchCandidate[]> {
+  async findSimilar(opts: { path: string; limit: number; minSimilarity?: number }): Promise<RawSearchCandidate[]> {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.baseURL || !cfg.model) return [];
     await this.ensureLoaded(cfg.model);
@@ -638,6 +829,7 @@ export class BuiltInVectorAdapter implements RetrievalAdapter {
       }
     }
     const queryVec = l2Normalize(mean);
-    return this.scoreVector(queryVec, Math.max(1, opts.limit || 12), opts.path);
+    const minSim = typeof opts.minSimilarity === 'number' && Number.isFinite(opts.minSimilarity) ? opts.minSimilarity : 0;
+    return this.scoreVector(queryVec, Math.max(1, opts.limit || 12), opts.path, minSim);
   }
 }

@@ -2717,6 +2717,1326 @@ try {
     }
   }
 
+  // 5i. Slice 9 (Wave 1 Pillar A): Real YOLO v1.7.0 strict compatibility
+  {
+    const yoloBundle = resolve(tmpWork, 'yolo-adapter-v3.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/yolo-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: yoloBundle,
+      logLevel: 'warning',
+    });
+    const pfBundle9 = resolve(tmpWork, 'policy-filter-v3.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/policy-filter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: pfBundle9,
+      logLevel: 'warning',
+    });
+    const modBundle9 = resolve(tmpWork, 'knowledge-module-v3.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle9,
+      logLevel: 'warning',
+    });
+    const typesBundle9 = resolve(tmpWork, 'knowledge-types-v3.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/types.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: typesBundle9,
+      logLevel: 'warning',
+    });
+
+    const { YoloPluginAdapter, DEFAULT_YOLO_QUERY_TIMEOUT_MS } = await import(pathToFileURL(yoloBundle).href);
+    const { buildScopeForPreset } = await import(pathToFileURL(pfBundle9).href);
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle9).href);
+    const { DEFAULT_POLICY_CONFIG } = await import(pathToFileURL(typesBundle9).href);
+
+    // 1) buildScopeForPreset must always emit files: [] and folders: [...]
+    const emptyScope = buildScopeForPreset(DEFAULT_POLICY_CONFIG, 'l1-only');
+    assert.ok(Array.isArray(emptyScope.files), 'buildScopeForPreset must always include files: []');
+    assert.ok(Array.isArray(emptyScope.folders), 'buildScopeForPreset must always include folders: []');
+    assert.ok(Array.isArray(emptyScope.exclude));
+
+    // 2) Default cold-start timeout must be 30000ms
+    assert.equal(DEFAULT_YOLO_QUERY_TIMEOUT_MS, 30000, 'Default YOLO timeout must be 30000ms');
+
+    // 3) Strict YOLO v1.7.0 simulation: throws TypeError if scope.files or scope.folders is missing,
+    //    returns { rows, baseline } from findSimilarChunks, metadata.{startLine, endLine, page},
+    //    and exposes getDbManager().getVectorManager(kbId) stats + multi-KB search
+    let simReturnNull = false;
+    const strictYoloPlugin = {
+      manifest: { version: '1.7.0' },
+      settings: {
+        embeddingModelId: 'yolo-local/bge-m3-fp16',
+        embeddingModels: [
+          { providerId: 'yolo-local', id: 'yolo-local/bge-m3-fp16', model: 'bge-m3-fp16', name: 'BGE-M3', dimension: 1024, nativeDimension: 1024 },
+        ],
+        knowledgeBases: [
+          { id: 'kb-1', name: 'Default All', include: ['02_Zettelkasten'], exclude: [] },
+          { id: 'kb-2', name: 'Reading', include: ['30_Resources'], exclude: [] },
+        ],
+      },
+      getDbManager: () => ({
+        getVectorManager: async (kbId) => ({
+          getIndexedFileCount: async () => (kbId === 'kb-1' ? 120 : 35),
+          getEmbeddingStats: async () => [
+            {
+              model: 'yolo-local/bge-m3-fp16',
+              rowCount: kbId === 'kb-1' ? 11988 : 420,
+              vectorBytes: (kbId === 'kb-1' ? 11988 : 420) * 1024 * 4,
+            },
+          ],
+          countPendingChanges: async () => ({ changed: kbId === 'kb-1' ? 3 : 0, total: kbId === 'kb-1' ? 120 : 35 }),
+        }),
+      }),
+      getRagAccess: () => ({
+        listKnowledgeBases: async () => [
+          { id: 'kb-1', name: 'Default All' },
+          { id: 'kb-2', name: 'Reading' },
+        ],
+        getRagEngine: async (kbId) => ({
+          processQuery: async ({ scope }) => {
+            // Replicate real YOLO v1.7.0 unguarded length access
+            const hasScope = Boolean(scope) && (scope.files.length > 0 || scope.folders.length > 0 || (scope.exclude?.length ?? 0) > 0);
+            void hasScope;
+            if (kbId === 'kb-2') {
+              return [
+                {
+                  path: '30_Resources/paper.pdf',
+                  content: 'Multi-KB hit from Reading KB',
+                  similarity: 0.91,
+                  metadata: { startLine: 5, endLine: 9, page: 4 },
+                },
+              ];
+            }
+            return [
+              {
+                path: '02_Zettelkasten/note-a.md',
+                content: 'Original note from Default All KB',
+                similarity: 0.87,
+                metadata: { startLine: 14, endLine: 22 },
+              },
+            ];
+          },
+          findSimilarChunks: async () => {
+            if (simReturnNull) return null;
+            return {
+              rows: [
+                {
+                  path: '02_Zettelkasten/note-b.md',
+                  content: 'Similar row note',
+                  similarity: 0.84,
+                  metadata: { startLine: 12, endLine: 18, page: 7 },
+                },
+              ],
+              baseline: 0.42,
+            };
+          },
+        }),
+      }),
+    };
+
+    const strictAdapter = new YoloPluginAdapter(() => strictYoloPlugin);
+    const det9 = await strictAdapter.detect();
+    assert.equal(det9.present, true);
+    assert.equal(det9.embeddingModelId, 'yolo-local/bge-m3-fp16');
+    assert.equal(det9.embeddingModelName, 'BGE-M3');
+    assert.equal(det9.embeddingDimension, 1024);
+    assert.equal(det9.kbList?.[0]?.stats?.indexedDocs, 120);
+    assert.equal(det9.kbList?.[0]?.stats?.vectorChunks, 11988);
+    assert.equal(det9.kbList?.[0]?.stats?.estimatedMb, 12.32, '11988 * (1024 + 4) / 1e6 = 12.32 MB');
+    assert.equal(det9.kbList?.[0]?.stats?.pendingChanges, 3);
+
+    const scopedSearch = await strictAdapter.search({ query: 'test', limit: 5, kbId: 'kb-1', scope: { exclude: ['.obsidian'] } });
+    assert.equal(scopedSearch.ok, true, 'Must not throw TypeError when caller omits scope.files/folders');
+    assert.deepEqual(scopedSearch.hits[0]?.lineRange, [14, 22], 'Must extract metadata.startLine/endLine');
+
+    const federated = await strictAdapter.search({ query: 'test', limit: 5, kbIds: ['kb-1', 'kb-2'], scope: emptyScope });
+    assert.equal(federated.ok, true);
+    assert.equal(federated.hits.length, 2, 'Federated multi-KB search merges hits from kb-1 and kb-2');
+    assert.equal(federated.hits[0]?.path, '30_Resources/paper.pdf');
+    assert.equal(federated.hits[0]?.page, 4, 'Must extract metadata.page');
+    assert.deepEqual(federated.hits[0]?.lineRange, [5, 9]);
+
+    const rowsSim = await strictAdapter.findSimilar({ path: '02_Zettelkasten/note-a.md', limit: 5, kbId: 'kb-1' });
+    assert.equal(rowsSim.ok, true);
+    assert.equal(rowsSim.hits[0]?.path, '02_Zettelkasten/note-b.md');
+    assert.deepEqual(rowsSim.hits[0]?.lineRange, [12, 18]);
+    assert.equal(rowsSim.hits[0]?.page, 7);
+
+    simReturnNull = true;
+    const nullSim = await strictAdapter.findSimilar({ path: '02_Zettelkasten/note-a.md', limit: 5, kbId: 'kb-1' });
+    assert.equal(nullSim.ok, false, 'null return from findSimilarChunks must trigger degraded fallback');
+    assert.equal(nullSim.degraded, true);
+
+    // 4) Verify VaultKnowledgeModule.neighbors falls back to BM25 when YOLO findSimilar returns null
+    const fbVault = resolve(tmpWork, 'yolo-null-fb-vault');
+    mkdirSync(resolve(fbVault, '02_Zettelkasten'), { recursive: true });
+    writeFileSync(resolve(fbVault, '02_Zettelkasten/note-a.md'), '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Note A\n\nCognitive graph architecture semantics.', 'utf8');
+    writeFileSync(resolve(fbVault, '02_Zettelkasten/note-b.md'), '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Note B\n\nCognitive graph architecture experiments.', 'utf8');
+    const fbNotes = new Map([
+      ['02_Zettelkasten/note-a.md', readFileSync(resolve(fbVault, '02_Zettelkasten/note-a.md'), 'utf8')],
+      ['02_Zettelkasten/note-b.md', readFileSync(resolve(fbVault, '02_Zettelkasten/note-b.md'), 'utf8')],
+    ]);
+    const fbHost = {
+      getVaultId: () => 'fb-vault',
+      getVaultName: () => 'FbVault',
+      getVaultBasePath: () => fbVault,
+      getPluginCacheDir: () => null,
+      listMarkdownMeta: () => [...fbNotes.keys()].map((p) => ({
+        path: p, basename: p.split('/').pop().replace(/\.md$/, ''), mtime: 1000, size: 100, aliases: [], tags: [], headings: [], frontmatter: {},
+      })),
+      getMarkdownMeta: (p) => fbNotes.has(p) ? {
+        path: p, basename: p.split('/').pop().replace(/\.md$/, ''), mtime: 1000, size: 100, aliases: [], tags: [], headings: [], frontmatter: {},
+      } : null,
+      readNote: async (p) => fbNotes.get(p) ?? null,
+      fileExists: async (p) => fbNotes.has(p),
+      getMtime: async (p) => ({ exists: fbNotes.has(p), mtime: 1000 }),
+      listFolders: () => ['02_Zettelkasten'],
+      getResolvedLinks: () => ({}),
+      openNote: async () => {},
+      createFile: async () => ({ mtime: 1000 }),
+      appendFile: async () => ({ mtime: 1000 }),
+      readVaultPolicyFile: async () => null,
+      getYoloPlugin: () => strictYoloPlugin,
+    };
+    const fbKm = new VaultKnowledgeModule(fbHost, { tierPreset: 'l1-only' });
+    await fbKm.initialize();
+    const fbNeighbors = await fbKm.neighbors({ path: '02_Zettelkasten/note-a.md', limit: 5 });
+    assert.equal(fbNeighbors.activeBackend, 'builtin-bm25', 'YOLO null findSimilar must fall back to BM25');
+    assert.ok(fbNeighbors.neighbors.some((n) => n.path === '02_Zettelkasten/note-b.md'), 'BM25 fallback must find semantic neighbor');
+    fbKm.dispose();
+
+    recordPass('Real YOLO v1.7.0 strict compatibility (Slice 9)', 'scope.files/folders, {rows,baseline}, null fallback, metadata line/page, 30s timeout, multi-KB stats');
+  }
+
+  // 5j. Slice 10 (Wave 1 Pillar B): Multi-KB CRUD, strategy isolation, concurrency pool + 429 backoff, auto-update debounce, policy detection
+  {
+    const typesBundle10 = resolve(tmpWork, 'knowledge-types-s10.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/types.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: typesBundle10,
+      logLevel: 'warning',
+    });
+    const modBundle10 = resolve(tmpWork, 'knowledge-module-s10.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle10,
+      logLevel: 'warning',
+    });
+    const { mergeKnowledgeSettings, KB_PRESET_TEMPLATES } = await import(pathToFileURL(typesBundle10).href);
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle10).href);
+
+    // 1) Legacy settings migration without knowledgeBases
+    const migrated = mergeKnowledgeSettings({
+      tierPreset: 'l1-l2',
+      yoloKbId: 'legacy-yolo-kb',
+      policy: {
+        includeFolders: ['02_Zettelkasten'],
+        excludeFolders: ['99_Temp'],
+        writeWhitelistFolders: ['01_Inbox'],
+      },
+    });
+    assert.ok(Array.isArray(migrated.knowledgeBases) && migrated.knowledgeBases.length === 1);
+    assert.equal(migrated.activeKbId, migrated.knowledgeBases[0].id);
+    assert.equal(migrated.knowledgeBases[0].tierPreset, 'l1-l2');
+    assert.deepEqual(migrated.knowledgeBases[0].includeFolders, ['02_Zettelkasten']);
+    assert.deepEqual(migrated.knowledgeBases[0].excludeFolders, ['99_Temp']);
+    assert.equal(migrated.knowledgeBases[0].yoloKbId, 'legacy-yolo-kb');
+    assert.equal(migrated.retrieval.embeddingConcurrency, 10);
+    assert.equal(migrated.retrieval.topK, 10);
+    assert.equal(migrated.retrieval.minSimilarity, 0);
+    assert.equal(migrated.retrieval.yoloQueryTimeoutMs, 30000);
+    assert.ok(KB_PRESET_TEMPLATES.length >= 4, 'Must expose at least 4 KB preset templates');
+
+    // 2) Mock concurrent embedding server with HTTP 429 exponential backoff
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    let remaining429s = 2;
+    const poolSrv = http.createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/embeddings') {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+
+        if (remaining429s > 0 && !String(inputs[0]).startsWith('QUERY:')) {
+          remaining429s--;
+          res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0' });
+          res.end(JSON.stringify({ error: { message: 'rate limited' } }));
+          return;
+        }
+
+        inFlight++;
+        if (inFlight > peakConcurrency) peakConcurrency = inFlight;
+        await new Promise((r) => setTimeout(r, 35));
+        inFlight--;
+
+        const data = inputs.map((inp, index) => {
+          const s = String(inp).toLowerCase();
+          if (s.includes('lowsim')) return { index, embedding: [0.0, 1.0, 0.0] };
+          if (s.includes('midsim')) return { index, embedding: [0.4, 0.9165, 0.0] };
+          return { index, embedding: [1.0, 0.0, 0.0] };
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => poolSrv.listen(0, '127.0.0.1', r));
+    const poolPort = poolSrv.address().port;
+
+    try {
+      const kbVault = resolve(tmpWork, 'multi-kb-vault');
+      mkdirSync(resolve(kbVault, '02_Zettelkasten'), { recursive: true });
+      mkdirSync(resolve(kbVault, '30_Resources'), { recursive: true });
+      mkdirSync(resolve(kbVault, '40_Archives'), { recursive: true });
+      writeFileSync(resolve(kbVault, 'vault-policy.json'), JSON.stringify({
+        fail_closed: true,
+        ignore_paths: ['40_Archives'],
+        required_yaml_keys: ['source_tier', 'authorship', 'profile_eligible'],
+        directory_defaults: {
+          '02_Zettelkasten': { source_tier: 'L1', authorship: 'user_original', profile_eligible: true },
+          '30_Resources': { source_tier: 'L3', authorship: 'external_reference', profile_eligible: false },
+        },
+      }), 'utf8');
+
+      const kbFiles = new Map([
+        ['02_Zettelkasten/n1.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Alpha High\n\nAlpha core highsim topic.'],
+        ['02_Zettelkasten/n2.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Beta High\n\nBeta core highsim topic.'],
+        ['02_Zettelkasten/n3.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Gamma Mid\n\nGamma midsim topic.'],
+        ['02_Zettelkasten/n4.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Delta Low\n\nDelta lowsim unrelated topic.'],
+        ['02_Zettelkasten/n5.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Epsilon High\n\nEpsilon core highsim topic.'],
+        ['30_Resources/ext-1.md', '# Reading Note\n\nExternal reading core highsim topic.'],
+        ['40_Archives/old-1.md', '# Old Archive\n\nArchived highsim leak.'],
+      ]);
+      for (const [rel, txt] of kbFiles) {
+        writeFileSync(resolve(kbVault, rel), txt, 'utf8');
+      }
+
+      let yoloQueryCount = 0;
+      const kbHost = {
+        getVaultId: () => 'kb-vault',
+        getVaultName: () => 'MultiKbVault',
+        getVaultBasePath: () => kbVault,
+        getPluginCacheDir: () => null,
+        listMarkdownMeta: () => [...kbFiles.keys()].map((p) => ({
+          path: p, basename: p.split('/').pop().replace(/\.md$/, ''), mtime: 1000, size: 100, aliases: [], tags: [], headings: [], frontmatter: {},
+        })),
+        getMarkdownMeta: (p) => kbFiles.has(p) ? {
+          path: p, basename: p.split('/').pop().replace(/\.md$/, ''), mtime: 1000, size: 100, aliases: [], tags: [], headings: [], frontmatter: {},
+        } : null,
+        readNote: async (p) => kbFiles.get(p) ?? null,
+        fileExists: async (p) => existsSync(resolve(kbVault, p)),
+        getMtime: async (p) => ({ exists: kbFiles.has(p), mtime: 1000 }),
+        listFolders: () => ['02_Zettelkasten', '30_Resources'],
+        getResolvedLinks: () => ({}),
+        openNote: async () => {},
+        createFile: async () => ({ mtime: 1000 }),
+        appendFile: async () => ({ mtime: 1000 }),
+        readVaultPolicyFile: async () => ({ path: 'vault-policy.json', raw: readFileSync(resolve(kbVault, 'vault-policy.json'), 'utf8') }),
+        getYoloPlugin: () => ({
+          manifest: { version: '1.7.0' },
+          settings: {
+            embeddingModelId: 'yolo-local/bge-m3-fp16',
+            embeddingModels: [{ id: 'yolo-local/bge-m3-fp16', name: 'BGE-M3', dimension: 1024 }],
+          },
+          getDbManager: () => ({
+            getVectorManager: async () => ({
+              getIndexedFileCount: async () => 7,
+              getEmbeddingStats: async () => [{ model: 'yolo-local/bge-m3-fp16', rowCount: 40, vectorBytes: 40 * 1024 * 4 }],
+              countPendingChanges: async () => ({ changed: 0, total: 7 }),
+            }),
+          }),
+          getRagAccess: () => ({
+            listKnowledgeBases: async () => [{ id: 'yolo-all', name: 'YOLO All' }],
+            getRagEngine: async () => ({
+              processQuery: async () => {
+                yoloQueryCount++;
+                return [
+                  { path: '02_Zettelkasten/n1.md', content: 'YOLO L1 hit', similarity: 0.92, metadata: { startLine: 1, endLine: 2 } },
+                  { path: '02_Zettelkasten/n4.md', content: 'YOLO weak hit', similarity: 0.25, metadata: { startLine: 1, endLine: 2 } },
+                  { path: '30_Resources/ext-1.md', content: 'YOLO L3 hit', similarity: 0.95, metadata: { startLine: 1, endLine: 2 } },
+                  { path: '40_Archives/old-1.md', content: 'YOLO Archive hit', similarity: 0.99, metadata: { startLine: 1, endLine: 2 } },
+                ];
+              },
+            }),
+          }),
+        }),
+      };
+
+      const km = new VaultKnowledgeModule(
+        kbHost,
+        {
+          embedding: {
+            enabled: true,
+            baseURL: `http://127.0.0.1:${poolPort}/v1`,
+            apiKey: '',
+            model: 'mock-pool-embed',
+            chunkSize: 1000,
+            chunkOverlap: 200,
+          },
+          retrieval: {
+            minSimilarity: 0.6,
+            topK: 2,
+            embeddingConcurrency: 4,
+            autoUpdateEnabled: false,
+            autoUpdateDebounceMs: 60,
+            indexPdf: false,
+            yoloQueryTimeoutMs: 30000,
+          },
+        },
+        { vectorRetryBaseDelayMs: 5 },
+      );
+
+      // Before importing policy, policyFileDetected must be true and policyLoaded false
+      const prePolicyStatus = await km.getStatus();
+      assert.equal(prePolicyStatus.policyFileDetected, true, 'Must detect vault-policy.json in vault root');
+      assert.equal(prePolicyStatus.policyLoaded, false);
+
+      await km.importVaultPolicy();
+      await km.initialize();
+
+      const postStatus = await km.getStatus();
+      assert.equal(postStatus.policyLoaded, true);
+      assert.equal(remaining429s, 0, '429 retries must have been exercised and succeeded');
+      assert.ok(peakConcurrency >= 2 && peakConcurrency <= 4, `Expected bounded concurrency 2..4, got ${peakConcurrency}`);
+
+      // Create custom built-in L1 KB & YOLO mirror L1 KB & Reading L3 KB
+      const kbL1 = await km.createKnowledgeBase({
+        name: 'Pure L1 Builtin',
+        includeFolders: ['02_Zettelkasten'],
+        excludeFolders: [],
+        tierPreset: 'l1-only',
+        sourceMode: 'builtin',
+      });
+      const kbReading = await km.createKnowledgeBase({
+        name: 'Reading L3',
+        includeFolders: ['30_Resources'],
+        excludeFolders: [],
+        tierPreset: 'all',
+        sourceMode: 'builtin',
+      });
+      const kbMirror = await km.createKnowledgeBase({
+        name: 'YOLO Mirror L1',
+        includeFolders: [],
+        excludeFolders: [],
+        tierPreset: 'l1-only',
+        sourceMode: 'yolo-mirror',
+        yoloKbId: 'yolo-all',
+      });
+
+      // Builtin custom KB must NOT call YOLO and must honor topK=2 and minSimilarity=0.6
+      await km.setActiveKnowledgeBase(kbL1.config.id);
+      yoloQueryCount = 0;
+      const l1Semantic = await km.search({ query: 'QUERY: highsim', mode: 'semantic' });
+      assert.equal(yoloQueryCount, 0, 'Custom builtin KB must not query YOLO');
+      assert.ok(l1Semantic.results.length <= 2, 'Default topK=2 must cap search results');
+      assert.ok(!l1Semantic.results.some((r) => r.path === '02_Zettelkasten/n4.md'), 'minSimilarity=0.6 must exclude lowsim hit');
+      assert.ok(!l1Semantic.results.some((r) => r.path === '30_Resources/ext-1.md'), 'L1 KB excludes L3 folder');
+
+      // Reading KB scopes to 30_Resources
+      await km.setActiveKnowledgeBase(kbReading.config.id);
+      const readingHits = await km.search({ query: 'Reading', mode: 'lexical' });
+      assert.ok(readingHits.results.some((r) => r.path === '30_Resources/ext-1.md'));
+      assert.ok(readingHits.results.every((r) => r.path.startsWith('30_Resources/')));
+
+      // YOLO Mirror L1 KB calls YOLO AND strictly blocks L3, Archive, and below-minSimilarity YOLO hits
+      await km.setActiveKnowledgeBase(kbMirror.config.id);
+      yoloQueryCount = 0;
+      const mirrorHits = await km.search({ query: 'highsim', mode: 'semantic' });
+      assert.equal(yoloQueryCount, 1, 'yolo-mirror KB must query YOLO');
+      assert.ok(mirrorHits.results.some((r) => r.path === '02_Zettelkasten/n1.md'));
+      assert.ok(!mirrorHits.results.some((r) => r.path === '02_Zettelkasten/n4.md'), 'minSimilarity=0.6 excludes 0.25 YOLO hit');
+      assert.ok(!mirrorHits.results.some((r) => r.path === '30_Resources/ext-1.md'), 'L1 mirror blocks L3 hit');
+      assert.ok(!mirrorHits.results.some((r) => r.path === '40_Archives/old-1.md'), 'L1 mirror blocks Archive hit');
+
+      // Update and delete KBs; refuse deleting the last remaining KB
+      const updated = await km.updateKnowledgeBase(kbReading.config.id, { name: 'Reading Renamed' });
+      assert.equal(updated.config.name, 'Reading Renamed');
+      await km.deleteKnowledgeBase(kbReading.config.id);
+      await km.deleteKnowledgeBase(kbMirror.config.id);
+      await km.deleteKnowledgeBase(kbL1.config.id);
+      const listed = await km.listKnowledgeBases();
+      assert.equal(listed.length, 1);
+      await assert.rejects(() => km.deleteKnowledgeBase(listed[0].config.id), (e) => e && e.status === 400);
+
+      // Auto-update off queues pending changes; turning on + enqueue flushes debounced batch
+      kbFiles.set('02_Zettelkasten/n6.md', '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# Auto Queue Note\n\nQueued when autoUpdate off.');
+      writeFileSync(resolve(kbVault, '02_Zettelkasten/n6.md'), kbFiles.get('02_Zettelkasten/n6.md'), 'utf8');
+      km.enqueueAutoUpdate({ type: 'upsert', path: '02_Zettelkasten/n6.md' });
+      const pausedStatus = await km.getStatus();
+      assert.ok(pausedStatus.pendingChanges >= 1, 'autoUpdateEnabled=false must track pendingChanges instead of indexing immediately');
+      assert.equal(pausedStatus.autoUpdateEnabled, false);
+
+      km.updateSettings({ retrieval: { ...km.getSettings().retrieval, autoUpdateEnabled: true } });
+      km.enqueueAutoUpdate({ type: 'upsert', path: '02_Zettelkasten/n6.md' });
+      await new Promise((r) => setTimeout(r, 150));
+      const flushedStatus = await km.getStatus();
+      assert.equal(flushedStatus.pendingChanges, 0, 'Debounced auto-update must flush pending changes');
+
+      // Clear index zeroes counts
+      const clearedStatus = await km.clearIndex();
+      assert.equal(clearedStatus.indexedCount, 0);
+      assert.equal(clearedStatus.vectorIndexedCount, 0);
+
+      km.dispose();
+    } finally {
+      await new Promise((r) => poolSrv.close(r));
+    }
+
+    recordPass('Multi-KB CRUD, strategy isolation, concurrency pool & 429 backoff (Slice 10)', 'migration, 4 templates, YOLO mirror L1 guard, concurrency 2..4 + 429 retry, autoUpdate debounce, clearIndex');
+  }
+
+  // 5k. Slice 11 (Wave 1 Pillar C): WebSearchRouter, 6 web engines fallback, Key redaction, arXiv/S2, AgentReachAdapter safety
+  {
+    const searchRouterBundle = resolve(tmpWork, 'search-router.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/search/router.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: searchRouterBundle,
+      logLevel: 'warning',
+    });
+    const agentReachBundle = resolve(tmpWork, 'agent-reach-adapter.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/search/agent-reach-adapter.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: agentReachBundle,
+      logLevel: 'warning',
+    });
+    const { WebSearchRouter } = await import(pathToFileURL(searchRouterBundle).href);
+    const { AgentReachAdapter } = await import(pathToFileURL(agentReachBundle).href);
+
+    const secretKeys = {
+      tavily: 'tvly-secret-test-key-9999',
+      exa: 'exa-secret-test-key-7777',
+      metaso: 'mts-secret-test-key-8888',
+      firecrawl: 'fc-secret-test-key-6666',
+      brave: 'brv-secret-test-key-5555',
+      serper: 'srp-secret-test-key-4444',
+    };
+
+    const mockSearchSrv = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      if (reqUrl.pathname === '/tavily') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Invalid token ${secretKeys.tavily}` }));
+        return;
+      }
+      if (reqUrl.pathname === '/exa') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ results: [] }));
+        return;
+      }
+      if (reqUrl.pathname === '/metaso') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errCode: 401, errMsg: `Metaso rejected ${secretKeys.metaso}` }));
+        return;
+      }
+      if (reqUrl.pathname === '/firecrawl') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          data: {
+            web: [
+              { title: 'Firecrawl Hit', url: 'https://example.org/fc', description: 'Firecrawl body snippet' },
+            ],
+          },
+        }));
+        return;
+      }
+      if (reqUrl.pathname === '/brave') {
+        assert.equal(req.headers['x-subscription-token'], secretKeys.brave);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          web: {
+            results: [
+              { title: 'Brave Hit', url: 'https://example.org/br', description: 'Brave desc', age: '2026-12-01' },
+            ],
+          },
+        }));
+        return;
+      }
+      if (reqUrl.pathname === '/serper') {
+        assert.equal(req.headers['x-api-key'], secretKeys.serper);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          organic: [
+            { title: 'Serper Hit', url: 'https://example.org/sp', snippet: 'Serper snippet', date: '2026-12-02' },
+          ],
+        }));
+        return;
+      }
+      if (reqUrl.pathname === '/arxiv') {
+        res.writeHead(200, { 'Content-Type': 'application/atom+xml' });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><feed><entry><id>http://arxiv.org/abs/2501.00001</id><title>Graph Paper</title><summary>Abstract text</summary><published>2025-01-01T00:00:00Z</published><author><name>Alice</name></author></entry></feed>`);
+        return;
+      }
+      if (reqUrl.pathname === '/s2') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: [
+            { title: 'S2 Paper', url: 'https://semanticscholar.org/paper/1', abstract: 'S2 abstract', year: 2025, citationCount: 42, authors: [{ name: 'Bob' }] },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockSearchSrv.listen(0, '127.0.0.1', r));
+    const srvBase = `http://127.0.0.1:${mockSearchSrv.address().port}`;
+
+    try {
+      let execCalls = 0;
+      let mockAgentMode = 'ok';
+      const mockAgentReach = new AgentReachAdapter({
+        resolveExeFn: () => 'C:\\mock\\agent-reach.exe',
+        execFileFn: async (_exe, args, opts) => {
+          execCalls++;
+          if (opts?.signal?.aborted) {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            throw err;
+          }
+          if (args[0] === 'channels') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                channels: [
+                  { name: 'web', description: 'Web search', level: 'default' },
+                  { name: 'github', description: 'GitHub repos', level: 'default' },
+                  { name: 'xiaohongshu', description: 'Xiaohongshu notes', level: 'optional' },
+                ],
+              }),
+              stderr: '',
+            };
+          }
+          if (args[0] === 'doctor') {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  version: '1.6.1',
+                  channels: [
+                    { channel: 'web', level: 'default', status: 'unverified', hint: 'agent-reach check web' },
+                    { channel: 'github', level: 'default', status: 'unverified', hint: 'agent-reach check github' },
+                    { channel: 'xiaohongshu', level: 'optional', status: 'not_added', hint: 'agent-reach add xiaohongshu' },
+                  ],
+                },
+              }),
+              stderr: '',
+            };
+          }
+          if (mockAgentMode === 'need_login') {
+            return {
+              stdout: JSON.stringify({
+                ok: false,
+                error: { code: 'NEED_LOGIN', message: 'Login required', hint: 'agent-reach login xiaohongshu' },
+              }),
+              stderr: '',
+            };
+          }
+          if (mockAgentMode === 'rate_limited') {
+            return {
+              stdout: JSON.stringify({
+                ok: false,
+                error: { code: 'RATE_LIMITED', message: 'Too many requests', hint: 'Wait and retry' },
+              }),
+              stderr: '',
+            };
+          }
+          if (mockAgentMode === 'hang') {
+            return await new Promise((_, reject) => {
+              opts?.signal?.addEventListener('abort', () => {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+              }, { once: true });
+            });
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              items: [
+                { title: 'GH Repo Hit', url: 'https://github.com/org/repo', author: 'org', text: 'Repo README snippet' },
+              ],
+            }),
+            stderr: '',
+          };
+        },
+      });
+
+      // Security checks on AgentReachAdapter BEFORE execFile is ever called
+      execCalls = 0;
+      for (const badReq of [
+        { channel: 'github', action: 'login', query: 'foo' },
+        { channel: 'github', action: 'add', query: 'foo' },
+        { channel: 'github', action: '--help', query: 'foo' },
+        { channel: '../etc', action: 'search', query: 'foo' },
+        { action: 'read', url: 'file:///etc/passwd' },
+        { channel: 'unknownchan', action: 'search', query: 'foo' },
+      ]) {
+        const res = await mockAgentReach.execute(badReq);
+        assert.equal(res.ok, false);
+        assert.equal(res.errorCode, 'INVALID_COMMAND');
+      }
+      assert.equal(execCalls, 0, 'Unsafe Agent Reach inputs must be rejected before invoking execFile');
+
+      const channelsInfo = await mockAgentReach.listChannels(true);
+      assert.equal(channelsInfo.installed, true);
+      assert.equal(channelsInfo.version, '1.6.1');
+      assert.equal(channelsInfo.channels.find((c) => c.name === 'github')?.available, true);
+      assert.equal(channelsInfo.channels.find((c) => c.name === 'xiaohongshu')?.available, false);
+
+      mockAgentMode = 'need_login';
+      const loginNeeded = await mockAgentReach.execute({ channel: 'xiaohongshu', action: 'search', query: 'notes' });
+      assert.equal(loginNeeded.ok, false);
+      assert.equal(loginNeeded.errorCode, 'NEED_LOGIN');
+      assert.ok(loginNeeded.guidance?.includes('agent-reach login xiaohongshu'));
+
+      mockAgentMode = 'rate_limited';
+      const rateLtd = await mockAgentReach.execute({ channel: 'github', action: 'search', query: 'notes' });
+      assert.equal(rateLtd.ok, false);
+      assert.equal(rateLtd.errorCode, 'RATE_LIMITED');
+
+      mockAgentMode = 'hang';
+      const hangAc = new AbortController();
+      setTimeout(() => hangAc.abort(), 25);
+      const abortedRes = await mockAgentReach.execute({ channel: 'github', action: 'search', query: 'notes' }, hangAc.signal);
+      assert.equal(abortedRes.ok, false);
+      assert.equal(abortedRes.errorCode, 'ABORTED');
+
+      mockAgentMode = 'ok';
+
+      const router = new WebSearchRouter(
+        {
+          preferNativeModelSearch: false,
+          engines: [
+            { id: 'tavily', enabled: true, priority: 0, apiKey: secretKeys.tavily },
+            { id: 'exa', enabled: true, priority: 1, apiKey: secretKeys.exa },
+            { id: 'metaso', enabled: true, priority: 2, apiKey: secretKeys.metaso },
+            { id: 'firecrawl', enabled: true, priority: 3, apiKey: secretKeys.firecrawl },
+            { id: 'brave', enabled: true, priority: 4, apiKey: secretKeys.brave },
+            { id: 'serper', enabled: true, priority: 5, apiKey: secretKeys.serper },
+          ],
+          academic: { arxivEnabled: true, semanticScholarEnabled: true },
+          agentReach: { enabled: true, useAsWebFallback: false, customPath: '', timeoutMs: 25000 },
+        },
+        {
+          agentReachAdapter: mockAgentReach,
+          endpointOverrides: {
+            tavily: `${srvBase}/tavily`,
+            exa: `${srvBase}/exa`,
+            metaso: `${srvBase}/metaso`,
+            firecrawl: `${srvBase}/firecrawl`,
+            brave: `${srvBase}/brave`,
+            serper: `${srvBase}/serper`,
+            arxiv: `${srvBase}/arxiv`,
+            semantic_scholar: `${srvBase}/s2`,
+          },
+        },
+      );
+
+      // Key masking & zero plaintext exposure in getPublicConfig()
+      const pubCfg = await router.getPublicConfig();
+      const pubJson = JSON.stringify(pubCfg);
+      for (const sec of Object.values(secretKeys)) {
+        assert.ok(!pubJson.includes(sec), 'getPublicConfig() must never leak any plaintext API key');
+      }
+      assert.equal(pubCfg.engines.find((e) => e.id === 'tavily')?.configured, true);
+      assert.equal(pubCfg.engines.find((e) => e.id === 'tavily')?.keyHint, '••••9999');
+
+      // Priority fallback chain: tavily(500) -> exa(empty) -> metaso(200 error) -> firecrawl(ok)
+      const fallbackRes = await router.searchWeb({ query: 'knowledge graph', limit: 3 });
+      assert.equal(fallbackRes.ok, true);
+      assert.equal(fallbackRes.engine, 'firecrawl');
+      assert.equal(fallbackRes.attempts.length, 4);
+      assert.equal(fallbackRes.items[0].sourceTier, 'L3');
+      assert.equal(fallbackRes.items[0].authorship, 'external_reference');
+      assert.equal(fallbackRes.items[0].profileEligible, false);
+      const attemptsStr = JSON.stringify(fallbackRes.attempts);
+      for (const sec of Object.values(secretKeys)) {
+        assert.ok(!attemptsStr.includes(sec), 'Error attempts must redact plaintext API keys');
+      }
+
+      // Direct Brave & Serper adapters
+      const braveRes = await router.searchWeb({ query: 'test', engine: 'brave', limit: 2 });
+      assert.equal(braveRes.ok, true);
+      assert.equal(braveRes.items[0].title, 'Brave Hit');
+      const serperRes = await router.searchWeb({ query: 'test', engine: 'serper', limit: 2 });
+      assert.equal(serperRes.ok, true);
+      assert.equal(serperRes.items[0].title, 'Serper Hit');
+
+      // Academic search (arXiv + Semantic Scholar)
+      const acadRes = await router.searchAcademic({ query: 'graph', source: 'both', limit: 3 });
+      assert.equal(acadRes.ok, true);
+      assert.ok(acadRes.items.some((i) => i.engine === 'arxiv' && i.url === 'https://arxiv.org/abs/2501.00001'));
+      assert.ok(acadRes.items.some((i) => i.engine === 'semantic_scholar' && i.sourceTier === 'L3' && i.profileEligible === false));
+    } finally {
+      await new Promise((r) => mockSearchSrv.close(r));
+    }
+
+    recordPass('WebSearchRouter, 6 web engines, arXiv/S2 & AgentReachAdapter (Slice 11)', 'priority fallback, key redaction/masking, strict L3 tagging, AgentReach whitelist & abort');
+  }
+
+  // 5l. Slice 12 (Wave 1 Pillar C): Bridge /api/vault/kbs*, /api/search/* security, /api/models capabilities & /api/stream tool loop
+  {
+    const modBundle12 = resolve(tmpWork, 'knowledge-module-s12.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/knowledge/module.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: modBundle12,
+      logLevel: 'warning',
+    });
+    const searchBundle12 = resolve(tmpWork, 'search-router-s12.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/search/router.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: searchBundle12,
+      logLevel: 'warning',
+    });
+    const { VaultKnowledgeModule } = await import(pathToFileURL(modBundle12).href);
+    const { WebSearchRouter } = await import(pathToFileURL(searchBundle12).href);
+
+    const secretTavilyKey = 'tvly-bridge-secret-key-1234';
+    let upstreamMode = 'tool-calling';
+    const llmRequests = [];
+
+    const mockSearchBackend = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/tavily') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          results: [
+            { title: 'ThoughtDAG Guide', url: 'https://example.com/tdag', content: 'Thought graphs connect claims and sources.' },
+          ],
+        }));
+        return;
+      }
+      if (u.pathname === '/arxiv') {
+        res.writeHead(200, { 'Content-Type': 'application/atom+xml' });
+        res.end('<?xml version="1.0"?><feed><entry><id>http://arxiv.org/abs/2502.00001</id><title>Arxiv Paper</title><summary>Arxiv summary</summary><published>2025-02-01T00:00:00Z</published></entry></feed>');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockSearchBackend.listen(0, '127.0.0.1', r));
+    const searchSrvBase = `http://127.0.0.1:${mockSearchBackend.address().port}`;
+
+    const mockToolLlmSrv = http.createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        llmRequests.push(parsed);
+
+        if (upstreamMode === 'no-tools-400' && Array.isArray(parsed.tools) && parsed.tools.length > 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'tools parameter not supported by this channel' } }));
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+        const hasToolMsg = Array.isArray(parsed.messages) && parsed.messages.some((m) => m.role === 'tool');
+        if (upstreamMode === 'tool-calling' && !hasToolMsg && Array.isArray(parsed.tools) && parsed.tools.length > 0) {
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{ index: 0, id: 'call_ws_1', type: 'function', function: { name: 'web_search', arguments: '{"query":"latest' } }],
+              },
+            }],
+          })}\n\n`);
+          res.write(`data: ${JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [{ index: 0, function: { arguments: ' thought graph"}' } }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+
+        if (upstreamMode === 'no-tools-400') {
+          const allText = JSON.stringify(parsed.messages);
+          assert.ok(allText.includes('ThoughtDAG Guide'), 'Pre-search fallback must inject search snippet into messages');
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Fallback synthesized from [1].' } }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Based on [1], thought graphs rock.' } }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockToolLlmSrv.listen(0, '127.0.0.1', r));
+    const llmBase = `http://127.0.0.1:${mockToolLlmSrv.address().port}/v1`;
+
+    const s12Vault = resolve(tmpWork, 's12-vault');
+    mkdirSync(resolve(s12Vault, '02_Zettelkasten'), { recursive: true });
+    writeFileSync(resolve(s12Vault, '02_Zettelkasten/a.md'), '---\nsource_tier: L1\nauthorship: user_original\nprofile_eligible: true\n---\n# A\nHello', 'utf8');
+    const km12 = new VaultKnowledgeModule(
+      {
+        getVaultId: () => 's12-vault',
+        getVaultName: () => 'S12Vault',
+        getVaultBasePath: () => s12Vault,
+        getPluginCacheDir: () => null,
+        listMarkdownMeta: () => [{ path: '02_Zettelkasten/a.md', basename: 'a', mtime: 1000, size: 50, aliases: [], tags: [], headings: [], frontmatter: {} }],
+        getMarkdownMeta: (p) => p === '02_Zettelkasten/a.md' ? { path: '02_Zettelkasten/a.md', basename: 'a', mtime: 1000, size: 50, aliases: [], tags: [], headings: [], frontmatter: {} } : null,
+        readNote: async (p) => p === '02_Zettelkasten/a.md' ? readFileSync(resolve(s12Vault, p), 'utf8') : null,
+        fileExists: async (p) => existsSync(resolve(s12Vault, p)),
+        getMtime: async (p) => ({ exists: existsSync(resolve(s12Vault, p)), mtime: 1000 }),
+        listFolders: () => ['02_Zettelkasten'],
+        getResolvedLinks: () => ({}),
+        openNote: async () => {},
+        createFile: async () => ({ mtime: 1000 }),
+        appendFile: async () => ({ mtime: 1000 }),
+        readVaultPolicyFile: async () => null,
+        getYoloPlugin: () => null,
+      },
+      {},
+    );
+    await km12.initialize();
+
+    const router12 = new WebSearchRouter(
+      {
+        preferNativeModelSearch: false,
+        engines: [
+          { id: 'tavily', enabled: true, priority: 0, apiKey: secretTavilyKey },
+        ],
+        academic: { arxivEnabled: true, semanticScholarEnabled: false },
+        agentReach: { enabled: false, useAsWebFallback: false, customPath: '', timeoutMs: 25000 },
+      },
+      {
+        endpointOverrides: {
+          tavily: `${searchSrvBase}/tavily`,
+          arxiv: `${searchSrvBase}/arxiv`,
+        },
+      },
+    );
+
+    const b12Port = await getFreePort();
+    const b12Tok = randomBytes(32).toString('hex');
+    let persistedCount = 0;
+    const b12 = await startBridgeServer({
+      port: b12Port,
+      sessionToken: b12Tok,
+      assets: syntheticAssets,
+      knowledge: km12,
+      search: router12,
+      onKnowledgePersist: () => { persistedCount++; },
+    });
+    const b12Host = `127.0.0.1:${b12Port}`;
+    const b12Origin = `http://127.0.0.1:${b12Port}`;
+    const b12Headers = { 'Content-Type': 'application/json', 'X-ThoughtDAG-Token': b12Tok };
+
+    try {
+      // 1) 4-layer security checks on all new routes
+      for (const [m, p] of [
+        ['GET', '/api/vault/kbs'],
+        ['POST', '/api/vault/kbs'],
+        ['PUT', '/api/vault/kbs/default'],
+        ['POST', '/api/vault/kbs/default/activate'],
+        ['DELETE', '/api/vault/kbs/default'],
+        ['GET', '/api/search/config'],
+        ['POST', '/api/search/web'],
+        ['POST', '/api/search/academic'],
+        ['POST', '/api/search/agent-reach'],
+        ['GET', '/api/search/agent-reach/channels'],
+        ['POST', '/api/search/test'],
+      ]) {
+        const noTok = await rawHttpRequest({ port: b12Port, method: m, path: p, headers: { Host: b12Host } });
+        assert.equal(noTok.status, 401, `${m} ${p} without token -> 401`);
+        const badOrig = await rawHttpRequest({
+          port: b12Port,
+          method: m,
+          path: p,
+          headers: { Host: b12Host, Origin: 'https://evil.test', 'X-ThoughtDAG-Token': b12Tok },
+        });
+        assert.equal(badOrig.status, 403, `${m} ${p} bad Origin -> 403`);
+      }
+
+      // 2) GET /api/search/config never returns plaintext key
+      const cfgHttp = await fetch(`${b12Origin}/api/search/config`, { headers: b12Headers });
+      assert.equal(cfgHttp.status, 200);
+      const cfgText = await cfgHttp.text();
+      assert.ok(!cfgText.includes(secretTavilyKey), 'GET /api/search/config must never expose plaintext key');
+      const cfgJson = JSON.parse(cfgText);
+      assert.equal(cfgJson.engines.find((e) => e.id === 'tavily')?.configured, true);
+      assert.equal(cfgJson.engines.find((e) => e.id === 'tavily')?.keyHint, '••••1234');
+
+      // 3) POST /api/search/test & SSRF guard
+      const testOk = await (await fetch(`${b12Origin}/api/search/test`, {
+        method: 'POST',
+        headers: b12Headers,
+        body: JSON.stringify({ engine: 'tavily' }),
+      })).json();
+      assert.equal(testOk.ok, true);
+      const testBad = await fetch(`${b12Origin}/api/search/test`, {
+        method: 'POST',
+        headers: b12Headers,
+        body: JSON.stringify({ engine: 'http://169.254.169.254/latest' }),
+      });
+      assert.equal(testBad.status, 400, 'POST /api/search/test must reject unregistered engine/URL');
+
+      // 4) GET /api/models reports real capabilities from searchRouter
+      const modelsRes = await (await fetch(`${b12Origin}/api/models`, { headers: b12Headers })).json();
+      assert.equal(modelsRes.capabilities.webSearch, true);
+      assert.equal(modelsRes.capabilities.scholarSearch, true);
+      assert.equal(modelsRes.capabilities.searchEngine, 'tavily');
+
+      // 5) Multi-KB HTTP CRUD
+      const createdKbRes = await fetch(`${b12Origin}/api/vault/kbs`, {
+        method: 'POST',
+        headers: b12Headers,
+        body: JSON.stringify({ name: 'Http KB', includeFolders: ['02_Zettelkasten'], tierPreset: 'l1-only', sourceMode: 'builtin' }),
+      });
+      assert.equal(createdKbRes.status, 200);
+      const createdKb = await createdKbRes.json();
+      const newKbId = createdKb.config.id;
+      const actRes = await fetch(`${b12Origin}/api/vault/kbs/${encodeURIComponent(newKbId)}/activate`, {
+        method: 'POST',
+        headers: b12Headers,
+        body: '{}',
+      });
+      assert.equal(actRes.status, 200);
+      assert.equal((await actRes.json()).activeKbId, newKbId);
+      const updRes = await fetch(`${b12Origin}/api/vault/kbs/${encodeURIComponent(newKbId)}`, {
+        method: 'PUT',
+        headers: b12Headers,
+        body: JSON.stringify({ name: 'Http KB Updated' }),
+      });
+      assert.equal(updRes.status, 200);
+      assert.equal((await updRes.json()).config.name, 'Http KB Updated');
+      const delRes = await fetch(`${b12Origin}/api/vault/kbs/${encodeURIComponent(newKbId)}`, {
+        method: 'DELETE',
+        headers: b12Headers,
+      });
+      assert.equal(delRes.status, 200);
+      assert.ok(persistedCount >= 4, 'Mutating KB endpoints must trigger persist callback');
+
+      // 6) POST /api/stream OpenAI function calling tool loop
+      const sseRes1 = await fetch(`${b12Origin}/api/stream`, {
+        method: 'POST',
+        headers: b12Headers,
+        body: JSON.stringify({
+          model: 'mock-tool-llm',
+          messages: [{ role: 'user', content: 'What is latest thought graph?' }],
+          webSearch: true,
+          scholarSearch: false,
+          providers: [{ name: 'MockLLM', baseURL: llmBase, apiKey: 'k', models: [{ id: 'mock-tool-llm' }] }],
+        }),
+      });
+      assert.equal(sseRes1.status, 200);
+      const sse1Text = await sseRes1.text();
+      assert.ok(sse1Text.includes('"tool":{"name":"web_search"'), 'Stream must emit tool ping frame');
+      assert.ok(sse1Text.includes('Based on [1], thought graphs rock.'), 'Stream must emit tool-synthesized answer');
+      assert.ok(sse1Text.includes('"sources":[{') && sse1Text.includes('https://example.com/tdag'), 'Stream must emit sources frame');
+
+      // 7) POST /api/stream automatic pre-search fallback when channel refuses tools (HTTP 400)
+      upstreamMode = 'no-tools-400';
+      const sseRes2 = await fetch(`${b12Origin}/api/stream`, {
+        method: 'POST',
+        headers: b12Headers,
+        body: JSON.stringify({
+          model: 'mock-no-tools-llm',
+          messages: [{ role: 'user', content: 'Tell me about thought graph' }],
+          webSearch: true,
+          scholarSearch: false,
+          providers: [{ name: 'MockLLM', baseURL: llmBase, apiKey: 'k', models: [{ id: 'mock-no-tools-llm' }] }],
+        }),
+      });
+      assert.equal(sseRes2.status, 200);
+      const sse2Text = await sseRes2.text();
+      assert.ok(sse2Text.includes('"tool":{"name":"web_search"'), 'Fallback stream still emits tool ping frame');
+      assert.ok(sse2Text.includes('Fallback synthesized from [1].'), 'Fallback stream completes without error');
+      assert.ok(sse2Text.includes('"sources":[{'), 'Fallback stream emits sources frame');
+    } finally {
+      b12.stop();
+      km12.dispose();
+      await Promise.all([
+        new Promise((r) => mockSearchBackend.close(r)),
+        new Promise((r) => mockToolLlmSrv.close(r)),
+      ]);
+    }
+
+    recordPass('Bridge /api/vault/kbs*, /api/search/* & /api/stream tool loop (Slice 12)', '4-layer auth, masked config, SSRF guard, Multi-KB CRUD, FC tool loop + pre-search 400 fallback');
+  }
+
+  // 5m. Slice 13 (Wave 1 Frontend): External search L3 lock, anti-laundering & EN/ZH i18n parity
+  {
+    const vhBundle13 = resolve(tmpWork, 'vault-helpers-s13.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/vault-helpers.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: vhBundle13,
+      logLevel: 'warning',
+    });
+    const ctxBundle13 = resolve(tmpWork, 'context-builder-s13.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/store/context-builder.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      define: { 'import.meta.env': '{}' },
+      outfile: ctxBundle13,
+      logLevel: 'warning',
+    });
+    const chatBundle13 = resolve(tmpWork, 'canvas-chat-s13.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/canvas-chat.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: chatBundle13,
+      logLevel: 'warning',
+      plugins: [
+        {
+          name: 'stub-bg-model-s13',
+          setup(build) {
+            build.onResolve({ filter: /^\.\/background-model$/ }, () => ({
+              path: 'bg-model-stub-s13',
+              namespace: 'bg-model-stub-s13',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'bg-model-stub-s13' }, () => ({
+              contents: 'export const backgroundCall = async () => ({ text: "", model: "mock" });',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const enBundle13 = resolve(tmpWork, 'i18n-en-s13.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/i18n/en.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: enBundle13,
+      logLevel: 'warning',
+    });
+    const zhBundle13 = resolve(tmpWork, 'i18n-zh-s13.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/i18n/zh.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: zhBundle13,
+      logLevel: 'warning',
+    });
+
+    const prevLocalStorage = globalThis.localStorage;
+    const prevSessionStorage = globalThis.sessionStorage;
+    const prevWindow = globalThis.window;
+    const prevLocation = globalThis.location;
+    const prevDocument = globalThis.document;
+    const makeMemStore = () => {
+      const m = new Map();
+      return {
+        getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null),
+        setItem: (k, v) => { m.set(String(k), String(v)); },
+        removeItem: (k) => { m.delete(String(k)); },
+        clear: () => { m.clear(); },
+        key: (i) => [...m.keys()][i] ?? null,
+        get length() { return m.size; },
+      };
+    };
+    if (typeof globalThis.localStorage === 'undefined') globalThis.localStorage = makeMemStore();
+    if (typeof globalThis.sessionStorage === 'undefined') globalThis.sessionStorage = makeMemStore();
+    if (typeof globalThis.location === 'undefined') {
+      globalThis.location = {
+        protocol: 'http:', host: '127.0.0.1', hostname: '127.0.0.1', port: '',
+        pathname: '/', search: '', hash: '', origin: 'http://127.0.0.1', href: 'http://127.0.0.1/',
+      };
+    }
+    if (typeof globalThis.window === 'undefined') {
+      globalThis.window = {
+        location: globalThis.location,
+        history: { replaceState: () => {} },
+        navigator: globalThis.navigator ?? { language: 'en-US' },
+        localStorage: globalThis.localStorage,
+        sessionStorage: globalThis.sessionStorage,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+        matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      };
+    }
+    if (typeof globalThis.document === 'undefined') {
+      globalThis.document = {
+        visibilityState: 'visible',
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        documentElement: { dataset: {}, style: { setProperty: () => {} } },
+      };
+    }
+
+    try {
+      const { buildExternalSearchCardContent, canNodeSaveBackAsL1Body } = await import(pathToFileURL(vhBundle13).href);
+      const { buildContext } = await import(pathToFileURL(ctxBundle13).href);
+      const { buildCanvasChat } = await import(pathToFileURL(chatBundle13).href);
+      const { en } = await import(pathToFileURL(enBundle13).href);
+      const { zh } = await import(pathToFileURL(zhBundle13).href);
+
+      // 1) buildExternalSearchCardContent L3 lock
+      const builtCard = buildExternalSearchCardContent({
+        title: 'External Evidence Paper',
+        url: 'https://arxiv.org/abs/2501.00001',
+        snippet: 'Key external finding from arXiv.',
+        engine: 'arxiv',
+        source: 'arXiv',
+        publishedAt: '2026-12-01',
+        authors: ['Alice', 'Bob'],
+      });
+      assert.equal(builtCard.vaultSource.path, '');
+      assert.equal(builtCard.vaultSource.sourceTier, 'L3');
+      assert.equal(builtCard.vaultSource.authorship, 'external_reference');
+      assert.equal(builtCard.vaultSource.profileEligible, false);
+      assert.equal(builtCard.vaultSource.externalUrl, 'https://arxiv.org/abs/2501.00001');
+      assert.equal(builtCard.vaultSource.searchEngine, 'arxiv');
+      assert.equal(builtCard.vaultSource.platform, 'arXiv');
+      assert.ok(builtCard.markdown.includes('Key external finding from arXiv.'));
+
+      // 2) canNodeSaveBackAsL1Body blocks external search cards and forged L1 payloads
+      const extNode = {
+        id: 'ext-1',
+        type: 'thought',
+        position: { x: 0, y: 0 },
+        data: {
+          question: builtCard.markdown,
+          stepKind: 'note',
+          vaultSource: builtCard.vaultSource,
+          response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+          tokenCount: 20, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+          roleMode: 'inherit', isRoot: false, isBranch: false,
+        },
+      };
+      assert.equal(canNodeSaveBackAsL1Body(extNode), false, 'External L3 search card must not save back as L1');
+
+      const forgedExternalUrl = {
+        ...extNode,
+        id: 'forged-url',
+        data: {
+          ...extNode.data,
+          vaultSource: { ...builtCard.vaultSource, sourceTier: 'L1', profileEligible: true },
+        },
+      };
+      assert.equal(canNodeSaveBackAsL1Body(forgedExternalUrl), false, 'Card with externalUrl must stay blocked even if tier tampered');
+
+      const forgedIneligible = {
+        ...extNode,
+        id: 'forged-ineligible',
+        data: {
+          ...extNode.data,
+          vaultSource: { path: '02_Zettelkasten/a.md', title: 'A', mtime: 1, sourceTier: 'L1', profileEligible: false, syncedAt: '2026-12-08' },
+        },
+      };
+      assert.equal(canNodeSaveBackAsL1Body(forgedIneligible), false, 'Card with profileEligible=false must stay blocked');
+
+      // 3) buildContext + buildCanvasChat inject External Reference header for external search cards
+      const askNode = {
+        id: 'ask-ext',
+        type: 'thought',
+        position: { x: 200, y: 200 },
+        data: {
+          question: 'Evaluate external evidence.',
+          response: '', responses: [], responseIndex: -1, isCollapsed: false, isEditing: false, isEditingResponse: false, isLoading: false,
+          tokenCount: 5, highlights: [], highlightMode: 'tag', attachments: [], excludedAttachmentIds: [], includedAttachmentIds: [],
+          roleMode: 'inherit', isRoot: true, isBranch: false,
+        },
+      };
+      const extEdges = [{ id: 'e-ext', source: 'ext-1', target: 'ask-ext', data: { isCrossLink: true } }];
+      const ctxBuilt = buildContext('ask-ext', [extNode, askNode], extEdges);
+      const extMsg = ctxBuilt.messages.find((m) => m.content.includes('Key external finding from arXiv.'));
+      assert.ok(
+        extMsg && extMsg.content.startsWith("[Source Tier: External Reference — Do not attribute as user's own opinion]"),
+        'buildContext must inject External Reference header on external search cards',
+      );
+      const chatBuilt = buildCanvasChat([extNode, askNode], extEdges, 'ask-ext', 'Summarize?', [], 'en');
+      const sysText = chatBuilt.messages.find((m) => m.role === 'system')?.content ?? '';
+      assert.ok(
+        sysText.includes("[Source Tier: External Reference — Do not attribute as user's own opinion]"),
+        'buildCanvasChat must inject External Reference header on external search cards',
+      );
+
+      // 4) Strict EN/ZH i18n key parity
+      const enKeys = Object.keys(en).sort();
+      const zhKeys = Object.keys(zh).sort();
+      assert.deepEqual(enKeys, zhKeys, 'src/i18n/en.ts and src/i18n/zh.ts must have identical key sets');
+      for (const k of enKeys) {
+        assert.ok(typeof en[k] === 'string' && en[k].length > 0, `en.${k} must be non-empty string`);
+        assert.ok(typeof zh[k] === 'string' && zh[k].length > 0, `zh.${k} must be non-empty string`);
+      }
+
+      recordPass('External search L3 lock & EN/ZH i18n parity (Slice 13)', `${enKeys.length} symmetric i18n keys, immutable L3 external_reference provenance, buildContext/buildCanvasChat isolation`);
+    } finally {
+      if (prevLocalStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = prevLocalStorage;
+      if (prevSessionStorage === undefined) delete globalThis.sessionStorage;
+      else globalThis.sessionStorage = prevSessionStorage;
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevLocation === undefined) delete globalThis.location;
+      else globalThis.location = prevLocation;
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+    }
+  }
+
   console.log(`\nALL ${results.length} VERIFICATION CHECKS PASSED`);
 } finally {
   rmSync(tmpWork, { recursive: true, force: true });

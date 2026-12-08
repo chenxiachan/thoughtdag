@@ -20,11 +20,12 @@ export default function VaultExpandModal() {
   const targetNodeId = useVaultStore((s) => s.expandTargetNodeId);
   const setTargetNodeId = useVaultStore((s) => s.setExpandTargetNodeId);
   const tierPreset = useVaultStore((s) => s.tierPreset);
+  const activeKbId = useVaultStore((s) => s.activeKbId);
   const targetNode = useStore((s) => (targetNodeId ? s.nodes.find((n) => n.id === targetNodeId) : undefined));
   const vaultPath = targetNode?.data.vaultSource?.path ?? '';
 
   const [filter, setFilter] = useState<ExpandFilter>('all');
-  const requestKey = targetNodeId && vaultPath ? `${targetNodeId}:${vaultPath}:${filter}:${tierPreset}` : '';
+  const requestKey = targetNodeId && vaultPath ? `${targetNodeId}:${vaultPath}:${filter}:${tierPreset}:${activeKbId}` : '';
   const [loaded, setLoaded] = useState<{ key: string; neighbors: VaultNeighborHit[] }>({ key: '', neighbors: [] });
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
 
@@ -37,6 +38,7 @@ export default function VaultExpandModal() {
       includeBacklinks: filter !== 'semantic',
       includeSemantic: filter !== 'links',
       tierPreset,
+      kbId: activeKbId,
       limit: 12,
     })
       .then((res) => {
@@ -54,7 +56,7 @@ export default function VaultExpandModal() {
     return () => {
       cancelled = true;
     };
-  }, [requestKey, vaultPath, filter, tierPreset]);
+  }, [requestKey, vaultPath, filter, tierPreset, activeKbId]);
 
   const close = () => {
     setTargetNodeId(null);

@@ -34,7 +34,9 @@ export default function SearchToggles({ size = 16, nodeId }: { size?: number; no
   const t = useT();
   // no key, no button: search that cannot run must not be offerable
   // (the capabilities panel is the one place that says why)
-  const webAvailable = useModels()?.capabilities?.webSearch ?? !IN_OBSIDIAN;
+  const caps = useModels()?.capabilities;
+  const webAvailable = caps?.webSearch ?? !IN_OBSIDIAN;
+  const scholarAvailable = caps?.scholarSearch ?? !IN_OBSIDIAN;
   // Models on a searchless direct lane (hosted app, e.g. DeepSeek browser-
   // direct) show DISABLED toggles with the reason — a control that vanishes
   // reads as a missing feature, a disabled one explains itself. Offering a
@@ -68,7 +70,7 @@ export default function SearchToggles({ size = 16, nodeId }: { size?: number; no
           <Globe size={size} strokeWidth={1.75} />
         </button>
       )}
-      {!IN_OBSIDIAN && (
+      {scholarAvailable && (
         <button
           type="button"
           onClick={() => { if (!noSearchLane) setScholar(!scholar); }}

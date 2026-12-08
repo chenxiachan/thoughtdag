@@ -150,6 +150,7 @@ export function installObsidianBridge(flowPosAt: FlowPosAt): () => void {
 
     if (data.type === 'thoughtdag:vault-status-changed') {
       void useVaultStore.getState().refreshStatus();
+      window.dispatchEvent(new CustomEvent('thoughtdag:host-config-changed'));
       return;
     }
 

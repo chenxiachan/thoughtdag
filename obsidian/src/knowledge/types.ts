@@ -6,6 +6,8 @@ export type BackendPreference = 'auto' | 'builtin' | 'yolo';
 export type ActiveBackend = 'builtin-bm25' | 'builtin-hybrid' | 'yolo-hybrid';
 export type SearchMode = 'lexical' | 'hybrid' | 'semantic';
 export type NeighborRelation = 'outlink' | 'backlink' | 'both' | 'semantic';
+export type KnowledgeBaseSourceMode = 'builtin' | 'yolo-mirror';
+export type KnowledgeBaseStatusBadge = 'ready' | 'indexing' | 'stale' | 'degraded';
 
 export interface DirectoryPolicyRule {
   sourceTier: SourceTier;
@@ -43,6 +45,100 @@ export interface EmbeddingConfig {
   chunkOverlap: number;
 }
 
+export interface RetrievalOptions {
+  minSimilarity: number;
+  topK: number;
+  embeddingConcurrency: number;
+  autoUpdateEnabled: boolean;
+  autoUpdateDebounceMs: number;
+  indexPdf: boolean;
+  yoloQueryTimeoutMs: number;
+}
+
+export interface KnowledgeBaseConfig {
+  id: string;
+  name: string;
+  includeFolders: string[];
+  excludeFolders: string[];
+  tierPreset: TierPreset;
+  sourceMode: KnowledgeBaseSourceMode;
+  yoloKbId?: string;
+  yoloKbIds?: string[];
+  writeWhitelistFolders?: string[];
+  description?: string;
+}
+
+export interface KnowledgeBaseRuntimeInfo {
+  config: KnowledgeBaseConfig;
+  active: boolean;
+  status: KnowledgeBaseStatusBadge;
+  indexedDocs: number;
+  vectorChunks: number;
+  estimatedMb: number;
+  pendingChanges: number;
+  lastUpdatedAt: string | null;
+  degradedReason?: string | null;
+}
+
+export interface KnowledgeBasePresetTemplate {
+  templateId: string;
+  nameEn: string;
+  nameZh: string;
+  descEn: string;
+  descZh: string;
+  tierPreset: TierPreset;
+  sourceMode: KnowledgeBaseSourceMode;
+  includeFolders: string[];
+  excludeFolders: string[];
+}
+
+export const KB_PRESET_TEMPLATES: readonly KnowledgeBasePresetTemplate[] = [
+  {
+    templateId: 'default-all',
+    nameEn: 'Default Full Vault',
+    nameZh: '默认全量',
+    descEn: 'All non-ignored folders across L1-L3 tiers',
+    descZh: '覆盖全部未忽略目录（L1-L3 全库检索）',
+    tierPreset: 'all',
+    sourceMode: 'builtin',
+    includeFolders: [],
+    excludeFolders: [],
+  },
+  {
+    templateId: 'l1-original',
+    nameEn: 'Original Notes (L1)',
+    nameZh: '仅原创 L1',
+    descEn: 'Strict L1 original authorship only',
+    descZh: '严格仅收录与检索 L1 原创笔记，防外部污染',
+    tierPreset: 'l1-only',
+    sourceMode: 'builtin',
+    includeFolders: [],
+    excludeFolders: [],
+  },
+  {
+    templateId: 'l1-l2',
+    nameEn: 'Original + Annotated (L1+L2)',
+    nameZh: '原创 + 批注 (L1+L2)',
+    descEn: 'User original notes plus annotated takeaways',
+    descZh: '包含原创笔记与个人批注，排除外部剪藏',
+    tierPreset: 'l1-l2',
+    sourceMode: 'builtin',
+    includeFolders: [],
+    excludeFolders: [],
+  },
+  {
+    templateId: 'l3-reading',
+    nameEn: 'Reading & External Refs (L3)',
+    nameZh: '阅读与外部参考 (L3)',
+    descEn: 'Dedicated external reading & clipping repository (read-only L3)',
+    descZh: '外部阅读与剪藏库（强制 L3 只读参考，不可洗白写回）',
+    tierPreset: 'all',
+    sourceMode: 'builtin',
+    includeFolders: ['30_Resources', 'Clippings'],
+    excludeFolders: [],
+  },
+] as const;
+
 export interface KnowledgeSettings {
   mounted: boolean;
   backendPreference: BackendPreference;
@@ -50,7 +146,10 @@ export interface KnowledgeSettings {
   defaultWriteFolder: string;
   yoloEnabled: boolean;
   yoloKbId: string;
+  activeKbId: string;
+  knowledgeBases: KnowledgeBaseConfig[];
   embedding: EmbeddingConfig;
+  retrieval: RetrievalOptions;
   policy: VaultPolicyConfig;
   policyLoaded: boolean;
   policySourcePath: string | null;
@@ -62,6 +161,16 @@ export const DEFAULT_SYSTEM_IGNORE_PATHS = [
   '.smart-env',
   'node_modules',
 ] as const;
+
+export const DEFAULT_RETRIEVAL_OPTIONS: RetrievalOptions = {
+  minSimilarity: 0,
+  topK: 10,
+  embeddingConcurrency: 10,
+  autoUpdateEnabled: true,
+  autoUpdateDebounceMs: 4000,
+  indexPdf: false,
+  yoloQueryTimeoutMs: 30_000,
+};
 
 export const DEFAULT_POLICY_CONFIG: VaultPolicyConfig = {
   directoryDefaults: {},
@@ -83,6 +192,17 @@ export const DEFAULT_KNOWLEDGE_SETTINGS: KnowledgeSettings = {
   defaultWriteFolder: '01_Inbox',
   yoloEnabled: true,
   yoloKbId: '',
+  activeKbId: 'default',
+  knowledgeBases: [
+    {
+      id: 'default',
+      name: 'Default Knowledge Base',
+      includeFolders: [],
+      excludeFolders: [],
+      tierPreset: 'l1-only',
+      sourceMode: 'builtin',
+    },
+  ],
   embedding: {
     enabled: false,
     baseURL: 'http://127.0.0.1:11434/v1',
@@ -91,6 +211,7 @@ export const DEFAULT_KNOWLEDGE_SETTINGS: KnowledgeSettings = {
     chunkSize: 1000,
     chunkOverlap: 200,
   },
+  retrieval: { ...DEFAULT_RETRIEVAL_OPTIONS },
   policy: {
     ...DEFAULT_POLICY_CONFIG,
     ignorePaths: [...DEFAULT_POLICY_CONFIG.ignorePaths],
@@ -100,14 +221,119 @@ export const DEFAULT_KNOWLEDGE_SETTINGS: KnowledgeSettings = {
   policySourcePath: null,
 };
 
+function sanitizeFolderList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function normalizeTierPreset(raw: unknown, fallback: TierPreset): TierPreset {
+  return raw === 'l1-only' || raw === 'l1-l2' || raw === 'all' || raw === 'custom' ? raw : fallback;
+}
+
+function normalizeKbConfig(raw: unknown, fallbackTier: TierPreset, idx: number): KnowledgeBaseConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const idRaw = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `kb-${idx + 1}`;
+  const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 80) : idRaw;
+  const sourceMode: KnowledgeBaseSourceMode = obj.sourceMode === 'yolo-mirror' ? 'yolo-mirror' : 'builtin';
+  const yoloKbId = typeof obj.yoloKbId === 'string' && obj.yoloKbId.trim() ? obj.yoloKbId.trim() : undefined;
+  const yoloKbIds = Array.isArray(obj.yoloKbIds)
+    ? obj.yoloKbIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    : undefined;
+  const writeWhitelistFolders = Array.isArray(obj.writeWhitelistFolders)
+    ? sanitizeFolderList(obj.writeWhitelistFolders)
+    : undefined;
+  return {
+    id: idRaw,
+    name,
+    includeFolders: sanitizeFolderList(obj.includeFolders),
+    excludeFolders: sanitizeFolderList(obj.excludeFolders),
+    tierPreset: normalizeTierPreset(obj.tierPreset, fallbackTier),
+    sourceMode,
+    ...(yoloKbId ? { yoloKbId } : {}),
+    ...(yoloKbIds && yoloKbIds.length > 0 ? { yoloKbIds } : {}),
+    ...(writeWhitelistFolders ? { writeWhitelistFolders } : {}),
+    ...(typeof obj.description === 'string' && obj.description.trim() ? { description: obj.description.trim() } : {}),
+  };
+}
+
 export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null): KnowledgeSettings {
   const r = raw ?? {};
   const emb = (r.embedding ?? {}) as Partial<EmbeddingConfig>;
   const pol = (r.policy ?? {}) as Partial<VaultPolicyConfig>;
+  const ret = (r.retrieval ?? {}) as Partial<RetrievalOptions>;
   const ignoreSet = new Set<string>([
     ...DEFAULT_SYSTEM_IGNORE_PATHS,
     ...(Array.isArray(pol.ignorePaths) ? pol.ignorePaths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : []),
   ]);
+
+  const legacyTier = normalizeTierPreset(r.tierPreset, DEFAULT_KNOWLEDGE_SETTINGS.tierPreset);
+  const legacyYoloKbId = typeof r.yoloKbId === 'string' ? r.yoloKbId : '';
+  const policyInclude = sanitizeFolderList(pol.includeFolders);
+  const policyExclude = sanitizeFolderList(pol.excludeFolders);
+  const policyWriteWhitelist = sanitizeFolderList(pol.writeWhitelistFolders);
+
+  let knowledgeBases: KnowledgeBaseConfig[] = [];
+  if (Array.isArray(r.knowledgeBases) && r.knowledgeBases.length > 0) {
+    const seenIds = new Set<string>();
+    for (let i = 0; i < r.knowledgeBases.length; i++) {
+      const normalized = normalizeKbConfig(r.knowledgeBases[i], legacyTier, i);
+      if (normalized && !seenIds.has(normalized.id)) {
+        seenIds.add(normalized.id);
+        knowledgeBases.push(normalized);
+      }
+    }
+  }
+  if (knowledgeBases.length === 0) {
+    knowledgeBases = [
+      {
+        id: 'default',
+        name: 'Default Knowledge Base',
+        includeFolders: [...policyInclude],
+        excludeFolders: [...policyExclude],
+        tierPreset: legacyTier,
+        sourceMode: 'builtin',
+        ...(legacyYoloKbId ? { yoloKbId: legacyYoloKbId } : {}),
+        ...(policyWriteWhitelist.length > 0 ? { writeWhitelistFolders: [...policyWriteWhitelist] } : {}),
+      },
+    ];
+  }
+
+  const requestedActiveId = typeof r.activeKbId === 'string' && r.activeKbId.trim() ? r.activeKbId.trim() : '';
+  const activeKb = knowledgeBases.find((kb) => kb.id === requestedActiveId) ?? knowledgeBases[0];
+
+  const minSimilarity =
+    typeof ret.minSimilarity === 'number' && Number.isFinite(ret.minSimilarity)
+      ? Math.max(0, Math.min(1, Number(ret.minSimilarity.toFixed(3))))
+      : DEFAULT_RETRIEVAL_OPTIONS.minSimilarity;
+  const topK =
+    typeof ret.topK === 'number' && Number.isFinite(ret.topK)
+      ? Math.max(1, Math.min(50, Math.round(ret.topK)))
+      : DEFAULT_RETRIEVAL_OPTIONS.topK;
+  const embeddingConcurrency =
+    typeof ret.embeddingConcurrency === 'number' && Number.isFinite(ret.embeddingConcurrency)
+      ? Math.max(1, Math.min(24, Math.round(ret.embeddingConcurrency)))
+      : DEFAULT_RETRIEVAL_OPTIONS.embeddingConcurrency;
+  const autoUpdateEnabled =
+    typeof ret.autoUpdateEnabled === 'boolean' ? ret.autoUpdateEnabled : DEFAULT_RETRIEVAL_OPTIONS.autoUpdateEnabled;
+  const autoUpdateDebounceMs =
+    typeof ret.autoUpdateDebounceMs === 'number' && Number.isFinite(ret.autoUpdateDebounceMs)
+      ? Math.max(20, Math.min(30_000, Math.round(ret.autoUpdateDebounceMs)))
+      : DEFAULT_RETRIEVAL_OPTIONS.autoUpdateDebounceMs;
+  const indexPdf = typeof ret.indexPdf === 'boolean' ? ret.indexPdf : DEFAULT_RETRIEVAL_OPTIONS.indexPdf;
+  const yoloQueryTimeoutMs =
+    typeof ret.yoloQueryTimeoutMs === 'number' && Number.isFinite(ret.yoloQueryTimeoutMs)
+      ? Math.max(500, Math.min(120_000, Math.round(ret.yoloQueryTimeoutMs)))
+      : DEFAULT_RETRIEVAL_OPTIONS.yoloQueryTimeoutMs;
 
   return {
     mounted: typeof r.mounted === 'boolean' ? r.mounted : DEFAULT_KNOWLEDGE_SETTINGS.mounted,
@@ -115,16 +341,15 @@ export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null):
       r.backendPreference === 'builtin' || r.backendPreference === 'yolo' || r.backendPreference === 'auto'
         ? r.backendPreference
         : DEFAULT_KNOWLEDGE_SETTINGS.backendPreference,
-    tierPreset:
-      r.tierPreset === 'l1-only' || r.tierPreset === 'l1-l2' || r.tierPreset === 'all' || r.tierPreset === 'custom'
-        ? r.tierPreset
-        : DEFAULT_KNOWLEDGE_SETTINGS.tierPreset,
+    tierPreset: legacyTier,
     defaultWriteFolder:
       typeof r.defaultWriteFolder === 'string' && r.defaultWriteFolder.trim()
         ? r.defaultWriteFolder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
         : DEFAULT_KNOWLEDGE_SETTINGS.defaultWriteFolder,
     yoloEnabled: typeof r.yoloEnabled === 'boolean' ? r.yoloEnabled : DEFAULT_KNOWLEDGE_SETTINGS.yoloEnabled,
-    yoloKbId: typeof r.yoloKbId === 'string' ? r.yoloKbId : '',
+    yoloKbId: legacyYoloKbId,
+    activeKbId: activeKb.id,
+    knowledgeBases,
     embedding: {
       enabled: typeof emb.enabled === 'boolean' ? emb.enabled : DEFAULT_KNOWLEDGE_SETTINGS.embedding.enabled,
       baseURL: typeof emb.baseURL === 'string' && emb.baseURL.trim() ? emb.baseURL.trim() : DEFAULT_KNOWLEDGE_SETTINGS.embedding.baseURL,
@@ -132,6 +357,15 @@ export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null):
       model: typeof emb.model === 'string' && emb.model.trim() ? emb.model.trim() : DEFAULT_KNOWLEDGE_SETTINGS.embedding.model,
       chunkSize: typeof emb.chunkSize === 'number' && emb.chunkSize >= 200 ? Math.min(4000, Math.round(emb.chunkSize)) : 1000,
       chunkOverlap: typeof emb.chunkOverlap === 'number' && emb.chunkOverlap >= 0 ? Math.min(1000, Math.round(emb.chunkOverlap)) : 200,
+    },
+    retrieval: {
+      minSimilarity,
+      topK,
+      embeddingConcurrency,
+      autoUpdateEnabled,
+      autoUpdateDebounceMs,
+      indexPdf,
+      yoloQueryTimeoutMs,
     },
     policy: {
       directoryDefaults:
@@ -143,14 +377,12 @@ export function mergeKnowledgeSettings(raw?: Partial<KnowledgeSettings> | null):
         ? pol.requiredYamlKeys.filter((x): x is string => typeof x === 'string')
         : [...DEFAULT_POLICY_CONFIG.requiredYamlKeys],
       failClosed: typeof pol.failClosed === 'boolean' ? pol.failClosed : true,
-      includeFolders: Array.isArray(pol.includeFolders) ? pol.includeFolders.filter((x): x is string => typeof x === 'string') : [],
-      excludeFolders: Array.isArray(pol.excludeFolders) ? pol.excludeFolders.filter((x): x is string => typeof x === 'string') : [],
+      includeFolders: policyInclude,
+      excludeFolders: policyExclude,
       includeTags: Array.isArray(pol.includeTags) ? pol.includeTags.filter((x): x is string => typeof x === 'string') : [],
       excludeTags: Array.isArray(pol.excludeTags) ? pol.excludeTags.filter((x): x is string => typeof x === 'string') : [],
       frontmatterTierRules: Array.isArray(pol.frontmatterTierRules) ? [...pol.frontmatterTierRules] : [],
-      writeWhitelistFolders: Array.isArray(pol.writeWhitelistFolders)
-        ? pol.writeWhitelistFolders.filter((x): x is string => typeof x === 'string')
-        : [],
+      writeWhitelistFolders: policyWriteWhitelist,
     },
     policyLoaded: Boolean(r.policyLoaded),
     policySourcePath: typeof r.policySourcePath === 'string' ? r.policySourcePath : null,
@@ -172,15 +404,28 @@ export interface VaultNoteRecord extends VaultFileMeta {
   content: string;
 }
 
+export interface YoloKnowledgeBaseStats {
+  indexedDocs: number;
+  vectorChunks: number;
+  estimatedMb: number;
+  vectorBytes: number;
+  pendingChanges: number;
+  dimension?: number;
+  modelId?: string;
+}
+
 export interface YoloKnowledgeBaseInfo {
   id: string;
   name: string;
   model?: string;
+  includeFolders?: string[];
+  excludeFolders?: string[];
+  stats?: YoloKnowledgeBaseStats;
 }
 
 export interface YoloRagScope {
-  files?: string[];
-  folders?: string[];
+  files: string[];
+  folders: string[];
   exclude?: string[];
 }
 
@@ -195,6 +440,12 @@ export interface YoloRagChunkHit {
   startLine?: number;
   endLine?: number;
   lineRange?: [number, number];
+  page?: number;
+  metadata?: {
+    startLine?: number;
+    endLine?: number;
+    page?: number;
+  };
 }
 
 export interface YoloRagEngine {
@@ -216,9 +467,42 @@ export interface YoloRagAccess {
   getRagEngine: (kbId?: string) => Promise<YoloRagEngine> | YoloRagEngine;
 }
 
+export interface YoloVectorManagerLike {
+  getIndexedFileCount?: (modelId?: string) => Promise<number> | number;
+  getEmbeddingStats?: () =>
+    | Promise<Array<{ model?: string; rowCount?: number; vectorBytes?: number }>>
+    | Array<{ model?: string; rowCount?: number; vectorBytes?: number }>;
+  countPendingChanges?: (
+    modelId?: string,
+    opts?: unknown,
+  ) => Promise<{ changed?: number; total?: number }> | { changed?: number; total?: number };
+}
+
+export interface YoloDbManagerLike {
+  getVectorManager?: (kbId?: string) => Promise<YoloVectorManagerLike | null | undefined> | YoloVectorManagerLike | null | undefined;
+}
+
 export interface YoloPluginLike {
   manifest?: { version?: string; name?: string };
+  settings?: {
+    embeddingModelId?: string;
+    embeddingModels?: Array<{
+      id?: string;
+      model?: string;
+      name?: string;
+      dimension?: number;
+      nativeDimension?: number;
+      providerId?: string;
+    }>;
+    knowledgeBases?: Array<{
+      id: string;
+      name: string;
+      include?: string[];
+      exclude?: string[];
+    }>;
+  };
   getRagAccess?: () => YoloRagAccess | null | undefined;
+  getDbManager?: () => YoloDbManagerLike | null | undefined;
 }
 
 export interface VaultHostPort {
@@ -253,6 +537,7 @@ export interface RawSearchCandidate {
   score: number;
   snippet: string;
   lineRange: [number, number];
+  page?: number;
   backend: 'bm25' | 'vector' | 'yolo';
 }
 
@@ -260,6 +545,7 @@ export interface SearchHit {
   path: string;
   title: string;
   lineRange: [number, number];
+  page?: number;
   snippet: string;
   score: number;
   sourceTier: SourceTier;
@@ -279,12 +565,15 @@ export interface NeighborHit {
   score: number;
   mtime: number;
   lineRange: [number, number];
+  page?: number;
 }
 
 export interface SearchRequest {
   query: string;
   mode?: SearchMode;
   tierPreset?: TierPreset;
+  kbId?: string;
+  minSimilarity?: number;
   folders?: string[];
   tags?: string[];
   excludePaths?: string[];
@@ -297,6 +586,8 @@ export interface NeighborsRequest {
   includeBacklinks?: boolean;
   includeSemantic?: boolean;
   tierPreset?: TierPreset;
+  kbId?: string;
+  minSimilarity?: number;
   limit?: number;
 }
 
@@ -335,14 +626,27 @@ export interface VaultStatusPayload {
   activeBackend: ActiveBackend;
   tierPreset: TierPreset;
   backendPreference: BackendPreference;
+  activeKbId: string;
+  knowledgeBases: KnowledgeBaseRuntimeInfo[];
+  activeModelLabel: string;
+  activeModelDimension: number | null;
+  activeModelSource: 'yolo' | 'builtin-vector' | 'builtin-bm25';
+  autoUpdateEnabled: boolean;
+  indexing: boolean;
+  pendingChanges: number;
+  lastUpdatedAt: string | null;
   indexedCount: number;
   vectorIndexedCount: number;
   cacheBytes: number;
   policyLoaded: boolean;
+  policyFileDetected: boolean;
   policySourcePath: string | null;
   yoloDetected: {
     present: boolean;
     version?: string;
+    embeddingModelId?: string;
+    embeddingModelName?: string;
+    embeddingDimension?: number;
     kbList?: YoloKnowledgeBaseInfo[];
   };
   yoloEnabled: boolean;
@@ -350,6 +654,9 @@ export interface VaultStatusPayload {
   degradedReason: string | null;
   defaultWriteFolder: string;
   folders: string[];
+  retrieval: RetrievalOptions;
+  chunkSize: number;
+  chunkOverlap: number;
 }
 
 export interface RetrievalAdapter {
@@ -358,11 +665,13 @@ export interface RetrievalAdapter {
     query: string;
     limit: number;
     scope?: YoloRagScope;
+    minSimilarity?: number;
   }): Promise<RawSearchCandidate[]>;
   findSimilar?(opts: {
     path: string;
     limit: number;
     scope?: YoloRagScope;
+    minSimilarity?: number;
   }): Promise<RawSearchCandidate[]>;
 }
 

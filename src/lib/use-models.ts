@@ -30,6 +30,8 @@ export interface Capabilities {
   /** DeepSeek's Search API can serve as the engine (a DeepSeek key is configured). */
   deepseekSearch?: boolean;
   scholarSearch: boolean;
+  agentReach?: boolean;
+  preferNativeModelSearch?: boolean;
   vision: boolean;
 }
 
@@ -217,6 +219,44 @@ export function setModelsCache(d: ModelData): void {
     cache = withRemembered(d);
     for (const fn of listeners) fn(cache);
     if (agentsAsked) void refreshAgents();
+  }
+}
+
+/** Re-fetch /api/models so capabilities (e.g. Obsidian Search Settings updates) sync live. */
+export async function refreshModelsCapabilities(): Promise<void> {
+  const stored = storedProviders();
+  let fresh: ModelData | null = null;
+  if (stored.length > 0) {
+    try {
+      fresh = await pushProviders(stored);
+    } catch {
+      fresh = null;
+    }
+  }
+  if (!fresh) {
+    fresh = await fetch(`${API_BASE}/api/models`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) =>
+        d
+          ? ({
+              models: d.models ?? [],
+              default: d.default ?? null,
+              capabilities: d.capabilities,
+            } as ModelData)
+          : null,
+      )
+      .catch(() => null);
+  }
+  if (!fresh) return;
+  if (cache) {
+    setModelsCache({
+      ...cache,
+      models: fresh.models.length > 0 ? fresh.models : cache.models,
+      default: fresh.default ?? cache.default,
+      capabilities: fresh.capabilities ?? cache.capabilities,
+    });
+  } else {
+    setModelsCache(fresh);
   }
 }
 

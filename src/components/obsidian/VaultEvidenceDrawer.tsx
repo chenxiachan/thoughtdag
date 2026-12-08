@@ -26,6 +26,8 @@ function EvidenceDrawerBody({
 }) {
   const t = useT();
   const globalTierPreset = useVaultStore((s) => s.tierPreset);
+  const activeKbId = useVaultStore((s) => s.activeKbId);
+  const topK = useVaultStore((s) => s.status?.retrieval?.topK);
   const autoRetrieve = useVaultStore((s) => s.autoRetrieveBeforeAsk);
   const setAutoRetrieve = useVaultStore((s) => s.setAutoRetrieveBeforeAsk);
   const anchorNode = useStore((s) => (anchorNodeId ? s.nodes.find((n) => n.id === anchorNodeId) : undefined));
@@ -45,7 +47,8 @@ function EvidenceDrawerBody({
         query: query.trim(),
         mode: 'hybrid',
         tierPreset: localScope,
-        limit: 12,
+        kbId: activeKbId,
+        limit: topK ?? 12,
       })
         .then((res) => {
           if (cancelled) return;
@@ -63,7 +66,7 @@ function EvidenceDrawerBody({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, localScope]);
+  }, [query, localScope, activeKbId, topK]);
 
   const toggle = (p: string) => {
     setSelectedPaths((prev) => {

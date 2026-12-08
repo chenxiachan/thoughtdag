@@ -16,7 +16,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import 'highlight.js/styles/github.css';
-import { ArrowRight, BookOpen, Bot, Brain, CircleHelp, Compass, Download, Drama, Eye, FileText, FolderSync, Frame, GitBranch, Hand, Highlighter, History as HistoryIcon, ImageDown, KeyRound, LayoutGrid, ListRestart, Loader2, MessageCircleQuestion, Minimize2, MoreHorizontal, Paperclip, Redo2, Rewind, Scissors, Search, Share2, SquareTerminal, Star, Stethoscope, StickyNote, Trash2, Undo2, Workflow, X } from 'lucide-react';
+import { ArrowRight, BookOpen, Bot, Brain, CircleHelp, Compass, Download, Drama, Eye, FileText, FolderSync, Frame, GitBranch, Globe, Hand, Highlighter, History as HistoryIcon, ImageDown, KeyRound, LayoutGrid, ListRestart, Loader2, MessageCircleQuestion, Minimize2, MoreHorizontal, Paperclip, Redo2, Rewind, Scissors, Search, Share2, SquareTerminal, Star, Stethoscope, StickyNote, Trash2, Undo2, Workflow, X } from 'lucide-react';
 import './index.css';
 import ThoughtNode from './components/ThoughtNode';
 import ParadigmNode from './components/ParadigmNode';
@@ -63,11 +63,14 @@ import { bootDesktopUpdateUI } from './lib/desktop-update-ui';
 import { IN_OBSIDIAN } from './lib/embedded';
 import { installObsidianBridge } from './lib/obsidian-bridge';
 import { useVaultStore } from './lib/obsidian-vault';
+import { useSearchStore } from './lib/obsidian-search';
+import { refreshModelsCapabilities } from './lib/use-models';
 import VaultBadge from './components/obsidian/VaultBadge';
 import VaultQuickSearchModal from './components/obsidian/VaultQuickSearchModal';
 import VaultExpandModal from './components/obsidian/VaultExpandModal';
 import VaultSaveBackModal from './components/obsidian/VaultSaveBackModal';
 import VaultEvidenceDrawer from './components/obsidian/VaultEvidenceDrawer';
+import WebSearchDrawer from './components/obsidian/WebSearchDrawer';
 import { confirmDialog, toast, useUiStore } from './lib/ui-store';
 import ConfirmDialog from './components/ui/ConfirmDialog';
 import Toaster from './components/ui/Toaster';
@@ -536,15 +539,22 @@ function Canvas() {
     });
     void useVaultStore.getState().refreshStatus();
     void useVaultStore.getState().checkCanvasMtimes();
+    void useSearchStore.getState().refreshConfig();
     const onFocus = () => {
       void useVaultStore.getState().checkCanvasMtimes();
     };
+    const onHostConfigChanged = () => {
+      void useSearchStore.getState().refreshConfig();
+      void refreshModelsCapabilities();
+    };
     window.addEventListener('focus', onFocus);
+    window.addEventListener('thoughtdag:host-config-changed', onHostConfigChanged);
     const poll = window.setInterval(() => {
       void useVaultStore.getState().checkCanvasMtimes();
     }, 15_000);
     return () => {
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('thoughtdag:host-config-changed', onHostConfigChanged);
       window.clearInterval(poll);
       useVaultStore.getState().setLocateNode(null);
     };
@@ -1762,6 +1772,15 @@ function Canvas() {
             >
               <Compass size={15} strokeWidth={1.75} />
             </button>
+            <button
+              type="button"
+              onClick={() => useSearchStore.getState().openDrawer({ anchorNodeId: selectedNodeId ?? undefined })}
+              className="bg-card/90 backdrop-blur border border-line rounded-lg w-8 h-8 flex items-center justify-center shadow-sm hover:bg-wash transition-colors text-ink-faint hover:text-accent"
+              title={t('search.drawerTitle')}
+              data-web-search-entry
+            >
+              <Globe size={15} strokeWidth={1.75} />
+            </button>
           </>
         )}
         {!isParadigm && <ModelPicker />}
@@ -2221,6 +2240,7 @@ function Canvas() {
           <VaultExpandModal />
           <VaultSaveBackModal />
           <VaultEvidenceDrawer />
+          <WebSearchDrawer />
         </>
       )}
     </div>

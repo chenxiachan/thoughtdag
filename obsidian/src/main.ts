@@ -12,17 +12,25 @@ import {
   type KnowledgeSettings,
   type TierPreset,
 } from './knowledge/types';
+import { WebSearchRouter } from './search/router';
+import {
+  DEFAULT_SEARCH_SETTINGS,
+  mergeSearchSettings,
+  type SearchSettings,
+} from './search/types';
 import { ThoughtDAGSettingTab, type SettingsHostPlugin } from './settings-tab';
 import { ThoughtDAGView, VIEW_TYPE_THOUGHTDAG, type BridgeRuntimeInfo, type ThoughtDAGHostPlugin } from './view';
 
 interface ThoughtDAGSettings {
   port: number | null;
   knowledge: KnowledgeSettings;
+  search: SearchSettings;
 }
 
 const DEFAULT_SETTINGS: ThoughtDAGSettings = {
   port: null,
   knowledge: mergeKnowledgeSettings(DEFAULT_KNOWLEDGE_SETTINGS),
+  search: mergeSearchSettings(DEFAULT_SEARCH_SETTINGS),
 };
 
 const PORT_MIN = 41000;
@@ -63,11 +71,13 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
   settings: ThoughtDAGSettings = {
     port: DEFAULT_SETTINGS.port,
     knowledge: mergeKnowledgeSettings(DEFAULT_KNOWLEDGE_SETTINGS),
+    search: mergeSearchSettings(DEFAULT_SEARCH_SETTINGS),
   };
   private sessionToken = '';
   private bridge: BridgeHandle | null = null;
   private bridgeError: string | null = null;
   private knowledge: VaultKnowledgeModule | null = null;
+  private searchRouter: WebSearchRouter | null = null;
 
   async onload(): Promise<void> {
     this.sessionToken = randomBytes(32).toString('hex');
@@ -79,7 +89,15 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     }
 
     const host = new ObsidianVaultHost(this.app, this.manifest?.id || 'thoughtdag');
-    this.knowledge = new VaultKnowledgeModule(host, this.settings.knowledge);
+    this.knowledge = new VaultKnowledgeModule(host, this.settings.knowledge, {
+      onSettingsChanged: async (next) => {
+        this.settings.knowledge = next;
+        await this.saveSettings();
+        this.notifyViewsVaultChanged();
+      },
+    });
+    this.searchRouter = new WebSearchRouter(this.settings.search);
+
     void this.knowledge.initialize().catch(() => {
       /* background index warm-up failures stay non-fatal */
     });
@@ -87,22 +105,24 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     if (typeof this.app.vault?.on === 'function' && typeof this.registerEvent === 'function') {
       this.registerEvent(
         this.app.vault.on('create', (file) => {
-          if (file instanceof TFile) void this.knowledge?.onFileCreatedOrModified(file.path);
+          if (file instanceof TFile) this.knowledge?.enqueueAutoUpdate({ type: 'upsert', path: file.path });
         }),
       );
       this.registerEvent(
         this.app.vault.on('modify', (file) => {
-          if (file instanceof TFile) void this.knowledge?.onFileCreatedOrModified(file.path);
+          if (file instanceof TFile) this.knowledge?.enqueueAutoUpdate({ type: 'upsert', path: file.path });
         }),
       );
       this.registerEvent(
         this.app.vault.on('delete', (file) => {
-          if (file instanceof TFile) this.knowledge?.onFileDeleted(file.path);
+          if (file instanceof TFile) this.knowledge?.enqueueAutoUpdate({ type: 'delete', path: file.path });
         }),
       );
       this.registerEvent(
         this.app.vault.on('rename', (file, oldPath) => {
-          if (file instanceof TFile) void this.knowledge?.onFileRenamed(oldPath, file.path);
+          if (file instanceof TFile) {
+            this.knowledge?.enqueueAutoUpdate({ type: 'rename', path: file.path, oldPath });
+          }
         }),
       );
     }
@@ -133,6 +153,7 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     this.sessionToken = '';
     this.knowledge?.dispose();
     this.knowledge = null;
+    this.searchRouter = null;
   }
 
   getBridgeInfo(): BridgeRuntimeInfo | null {
@@ -153,19 +174,32 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     return this.knowledge;
   }
 
-  async syncVaultPrefs(prefs: { tierPreset?: TierPreset; backendPreference?: BackendPreference }): Promise<void> {
+  getSearchRouter(): WebSearchRouter | null {
+    return this.searchRouter;
+  }
+
+  async syncVaultPrefs(prefs: {
+    tierPreset?: TierPreset;
+    backendPreference?: BackendPreference;
+    activeKbId?: string;
+  }): Promise<void> {
+    if (prefs.activeKbId && this.knowledge) {
+      try {
+        await this.knowledge.setActiveKnowledgeBase(prefs.activeKbId);
+      } catch {
+        /* ignore invalid activeKbId */
+      }
+    }
+
     const patch: Partial<KnowledgeSettings> = {};
     if (prefs.tierPreset) patch.tierPreset = prefs.tierPreset;
     if (prefs.backendPreference) patch.backendPreference = prefs.backendPreference;
-    if (Object.keys(patch).length === 0) return;
-
-    this.settings.knowledge = mergeKnowledgeSettings({
-      ...this.settings.knowledge,
-      ...patch,
-    });
-    this.knowledge?.updateSettings(patch);
-    await this.saveSettings();
-    this.notifyViewsVaultChanged();
+    if (Object.keys(patch).length > 0) {
+      const next = this.knowledge ? this.knowledge.updateSettings(patch) : mergeKnowledgeSettings({ ...this.settings.knowledge, ...patch });
+      this.settings.knowledge = next;
+      await this.saveSettings();
+      this.notifyViewsVaultChanged();
+    }
   }
 
   notifyViewsVaultChanged(): void {
@@ -176,11 +210,20 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
     }
   }
 
+  openSettingsTab(): void {
+    const setting = (this.app as unknown as {
+      setting?: { open?: () => void; openTabById?: (id: string) => void };
+    }).setting;
+    setting?.open?.();
+    setting?.openTabById?.(this.manifest?.id || 'thoughtdag');
+  }
+
   async loadSettings(): Promise<void> {
     const raw = (await this.loadData()) as Partial<ThoughtDAGSettings> | null;
     this.settings = {
       port: typeof raw?.port === 'number' && Number.isInteger(raw.port) ? raw.port : null,
       knowledge: mergeKnowledgeSettings(raw?.knowledge),
+      search: mergeSearchSettings(raw?.search),
     };
   }
 
@@ -216,6 +259,12 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
         sessionToken: this.sessionToken,
         assets: BUNDLED_ASSETS,
         knowledge: this.knowledge ?? undefined,
+        search: this.searchRouter ?? undefined,
+        onKnowledgePersist: async (next) => {
+          this.settings.knowledge = next;
+          await this.saveSettings();
+          this.notifyViewsVaultChanged();
+        },
       });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;

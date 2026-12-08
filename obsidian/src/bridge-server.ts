@@ -20,7 +20,9 @@ import {
   type SanitizedProvider,
 } from './providers';
 import type { VaultKnowledgeModule } from './knowledge/module';
-import type { NeighborsRequest, SaveNoteRequest, SearchRequest } from './knowledge/types';
+import type { KnowledgeBaseConfig, KnowledgeBaseSourceMode, KnowledgeSettings, NeighborsRequest, SaveNoteRequest, SearchRequest, TierPreset } from './knowledge/types';
+import type { WebSearchRouter } from './search/router';
+import { WEB_SEARCH_ENGINE_IDS, type AcademicSearchRequest, type AgentReachRequest, type WebSearchEngineId, type WebSearchRequest } from './search/types';
 
 export interface BundledAssetInput {
   mime: string;
@@ -139,6 +141,8 @@ export async function startBridgeServer(opts: {
   sessionToken: string;
   assets: Record<string, BundledAssetInput>;
   knowledge?: VaultKnowledgeModule;
+  search?: WebSearchRouter;
+  onKnowledgePersist?: (next: KnowledgeSettings) => void | Promise<void>;
 }): Promise<BridgeHandle> {
   const { port, sessionToken } = opts;
   const expectedHost = `127.0.0.1:${port}`;
@@ -178,7 +182,7 @@ export async function startBridgeServer(opts: {
 
     if (req.method === 'OPTIONS') {
       const headers: Record<string, string> = {
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, X-ThoughtDAG-Token',
         'Vary': 'Origin',
       };
@@ -210,7 +214,7 @@ export async function startBridgeServer(opts: {
       }
 
       if (req.method === 'GET' && pathname === '/api/models') {
-        sendJson(res, 200, buildModelsPayload(registeredProviders), safeOrigin);
+        sendJson(res, 200, buildModelsPayload(registeredProviders, opts.search), safeOrigin);
         return;
       }
 
@@ -218,7 +222,7 @@ export async function startBridgeServer(opts: {
         try {
           const body = await readJsonBody(req);
           registeredProviders = sanitizeProviders(body.providers);
-          sendJson(res, 200, buildModelsPayload(registeredProviders), safeOrigin);
+          sendJson(res, 200, buildModelsPayload(registeredProviders, opts.search), safeOrigin);
         } catch (err) {
           const status = err instanceof HttpError ? err.status : 400;
           sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
@@ -319,6 +323,9 @@ export async function startBridgeServer(opts: {
             messages: body.messages,
             images: body.images,
             webSearch: body.webSearch === false ? false : true,
+            scholarSearch: body.scholarSearch === false ? false : true,
+            searchEngine: typeof body.searchEngine === 'string' ? body.searchEngine : undefined,
+            searchRouter: opts.search,
             signal: ac.signal,
             writeEvent,
           });
@@ -398,12 +405,75 @@ export async function startBridgeServer(opts: {
           }
           if (req.method === 'POST' && pathname === '/api/vault/reindex') {
             const body = await readJsonBody(req);
+            const action =
+              body.action === 'sync' || body.action === 'rebuild' || body.action === 'clear' || body.action === 'cancel'
+                ? body.action
+                : undefined;
             const result = await km.reindex({
               full: Boolean(body.full),
               importPolicy: Boolean(body.importPolicy),
+              ...(action ? { action } : {}),
             });
+            if (body.importPolicy) {
+              await opts.onKnowledgePersist?.(km.getSettings());
+            }
             sendJson(res, 200, result, safeOrigin);
             return;
+          }
+          if (req.method === 'GET' && pathname === '/api/vault/kbs') {
+            const knowledgeBases = await km.listKnowledgeBases();
+            sendJson(res, 200, { activeKbId: km.getSettings().activeKbId, knowledgeBases }, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/kbs') {
+            const body = await readJsonBody(req);
+            const created = await km.createKnowledgeBase({
+              id: typeof body.id === 'string' ? body.id : undefined,
+              name: String(body.name ?? ''),
+              includeFolders: Array.isArray(body.includeFolders) ? (body.includeFolders as string[]) : [],
+              excludeFolders: Array.isArray(body.excludeFolders) ? (body.excludeFolders as string[]) : [],
+              tierPreset: body.tierPreset as TierPreset | undefined,
+              sourceMode: body.sourceMode as KnowledgeBaseSourceMode | undefined,
+              yoloKbId: typeof body.yoloKbId === 'string' ? body.yoloKbId : undefined,
+              yoloKbIds: Array.isArray(body.yoloKbIds) ? (body.yoloKbIds as string[]) : undefined,
+              writeWhitelistFolders: Array.isArray(body.writeWhitelistFolders)
+                ? (body.writeWhitelistFolders as string[])
+                : undefined,
+            });
+            await opts.onKnowledgePersist?.(km.getSettings());
+            sendJson(res, 200, created, safeOrigin);
+            return;
+          }
+          if (req.method === 'POST' && pathname === '/api/vault/kbs/activate') {
+            const body = await readJsonBody(req);
+            const nextStatus = await km.setActiveKnowledgeBase(String(body.id ?? ''));
+            await opts.onKnowledgePersist?.(km.getSettings());
+            sendJson(res, 200, nextStatus, safeOrigin);
+            return;
+          }
+          if (pathname.startsWith('/api/vault/kbs/')) {
+            const rest = pathname.slice('/api/vault/kbs/'.length);
+            if (req.method === 'POST' && rest.endsWith('/activate')) {
+              const kbId = rest.slice(0, -'/activate'.length);
+              const nextStatus = await km.setActiveKnowledgeBase(kbId);
+              await opts.onKnowledgePersist?.(km.getSettings());
+              sendJson(res, 200, nextStatus, safeOrigin);
+              return;
+            }
+            const kbId = rest;
+            if (req.method === 'PUT' && kbId && !kbId.includes('/')) {
+              const body = await readJsonBody(req);
+              const updated = await km.updateKnowledgeBase(kbId, body as Partial<Omit<KnowledgeBaseConfig, 'id'>>);
+              await opts.onKnowledgePersist?.(km.getSettings());
+              sendJson(res, 200, updated, safeOrigin);
+              return;
+            }
+            if (req.method === 'DELETE' && kbId && !kbId.includes('/')) {
+              const removed = await km.deleteKnowledgeBase(kbId);
+              await opts.onKnowledgePersist?.(km.getSettings());
+              sendJson(res, 200, removed, safeOrigin);
+              return;
+            }
           }
           sendJson(res, 404, { error: 'Not found' }, safeOrigin);
           return;
@@ -418,6 +488,70 @@ export async function startBridgeServer(opts: {
           sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
           return;
         }
+      }
+
+      if (pathname.startsWith('/api/search/')) {
+        const sr = opts.search;
+        if (!sr) {
+          sendJson(res, 503, { error: 'Search router unavailable' }, safeOrigin);
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/search/config') {
+          sendJson(res, 200, await sr.getPublicConfig(), safeOrigin);
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/search/agent-reach/channels') {
+          const force = reqUrl.searchParams.get('refresh') === '1';
+          sendJson(res, 200, await sr.listAgentReachChannels(force), safeOrigin);
+          return;
+        }
+        if (req.method === 'POST') {
+          const ac = new AbortController();
+          activeControllers.add(ac);
+          const onClose = () => { if (!res.writableFinished) ac.abort(); };
+          res.on('close', onClose);
+          req.on('aborted', () => ac.abort());
+          try {
+            const body = await readJsonBody(req);
+            if (pathname === '/api/search/web') {
+              const result = await sr.searchWeb(body as unknown as WebSearchRequest, ac.signal);
+              sendJson(res, 200, result, safeOrigin);
+              return;
+            }
+            if (pathname === '/api/search/academic') {
+              const result = await sr.searchAcademic(body as unknown as AcademicSearchRequest, ac.signal);
+              sendJson(res, 200, result, safeOrigin);
+              return;
+            }
+            if (pathname === '/api/search/agent-reach') {
+              const result = await sr.searchAgentReach(body as unknown as AgentReachRequest, ac.signal);
+              sendJson(res, 200, result, safeOrigin);
+              return;
+            }
+            if (pathname === '/api/search/test') {
+              const engineId = body.engine;
+              if (typeof engineId !== 'string' || !WEB_SEARCH_ENGINE_IDS.has(engineId as WebSearchEngineId)) {
+                sendJson(res, 400, { error: 'Unknown or unsupported search engine' }, safeOrigin);
+                return;
+              }
+              const result = await sr.testEngine(engineId, ac.signal);
+              sendJson(res, 200, result, safeOrigin);
+              return;
+            }
+            sendJson(res, 404, { error: 'Not found' }, safeOrigin);
+            return;
+          } catch (err) {
+            if (ac.signal.aborted) return;
+            const status = err instanceof HttpError ? err.status : 500;
+            sendJson(res, status, { error: err instanceof Error ? err.message : String(err) }, safeOrigin);
+            return;
+          } finally {
+            res.off('close', onClose);
+            activeControllers.delete(ac);
+          }
+        }
+        sendJson(res, 404, { error: 'Not found' }, safeOrigin);
+        return;
       }
 
       sendJson(res, 404, { error: 'Not found' }, safeOrigin);

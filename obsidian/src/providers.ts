@@ -4,6 +4,8 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import type { WebSearchRouter } from './search/router';
+import type { SearchResultItem } from './search/types';
 
 export class HttpError extends Error {
   status: number;
@@ -107,7 +109,10 @@ export function sanitizeProviders(list: unknown): SanitizedProvider[] {
   return out;
 }
 
-export function buildModelsPayload(providers: SanitizedProvider[]): {
+export function buildModelsPayload(
+  providers: SanitizedProvider[],
+  searchRouter?: WebSearchRouter,
+): {
   models: ModelCatalogEntry[];
   default: string | null;
   capabilities: {
@@ -115,6 +120,8 @@ export function buildModelsPayload(providers: SanitizedProvider[]): {
     searchEngine: string;
     scholarSearch: boolean;
     vision: boolean;
+    agentReach?: boolean;
+    preferNativeModelSearch?: boolean;
   };
 } {
   const taken = new Set<string>();
@@ -133,14 +140,30 @@ export function buildModelsPayload(providers: SanitizedProvider[]): {
       models.push(entry);
     }
   }
+  const openrouterPresent = providers.some((p) => isOpenRouterURL(p.baseURL));
+  if (!searchRouter) {
+    return {
+      models,
+      default: models[0]?.id ?? null,
+      capabilities: {
+        webSearch: openrouterPresent,
+        searchEngine: 'none',
+        scholarSearch: false,
+        vision: models.some((m) => m.vision === true),
+      },
+    };
+  }
+  const sc = searchRouter.getCapabilities();
   return {
     models,
     default: models[0]?.id ?? null,
     capabilities: {
-      webSearch: providers.some((p) => isOpenRouterURL(p.baseURL)),
-      searchEngine: 'none',
-      scholarSearch: false,
+      webSearch: openrouterPresent || sc.webSearch,
+      searchEngine: sc.primaryEngine !== 'none' ? sc.primaryEngine : openrouterPresent ? 'openrouter' : 'none',
+      scholarSearch: sc.scholarSearch,
       vision: models.some((m) => m.vision === true),
+      agentReach: sc.agentReach,
+      preferNativeModelSearch: sc.preferNativeModelSearch,
     },
   };
 }
@@ -447,12 +470,32 @@ export function resolveTarget(
   return picked;
 }
 
+interface OpenAiToolDef {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+interface OpenAiToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 type UpstreamMessage =
   | { role: 'system' | 'user' | 'assistant'; content: string }
   | {
       role: 'user';
       content: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
-    };
+    }
+  | { role: 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
+  | { role: 'tool'; tool_call_id: string; content: string };
 
 export function buildUpstreamMessages(rawMessages: unknown, rawImages: unknown): UpstreamMessage[] {
   const systemParts: string[] = [baseDirective()];
@@ -527,6 +570,7 @@ async function fetchUpstreamChat(
   reasoningEnabled: boolean | undefined,
   signal: AbortSignal,
   timeoutMs = REQUEST_TIMEOUT_MS,
+  tools?: OpenAiToolDef[],
 ): Promise<{ res: NodeFetchResponse; timedOut: () => boolean }> {
   const payload: Record<string, unknown> = {
     model: modelId,
@@ -538,6 +582,10 @@ async function fetchUpstreamChat(
   }
   if (openrouter && typeof reasoningEnabled === 'boolean') {
     payload.reasoning = { enabled: reasoningEnabled };
+  }
+  if (tools && tools.length > 0) {
+    payload.tools = tools;
+    payload.tool_choice = 'auto';
   }
 
   const deadline = AbortSignal.timeout(timeoutMs);
@@ -647,16 +695,129 @@ export async function callChatCompletion(opts: {
   }
 }
 
+interface StreamReference {
+  title: string;
+  url: string;
+  media: string;
+  date?: string;
+}
+
+const MAX_TOOL_ROUNDS = 3;
+const TOOL_REFUSAL_STATUS = new Set([400, 404, 422, 501]);
+
+function extractLastUserText(messages: UpstreamMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    if (typeof m.content === 'string') return m.content.trim();
+    if (Array.isArray(m.content)) {
+      const txt = m.content
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join(' ')
+        .trim();
+      if (txt) return txt;
+    }
+  }
+  return '';
+}
+
+function buildSearchTools(
+  searchRouter: WebSearchRouter | undefined,
+  prefs: { webSearch: boolean; scholarSearch: boolean; gatewayOnline: boolean },
+): OpenAiToolDef[] {
+  if (!searchRouter) return [];
+  const sc = searchRouter.getCapabilities();
+  const s = searchRouter.getSettings();
+  const tools: OpenAiToolDef[] = [];
+
+  if (prefs.webSearch && !prefs.gatewayOnline && sc.webSearch) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'web_search',
+        description:
+          'Search the web for current facts, documentation, news, or verifiable claims. Cite results inline as [n].',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Concise search query' },
+          },
+          required: ['query'],
+        },
+      },
+    });
+  }
+
+  if (prefs.webSearch && !prefs.gatewayOnline && sc.agentReach) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'platform_search',
+        description:
+          'Search specific platforms (github, v2ex, youtube, bilibili, web) or read a direct URL via local Agent Reach.',
+        parameters: {
+          type: 'object',
+          properties: {
+            channel: { type: 'string', description: 'Platform channel: web, github, v2ex, youtube, bilibili' },
+            action: { type: 'string', description: 'Read-only action: search, read, hot, subtitle' },
+            query: { type: 'string', description: 'Search keywords or target URL' },
+          },
+          required: ['query'],
+        },
+      },
+    });
+  }
+
+  if (prefs.scholarSearch && s.academic.arxivEnabled) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'arxiv_search',
+        description: 'Search arXiv for academic preprints and papers. Cite results inline as [n].',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Paper topic, title, or author in English' },
+          },
+          required: ['query'],
+        },
+      },
+    });
+  }
+
+  if (prefs.scholarSearch && s.academic.semanticScholarEnabled) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'semantic_scholar',
+        description: 'Search Semantic Scholar across peer-reviewed papers with citation counts. Cite results inline as [n].',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: 'Paper topic, title, or author in English' },
+          },
+          required: ['query'],
+        },
+      },
+    });
+  }
+
+  return tools;
+}
+
 export async function streamChatCompletion(opts: {
   target: ResolvedTarget;
   messages: unknown;
   images: unknown;
   webSearch?: boolean;
+  scholarSearch?: boolean;
+  searchEngine?: string;
+  searchRouter?: WebSearchRouter;
   signal: AbortSignal;
   writeEvent: (payload: unknown) => void;
   timeoutMs?: number;
 }): Promise<{ emittedChars: number }> {
-  const { target, webSearch, signal, writeEvent, timeoutMs } = opts;
+  const { target, webSearch, scholarSearch, searchEngine, searchRouter, signal, writeEvent, timeoutMs } = opts;
   const messages = buildUpstreamMessages(opts.messages, opts.images);
   const openrouter = isOpenRouterURL(target.provider.baseURL);
 
@@ -664,26 +825,96 @@ export async function streamChatCompletion(opts: {
     writeEvent({ rerouted: { from: target.reroutedFrom, to: target.model.id } });
   }
 
-  const gatewayOnline = openrouter && webSearch !== false && !target.model.id.endsWith(':online');
+  const preferNative = searchRouter ? searchRouter.getSettings().preferNativeModelSearch : true;
+  const gatewayOnline =
+    openrouter &&
+    webSearch !== false &&
+    preferNative &&
+    !target.model.id.endsWith(':online') &&
+    (!searchEngine || searchEngine === 'server' || searchEngine === 'openrouter');
   if (gatewayOnline) {
     writeEvent({ gatewaySearch: true });
   }
 
-  const citations = new Map<string, { title: string; url: string; media: string }>();
+  const activeTools = buildSearchTools(searchRouter, {
+    webSearch: webSearch !== false,
+    scholarSearch: scholarSearch !== false,
+    gatewayOnline,
+  });
+
+  const orderedSources: StreamReference[] = [];
+  const citations = new Map<string, StreamReference>();
   let emittedChars = 0;
   let sawStreamError = false;
   let lastUsage: unknown;
 
-  const consumeStream = async (modelId: string) => {
+  const pushNumberedSources = (items: SearchResultItem[]): string => {
+    if (items.length === 0) return 'No results found.';
+    const start = orderedSources.length;
+    const lines: string[] = [];
+    items.forEach((item, idx) => {
+      const ref: StreamReference = {
+        title: item.title,
+        url: item.url,
+        media: item.source,
+        ...(item.publishedAt ? { date: item.publishedAt } : {}),
+      };
+      orderedSources.push(ref);
+      lines.push(
+        `[${start + idx + 1}] ${item.title}${item.authors ? ` — ${item.authors}` : ''}${item.publishedAt ? ` (${item.publishedAt})` : ''}\n${item.url}\n${item.snippet}`,
+      );
+    });
+    return lines.join('\n\n');
+  };
+
+  const runTool = async (name: string, rawArgs: string): Promise<string> => {
+    if (!searchRouter) return 'Search router unavailable.';
+    let args: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(rawArgs || '{}');
+      if (parsed && typeof parsed === 'object') args = parsed as Record<string, unknown>;
+    } catch {
+      /* fallback to empty */
+    }
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    writeEvent({ tool: { name, query: query || name } });
+
+    if (name === 'web_search') {
+      const res = await searchRouter.searchWeb({ query, limit: 5 }, signal);
+      return res.ok ? pushNumberedSources(res.items) : `Search failed: ${res.error || 'no results'}`;
+    }
+    if (name === 'platform_search') {
+      const channel = typeof args.channel === 'string' && args.channel.trim() ? args.channel.trim() : 'web';
+      const action = typeof args.action === 'string' && args.action.trim() ? args.action.trim() : 'search';
+      const res = await searchRouter.searchAgentReach({ channel, action, query, url: query, limit: 5 }, signal);
+      return res.ok ? pushNumberedSources(res.items) : `Platform search failed: ${res.error || res.guidance || 'no results'}`;
+    }
+    if (name === 'arxiv_search') {
+      const res = await searchRouter.searchAcademic({ query, source: 'arxiv', limit: 5 }, signal);
+      return res.items.length > 0 ? pushNumberedSources(res.items) : 'No arXiv results found.';
+    }
+    if (name === 'semantic_scholar') {
+      const res = await searchRouter.searchAcademic({ query, source: 'semantic_scholar', limit: 5 }, signal);
+      return res.items.length > 0 ? pushNumberedSources(res.items) : 'No Semantic Scholar results found.';
+    }
+    return `Unsupported tool: ${name}`;
+  };
+
+  const consumeStream = async (
+    modelId: string,
+    reqMessages: UpstreamMessage[],
+    reqTools?: OpenAiToolDef[],
+  ): Promise<{ roundText: string; toolCalls: OpenAiToolCall[] }> => {
     const { res: upstream, timedOut } = await fetchUpstreamChat(
       target.provider,
       modelId,
-      messages,
+      reqMessages,
       true,
       openrouter,
       openrouter ? true : undefined,
       signal,
       timeoutMs,
+      reqTools,
     );
     if (!upstream.body) {
       throw new HttpError(502, `${target.provider.name}: empty response body`);
@@ -701,6 +932,8 @@ export async function streamChatCompletion(opts: {
     const decoder = new TextDecoder();
     let buffer = '';
     let streamDone = false;
+    let roundText = '';
+    const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
 
     const processLine = (rawLine: string): boolean => {
       const line = rawLine.trim();
@@ -717,6 +950,11 @@ export async function streamChatCompletion(opts: {
             content?: string;
             reasoning?: string;
             reasoning_content?: string;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
             annotations?: Array<{ type?: string; url_citation?: { url?: string; title?: string } }>;
           };
         }>;
@@ -743,8 +981,23 @@ export async function streamChatCompletion(opts: {
       if (typeof reasoning === 'string' && reasoning.length > 0) {
         writeEvent({ reasoning });
       }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = typeof tc.index === 'number' ? tc.index : 0;
+          const prev = toolCallMap.get(idx) ?? {
+            id: tc.id || `call_${idx}_${Date.now()}`,
+            name: '',
+            arguments: '',
+          };
+          if (tc.id) prev.id = tc.id;
+          if (typeof tc.function?.name === 'string') prev.name += tc.function.name;
+          if (typeof tc.function?.arguments === 'string') prev.arguments += tc.function.arguments;
+          toolCallMap.set(idx, prev);
+        }
+      }
       if (typeof delta.content === 'string' && delta.content.length > 0) {
         emittedChars += delta.content.length;
+        roundText += delta.content;
         writeEvent({ text: delta.content });
       }
       for (const ann of delta.annotations ?? []) {
@@ -768,14 +1021,26 @@ export async function streamChatCompletion(opts: {
         while ((nl = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + 1);
-          if (processLine(line)) return;
+          if (processLine(line)) {
+            const toolCalls: OpenAiToolCall[] = [...toolCallMap.entries()]
+              .sort((a, b) => a[0] - b[0])
+              .filter(([, v]) => Boolean(v.name))
+              .map(([, v]) => ({
+                id: v.id,
+                type: 'function',
+                function: { name: v.name, arguments: v.arguments },
+              }));
+            return { roundText, toolCalls };
+          }
         }
       }
       if (!signal.aborted && buffer.trim()) {
         processLine(buffer);
       }
     } catch (err) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        return { roundText, toolCalls: [] };
+      }
       if (timedOut()) {
         throw new HttpError(504, `${target.provider.name}: upstream stream timed out`);
       }
@@ -787,20 +1052,115 @@ export async function streamChatCompletion(opts: {
       }
       reader.releaseLock();
     }
+
+    const toolCalls: OpenAiToolCall[] = [...toolCallMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, v]) => Boolean(v.name))
+      .map(([, v]) => ({
+        id: v.id,
+        type: 'function',
+        function: { name: v.name, arguments: v.arguments },
+      }));
+    return { roundText, toolCalls };
   };
 
-  await consumeStream(gatewayOnline ? `${target.model.id}:online` : target.model.id);
+  if (activeTools.length === 0) {
+    await consumeStream(gatewayOnline ? `${target.model.id}:online` : target.model.id, messages);
+    if (gatewayOnline && emittedChars === 0 && !sawStreamError && !signal.aborted) {
+      await consumeStream(target.model.id, messages);
+    }
+  } else {
+    const toolDirective =
+      'Search tools are available when needed for recent facts, external links, or papers. Cite any tool result inline using [n]. Never end immediately after a tool call without writing a synthesized answer.';
+    const loopMessages: UpstreamMessage[] = messages.map((m, idx) =>
+      idx === 0 && m.role === 'system' && typeof m.content === 'string'
+        ? { ...m, content: `${m.content}\n\n${toolDirective}` }
+        : m,
+    );
 
-  if (gatewayOnline && emittedChars === 0 && !sawStreamError && !signal.aborted) {
-    await consumeStream(target.model.id);
+    let fallbackUsed = false;
+    let lastRoundHadTools = false;
+    for (let round = 0; round < MAX_TOOL_ROUNDS && !signal.aborted && !sawStreamError; round++) {
+      let roundOutcome: { roundText: string; toolCalls: OpenAiToolCall[] };
+      try {
+        roundOutcome = await consumeStream(target.model.id, loopMessages, activeTools);
+      } catch (err) {
+        const upStatus = err instanceof HttpError ? err.upstreamStatus : undefined;
+        if (round === 0 && upStatus !== undefined && TOOL_REFUSAL_STATUS.has(upStatus) && searchRouter) {
+          fallbackUsed = true;
+          const query = extractLastUserText(messages).slice(0, 180);
+          if (query) {
+            const sc = searchRouter.getCapabilities();
+            const preBlocks: string[] = [];
+            if (webSearch !== false && sc.webSearch) {
+              writeEvent({ tool: { name: 'web_search', query } });
+              const wRes = await searchRouter.searchWeb({ query, limit: 5 }, signal);
+              if (wRes.ok && wRes.items.length > 0) preBlocks.push(pushNumberedSources(wRes.items));
+            } else if (scholarSearch !== false && sc.scholarSearch) {
+              writeEvent({ tool: { name: 'arxiv_search', query } });
+              const aRes = await searchRouter.searchAcademic({ query, source: 'both', limit: 5 }, signal);
+              if (aRes.items.length > 0) preBlocks.push(pushNumberedSources(aRes.items));
+            }
+            const fallbackMessages: UpstreamMessage[] = [...messages];
+            if (preBlocks.length > 0) {
+              fallbackMessages.push({
+                role: 'user',
+                content:
+                  `Search results (cite inline as [n]):\n\n${preBlocks.join('\n\n')}\n\n` +
+                  'Please answer the previous question using these results and your own knowledge.',
+              });
+            }
+            await consumeStream(target.model.id, fallbackMessages);
+          } else {
+            await consumeStream(target.model.id, messages);
+          }
+          break;
+        }
+        throw err;
+      }
+
+      if (roundOutcome.toolCalls.length === 0) {
+        lastRoundHadTools = false;
+        break;
+      }
+
+      lastRoundHadTools = true;
+      loopMessages.push({
+        role: 'assistant',
+        content: roundOutcome.roundText || null,
+        tool_calls: roundOutcome.toolCalls,
+      });
+
+      for (const tc of roundOutcome.toolCalls) {
+        if (signal.aborted) break;
+        const toolResult = await runTool(tc.function.name, tc.function.arguments);
+        loopMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: toolResult,
+        });
+      }
+    }
+
+    if (!fallbackUsed && lastRoundHadTools && !signal.aborted && !sawStreamError) {
+      await consumeStream(target.model.id, loopMessages);
+    }
   }
 
   if (!signal.aborted) {
     if (emittedChars === 0 && !sawStreamError) {
       writeEvent({ error: `Model produced no text (model: ${target.model.id}${gatewayOnline ? ' via :online' : ''})` });
     }
-    if (citations.size > 0) {
-      writeEvent({ sources: [...citations.values()] });
+    const mergedSources: StreamReference[] = [...orderedSources];
+    const seenUrls = new Set(orderedSources.map((s) => s.url));
+    for (const c of citations.values()) {
+      if (!seenUrls.has(c.url)) {
+        seenUrls.add(c.url);
+        mergedSources.push(c);
+      }
+    }
+    if (mergedSources.length > 0) {
+      writeEvent({ sources: mergedSources });
     }
     if (lastUsage) {
       writeEvent({ usage: lastUsage });

@@ -17,20 +17,71 @@ export type VaultBackendPref = 'auto' | 'builtin' | 'yolo';
 export type VaultActiveBackend = 'builtin-bm25' | 'builtin-hybrid' | 'yolo-hybrid';
 export type VaultNeighborRelation = 'outlink' | 'backlink' | 'both' | 'semantic';
 
+export type VaultKnowledgeBaseSourceMode = 'builtin' | 'yolo-mirror';
+export type VaultKnowledgeBaseStatus = 'ready' | 'indexing' | 'stale' | 'degraded';
+
+export interface VaultKnowledgeBaseConfig {
+  id: string;
+  name: string;
+  includeFolders: string[];
+  excludeFolders: string[];
+  tierPreset: VaultTierPreset;
+  sourceMode: VaultKnowledgeBaseSourceMode;
+  yoloKbId?: string;
+  yoloKbIds?: string[];
+  writeWhitelistFolders?: string[];
+  description?: string;
+}
+
+export interface VaultKnowledgeBaseInfo {
+  config: VaultKnowledgeBaseConfig;
+  active: boolean;
+  status: VaultKnowledgeBaseStatus;
+  indexedDocs: number;
+  vectorChunks: number;
+  estimatedMb: number;
+  pendingChanges: number;
+  lastUpdatedAt: string | null;
+  degradedReason?: string | null;
+}
+
+export interface VaultRetrievalOptions {
+  minSimilarity: number;
+  topK: number;
+  embeddingConcurrency: number;
+  autoUpdateEnabled: boolean;
+  autoUpdateDebounceMs?: number;
+  indexPdf: boolean;
+  yoloQueryTimeoutMs: number;
+}
+
 export interface VaultStatus {
   vaultName: string;
   mounted: boolean;
   activeBackend: VaultActiveBackend;
   tierPreset: VaultTierPreset;
   backendPreference: VaultBackendPref;
+  activeKbId?: string;
+  knowledgeBases?: VaultKnowledgeBaseInfo[];
+  activeModelLabel?: string;
+  activeModelDimension?: number | null;
+  activeModelSource?: 'yolo' | 'builtin-vector' | 'builtin-bm25';
+  autoUpdateEnabled?: boolean;
+  indexing?: boolean;
+  pendingChanges?: number;
+  lastUpdatedAt?: string | null;
   indexedCount: number;
   vectorIndexedCount: number;
   cacheBytes: number;
   policyLoaded: boolean;
+  policyFileDetected?: boolean;
   policySourcePath: string | null;
   yoloDetected: {
     present: boolean;
     version?: string;
+    embeddingModelId?: string;
+    embeddingModelName?: string;
+    embeddingDimension?: number;
     kbList?: Array<{ id: string; name: string; model?: string }>;
   };
   yoloEnabled: boolean;
@@ -38,6 +89,7 @@ export interface VaultStatus {
   degradedReason: string | null;
   defaultWriteFolder: string;
   folders: string[];
+  retrieval?: VaultRetrievalOptions;
 }
 
 export interface VaultSearchHit {
@@ -129,6 +181,8 @@ export async function searchVaultNotes(req: {
   query: string;
   mode?: 'lexical' | 'hybrid' | 'semantic';
   tierPreset?: VaultTierPreset;
+  kbId?: string;
+  minSimilarity?: number;
   folders?: string[];
   tags?: string[];
   excludePaths?: string[];
@@ -148,6 +202,8 @@ export async function fetchVaultNeighbors(req: {
   includeBacklinks?: boolean;
   includeSemantic?: boolean;
   tierPreset?: VaultTierPreset;
+  kbId?: string;
+  minSimilarity?: number;
   limit?: number;
 }): Promise<{ path: string; neighbors: VaultNeighborHit[]; activeBackend: VaultActiveBackend; degradedReason: string | null }> {
   const res = await vaultPost<{ path: string; neighbors: VaultNeighborHit[]; activeBackend: VaultActiveBackend; degradedReason: string | null }>(
@@ -194,11 +250,27 @@ export async function saveVaultNote(payload: SaveVaultNotePayload): Promise<Save
   };
 }
 
-export function reindexVault(opts: { full?: boolean; importPolicy?: boolean }): Promise<VaultStatus> {
+export function reindexVault(opts: {
+  full?: boolean;
+  importPolicy?: boolean;
+  action?: 'sync' | 'rebuild' | 'clear' | 'cancel';
+}): Promise<VaultStatus> {
   return vaultPost<VaultStatus>('/api/vault/reindex', opts);
 }
 
-export function postVaultPrefsToHost(prefs: { tierPreset?: VaultTierPreset; backendPreference?: VaultBackendPref }): void {
+export function activateKnowledgeBase(kbId: string): Promise<VaultStatus> {
+  return vaultPost<VaultStatus>('/api/vault/kbs/activate', { id: kbId });
+}
+
+export function importVaultPolicyNow(): Promise<VaultStatus> {
+  return vaultPost<VaultStatus>('/api/vault/reindex', { importPolicy: true });
+}
+
+export function postVaultPrefsToHost(prefs: {
+  tierPreset?: VaultTierPreset;
+  backendPreference?: VaultBackendPref;
+  activeKbId?: string;
+}): void {
   postToObsidianHost({ type: 'thoughtdag:vault-prefs', ...prefs });
 }
 
@@ -207,6 +279,7 @@ interface VaultUiState {
   loading: boolean;
   tierPreset: VaultTierPreset;
   backendPreference: VaultBackendPref;
+  activeKbId: string;
   autoRetrieveBeforeAsk: boolean;
   staleByPath: Record<string, { exists: boolean; mtime: number }>;
   quickSearchOpen: boolean;
@@ -223,6 +296,8 @@ interface VaultUiState {
   refreshStatus: () => Promise<VaultStatus | null>;
   setTierPreset: (preset: VaultTierPreset) => void;
   setBackendPreference: (pref: VaultBackendPref) => void;
+  setActiveKb: (kbId: string) => Promise<void>;
+  importPolicy: () => Promise<void>;
   checkCanvasMtimes: () => Promise<void>;
   triggerReindex: (full?: boolean) => Promise<void>;
 }
@@ -234,6 +309,7 @@ export const useVaultStore = create<VaultUiState>((set, get) => ({
   loading: false,
   tierPreset: 'l1-only',
   backendPreference: 'auto',
+  activeKbId: 'default',
   autoRetrieveBeforeAsk: (() => {
     try {
       return localStorage.getItem(AUTO_RETRIEVE_KEY) === 'on';
@@ -273,6 +349,7 @@ export const useVaultStore = create<VaultUiState>((set, get) => ({
         loading: false,
         tierPreset: status.tierPreset,
         backendPreference: status.backendPreference,
+        activeKbId: status.activeKbId ?? 'default',
       });
       return status;
     } catch {
@@ -295,6 +372,44 @@ export const useVaultStore = create<VaultUiState>((set, get) => ({
       status: s.status ? { ...s.status, backendPreference: pref } : s.status,
     }));
     postVaultPrefsToHost({ backendPreference: pref });
+  },
+
+  setActiveKb: async (kbId) => {
+    if (!IN_OBSIDIAN || !kbId) return;
+    set({ loading: true });
+    try {
+      const status = await activateKnowledgeBase(kbId);
+      set({
+        status,
+        loading: false,
+        activeKbId: status.activeKbId ?? kbId,
+        tierPreset: status.tierPreset,
+        backendPreference: status.backendPreference,
+      });
+      postVaultPrefsToHost({ activeKbId: kbId });
+    } catch (err) {
+      set({ loading: false });
+      toast('error', err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  importPolicy: async () => {
+    if (!IN_OBSIDIAN) return;
+    set({ loading: true });
+    try {
+      const status = await importVaultPolicyNow();
+      set({
+        status,
+        loading: false,
+        activeKbId: status.activeKbId ?? get().activeKbId,
+        tierPreset: status.tierPreset,
+        backendPreference: status.backendPreference,
+      });
+      toast('success', t(status.policyLoaded ? 'vault.policyImportSuccess' : 'vault.policyImportMissing'));
+    } catch (err) {
+      set({ loading: false });
+      toast('error', err instanceof Error ? err.message : String(err));
+    }
   },
 
   checkCanvasMtimes: async () => {
@@ -339,6 +454,7 @@ export const useVaultStore = create<VaultUiState>((set, get) => ({
         loading: false,
         tierPreset: status.tierPreset,
         backendPreference: status.backendPreference,
+        activeKbId: status.activeKbId ?? get().activeKbId,
       });
       toast('success', fmt(t('vault.syncDone'), { n: status.indexedCount }));
     } catch (err) {
@@ -622,12 +738,14 @@ export async function autoRetrieveVaultCardsForQuestion(
 ): Promise<number> {
   if (!IN_OBSIDIAN || !questionText.trim()) return 0;
   try {
-    const preset = useVaultStore.getState().tierPreset;
+    const st = useVaultStore.getState();
+    const limit = Math.max(1, Math.min(st.status?.retrieval?.topK ?? 3, 5));
     const res = await searchVaultNotes({
       query: questionText.trim(),
       mode: 'hybrid',
-      tierPreset: preset,
-      limit: 3,
+      tierPreset: st.tierPreset,
+      kbId: st.activeKbId,
+      limit,
     });
     if (res.results.length === 0) return 0;
     const placed = await placeEvidenceCardsOnCanvas(res.results, questionNodeId, true);

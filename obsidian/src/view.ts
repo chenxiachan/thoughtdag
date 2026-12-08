@@ -15,7 +15,12 @@ export interface ThoughtDAGHostPlugin {
   getBridgeInfo(): BridgeRuntimeInfo | null;
   getBridgeError(): string | null;
   getKnowledge(): VaultKnowledgeModule | null;
-  syncVaultPrefs(prefs: { tierPreset?: TierPreset; backendPreference?: BackendPreference }): Promise<void>;
+  syncVaultPrefs(prefs: {
+    tierPreset?: TierPreset;
+    backendPreference?: BackendPreference;
+    activeKbId?: string;
+  }): Promise<void>;
+  openSettingsTab(): void;
 }
 
 interface PendingNote {
@@ -161,6 +166,7 @@ export class ThoughtDAGView extends ItemView {
         url?: unknown;
         tierPreset?: unknown;
         backendPreference?: unknown;
+        activeKbId?: unknown;
       } | null;
       if (!data || typeof data !== 'object') return;
 
@@ -188,6 +194,11 @@ export class ThoughtDAGView extends ItemView {
         return;
       }
 
+      if (data.type === 'thoughtdag:open-settings') {
+        this.plugin.openSettingsTab();
+        return;
+      }
+
       if (data.type === 'thoughtdag:vault-prefs') {
         const tierPreset =
           data.tierPreset === 'l1-only' ||
@@ -202,7 +213,8 @@ export class ThoughtDAGView extends ItemView {
           data.backendPreference === 'yolo'
             ? (data.backendPreference as BackendPreference)
             : undefined;
-        void this.plugin.syncVaultPrefs({ tierPreset, backendPreference });
+        const activeKbId = typeof data.activeKbId === 'string' && data.activeKbId.trim() ? data.activeKbId.trim() : undefined;
+        void this.plugin.syncVaultPrefs({ tierPreset, backendPreference, activeKbId });
       }
     };
     window.addEventListener('message', onMessage);

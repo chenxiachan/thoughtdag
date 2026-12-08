@@ -338,8 +338,13 @@ export interface ThoughtData extends Record<string, unknown> {
     mtime: number;
     startLine?: number;
     endLine?: number;
+    page?: number;
     sourceTier: 'L1' | 'L2' | 'L3' | 'unverified' | 'ignore';
     authorship?: string;
+    profileEligible?: boolean;
+    externalUrl?: string;
+    searchEngine?: string;
+    platform?: string;
     syncedAt: string;
   };
   /** Target vault note path where this node's conclusion was saved back. */

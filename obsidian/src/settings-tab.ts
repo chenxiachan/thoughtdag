@@ -1,15 +1,34 @@
 import { Notice, PluginSettingTab, Setting, type App } from 'obsidian';
 import type { VaultKnowledgeModule } from './knowledge/module';
-import type { BackendPreference, KnowledgeSettings, TierPreset } from './knowledge/types';
+import {
+  KB_PRESET_TEMPLATES,
+  type BackendPreference,
+  type KnowledgeBaseConfig,
+  type KnowledgeBaseRuntimeInfo,
+  type KnowledgeBaseSourceMode,
+  type KnowledgeSettings,
+  type TierPreset,
+  type VaultStatusPayload,
+} from './knowledge/types';
+import type { WebSearchRouter } from './search/router';
+import {
+  WEB_SEARCH_ENGINE_META,
+  type AgentReachChannelsPayload,
+  type SearchEngineConfig,
+  type SearchSettings,
+  type WebSearchEngineId,
+} from './search/types';
 
 export interface SettingsHostPlugin {
   settings: {
     port: number | null;
     knowledge: KnowledgeSettings;
+    search: SearchSettings;
   };
   getBridgeInfo(): { port: number; url: string; origin: string; token: string } | null;
   getBridgeError(): string | null;
   getKnowledge(): VaultKnowledgeModule | null;
+  getSearchRouter(): WebSearchRouter | null;
   saveSettings(): Promise<void>;
   restartBridge(): Promise<void>;
   activateView(): Promise<void>;
@@ -33,153 +52,373 @@ function detectObsidianLang(): Lang {
   return navLang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
 
-const LABELS = {
-  en: {
-    s1Title: '1. Quick Actions & Local Bridge',
-    s1Desc: 'Jump straight into the canvas or model keys, and manage the loopback bridge port.',
-    quickActionsName: 'Quick launch',
-    quickActionsDesc: 'Open ThoughtDAG inside Obsidian or configure model provider API keys.',
-    openCanvasBtn: 'Open ThoughtDAG Canvas',
-    openKeysBtn: 'Open Model & API Key Settings',
-    bridgeStatusName: 'Local bridge status',
-    bridgeServing: 'Serving ThoughtDAG on',
-    bridgeFailed: 'Failed to bind port',
-    bridgeStopped: 'Bridge not running',
-    mountedName: 'Mount vault knowledge base',
-    mountedDesc: 'Expose read-only search, graph expansion, and previewed write-back inside the canvas.',
-    portName: 'Fixed bridge port',
-    portDesc:
-      'Each vault keeps its own fixed loopback port so canvases and provider keys stay isolated in IndexedDB. Export a .thoughtdag.json backup before changing it.',
-    saveRestartBtn: 'Save & restart',
-    portInvalidNotice: 'Enter a valid TCP port between 1024 and 65535.',
-    portAlreadyNotice: 'ThoughtDAG bridge is already running on port',
+const EN_LABELS = {
+  s1Title: '1. Quick Actions & Local Bridge',
+  s1Desc: 'Jump straight into the canvas or model keys, and manage the loopback bridge port.',
+  quickActionsName: 'Quick launch',
+  quickActionsDesc: 'Open ThoughtDAG inside Obsidian or configure model provider API keys.',
+  openCanvasBtn: 'Open ThoughtDAG Canvas',
+  openKeysBtn: 'Open Model & API Key Settings',
+  bridgeStatusName: 'Local bridge status',
+  bridgeServing: 'Serving ThoughtDAG on',
+  bridgeFailed: 'Failed to bind port',
+  bridgeStopped: 'Bridge not running',
+  mountedName: 'Mount vault knowledge base',
+  mountedDesc: 'Expose read-only search, graph expansion, and previewed write-back inside the canvas.',
+  portName: 'Fixed bridge port',
+  portDesc:
+    'Each vault keeps its own fixed loopback port so canvases and provider keys stay isolated in IndexedDB. Export a .thoughtdag.json backup before changing it.',
+  saveRestartBtn: 'Save & restart',
+  portInvalidNotice: 'Enter a valid TCP port between 1024 and 65535.',
+  portAlreadyNotice: 'ThoughtDAG bridge is already running on port',
 
-    s2Title: '2. Knowledge Retrieval Engine',
-    s2Desc: 'Built-in CJK BM25 works zero-config. Optionally layer OpenAI/Ollama embeddings or reuse a local YOLO plugin.',
-    lexicalName: 'Built-in keyword & CJK index',
-    lexicalDesc: 'BM25 + CJK bigram tokenization with title/alias/tag weighting and incremental vault sync (always enabled).',
-    backendPrefName: 'Preferred retrieval engine',
-    backendPrefDesc: 'Auto uses YOLO semantic search fused with BM25 when detected, and silently falls back to built-in engines.',
-    optAuto: 'Auto (YOLO hybrid if available, else built-in)',
-    optBuiltin: 'Built-in engine only',
-    optYolo: 'Prefer YOLO + BM25 hybrid',
-    yoloName: 'YOLO plugin semantic reuse',
-    yoloChecking: 'Probing local YOLO plugin...',
-    yoloDetected: 'Detected YOLO',
-    yoloNotDetected: 'YOLO plugin not detected (optional). ThoughtDAG built-in retrieval remains active.',
-    yoloEnableName: 'Reuse YOLO vector index',
-    yoloEnableDesc: 'Read-only duck-typed reuse via getRagAccess() fused with built-in BM25 (RRF k=60). Never touches YOLO IndexedDB.',
-    yoloKbName: 'YOLO target knowledge base',
-    yoloKbDesc: 'Choose which knowledge base to query when multiple exist.',
-    yoloKbAuto: 'Auto (first available)',
-    embEnableName: 'Built-in vector embeddings (optional)',
-    embEnableDesc: 'Index Markdown chunks via Ollama or an OpenAI-compatible /v1/embeddings endpoint into isolated IndexedDB.',
-    embUrlName: 'Embeddings Base URL',
-    embModelName: 'Embeddings Model ID',
-    embKeyName: 'Embeddings API Key (optional)',
+  s2Title: '2. Knowledge Base Workbench',
+  s2Desc:
+    'Manage isolated strategy-bound knowledge bases, auto-update schedules, YOLO reuse, and advanced retrieval parameters.',
+  policyWarnTitle: 'vault-policy.json detected in vault root, but not imported yet.',
+  policyWarnDesc:
+    'Strict fail-closed defaults are active and may hide original notes lacking complete YAML headers. Import vault-policy.json to apply folder rules.',
+  overviewLoading: 'Loading knowledge base status...',
+  overviewDocs: 'Indexed Docs',
+  overviewModel: 'Active Model',
+  overviewPending: 'Pending Changes',
+  overviewLastSync: 'Last Updated',
+  overviewNever: 'Not synced yet',
+  autoUpdateName: 'Auto-update index on vault edits',
+  autoUpdateDesc: 'Automatically enqueue batched incremental sync (4s debounce) when Markdown notes change.',
+  updateNowBtn: 'Update Now',
+  rebuildBtn: 'Full Rebuild',
+  clearIndexBtn: 'Clear Index',
+  cancelIndexBtn: 'Cancel',
+  syncDoneNotice: 'Vault index updated.',
+  rebuildDoneNotice: 'Vault index rebuilt.',
+  clearDoneNotice: 'Built-in vault index cleared.',
+  cancelDoneNotice: 'Indexing cancellation requested.',
 
-    s3Title: '3. Anti-Pollution & Write-Back Rules',
-    s3Desc: 'Fail-closed source-tier boundaries prevent external clippings or unverified drafts from polluting user context.',
-    tierPresetName: 'Default source-tier preset',
-    tierPresetDesc: 'Controls which notes are eligible for canvas search, graph expand, and evidence retrieval.',
-    tierL1: 'Original L1 only (strict)',
-    tierL1L2: 'Original + Annotated (L1 + L2)',
-    tierAll: 'Full vault incl. external refs (L1-L3, excludes ignore)',
-    tierCustom: 'Custom folder / tag rules',
-    importPolicyName: 'Vault policy file (vault-policy.json)',
-    importPolicyLoaded: 'Policy active from',
-    importPolicyNone: 'No vault-policy.json imported yet. Built-in fail-closed defaults apply.',
-    importPolicyBtn: 'Import vault-policy.json',
-    importPolicyOk: 'Imported vault-policy.json',
-    importPolicyMissing: 'vault-policy.json not found in vault root.',
-    writeFolderName: 'Default save-back directory',
-    writeFolderDesc: 'Target folder when saving canvas conclusions back to Obsidian (changeable per save in preview modal).',
-    includeFoldersName: 'Include folders (comma-separated)',
-    excludeFoldersName: 'Exclude folders (comma-separated)',
-    includeTagsName: 'Include tags (comma-separated)',
-    excludeTagsName: 'Exclude tags (comma-separated)',
+  kbSectionTitle: 'Knowledge Bases (Multi-KB)',
+  kbSectionDesc:
+    'Each knowledge base binds folder scope, source mode, and L1/L2/L3 anti-pollution rules. Built-in and YOLO Mirror KBs can run side by side.',
+  kbNewBtn: '+ New Knowledge Base',
+  kbPresetPrefix: 'Quick template:',
+  kbBadgeActive: 'Active',
+  kbModeBuiltin: 'Built-in Index',
+  kbModeYoloMirror: 'YOLO Mirror + Policy',
+  kbScopeAll: 'All non-ignored folders',
+  kbDocsLabel: 'Docs',
+  kbChunksLabel: 'Vector Chunks',
+  kbMbLabel: 'Est. Size',
+  kbPendingLabel: 'Pending',
+  kbSetActiveBtn: 'Set Active',
+  kbEditBtn: 'Edit',
+  kbDeleteBtn: 'Delete',
+  kbActivatedNotice: 'Switched active knowledge base.',
+  kbDeletedNotice: 'Knowledge base removed.',
+  kbSavedNotice: 'Knowledge base saved.',
+  kbStatusReady: 'ready',
+  kbStatusIndexing: 'indexing',
+  kbStatusStale: 'stale',
+  kbStatusDegraded: 'degraded',
 
-    s4Title: '4. Index Status & Maintenance',
-    s4Desc: 'Inspect indexed document counts, cache size, active backend, and run incremental sync or full rebuild.',
-    statusCardLoading: 'Loading index status...',
-    syncBtn: 'Incremental Sync',
-    rebuildBtn: 'Full Rebuild',
-    syncDoneNotice: 'Vault index synced.',
-    rebuildDoneNotice: 'Vault index rebuilt.',
-  },
-  zh: {
-    s1Title: '1. 快捷入口与本地通道',
-    s1Desc: '一键直达 ThoughtDAG 画布或模型 API Key 设置弹窗，并管理当前库的固定回环端口。',
-    quickActionsName: '快捷操作',
-    quickActionsDesc: '在 Obsidian 中打开画布，或直接打开模型与 API Key 配置弹窗。',
-    openCanvasBtn: '打开 ThoughtDAG 画布',
-    openKeysBtn: '打开模型与 API Key 设置',
-    bridgeStatusName: '本地通道状态',
-    bridgeServing: '正在运行于',
-    bridgeFailed: '端口监听失败',
-    bridgeStopped: '本地通道未运行',
-    mountedName: '挂载当前 Vault 知识库',
-    mountedDesc: '在画布内启用全库检索、双链展开关联、按需找证据与沉淀回 Obsidian。',
-    portName: '固定回环端口',
-    portDesc: '每个 Vault 保持独立固定端口以隔离 IndexedDB 画布与密钥；改端口前请先导出 .thoughtdag.json 备份。',
-    saveRestartBtn: '保存并重启通道',
-    portInvalidNotice: '请输入 1024 到 65535 之间的合法 TCP 端口。',
-    portAlreadyNotice: 'ThoughtDAG 本地通道已在监听端口',
+  kbFormCreateTitle: 'Create Knowledge Base',
+  kbFormEditTitle: 'Edit Knowledge Base',
+  kbFormName: 'Knowledge base name',
+  kbFormNamePlaceholder: 'e.g. Research L1+L2',
+  kbFormTier: 'Anti-pollution tier preset',
+  kbFormMode: 'Index source mode',
+  kbFormYoloKb: 'Target YOLO knowledge base',
+  kbFormYoloAuto: 'Auto (all / default YOLO KBs)',
+  kbFormInclude: 'Include folders (comma-separated, blank = all)',
+  kbFormExclude: 'Exclude folders (comma-separated)',
+  kbFormWriteWhitelist: 'Write-back whitelist folders (optional, comma-separated)',
+  kbFormSave: 'Save KB',
+  kbFormCancel: 'Cancel',
+  kbNameRequired: 'Knowledge base name cannot be empty.',
 
-    s2Title: '2. 知识库检索引擎',
-    s2Desc: '内置中文分词 BM25 开箱即用；可按需配置本地/API 向量模型，或一键复用本机 YOLO 语义索引。',
-    lexicalName: '内置中文关键词索引',
-    lexicalDesc: 'BM25 + 中文二元分词 + 标题/路径/别名/标签加权，随笔记编辑毫秒级增量同步（始终开启）。',
-    backendPrefName: '检索引擎偏好',
-    backendPrefDesc: '自动模式检测到本机 YOLO 时融合语义与 BM25；若不可用则无感降级至内置引擎。',
-    optAuto: '自动（优先融合 YOLO，无感降级内置）',
-    optBuiltin: '仅使用内置引擎',
-    optYolo: '优先复用 YOLO + BM25 混合',
-    yoloName: '本机 YOLO 语义索引自动探测',
-    yoloChecking: '正在探测本机 YOLO 插件...',
-    yoloDetected: '已检测到本机 YOLO',
-    yoloNotDetected: '未检测到本机 YOLO（可选），当前由内置检索独立工作。',
-    yoloEnableName: '一键复用 YOLO 语义索引',
-    yoloEnableDesc: '仅只读调用 getRagAccess() 与内置 BM25 做 RRF（k=60）混合融合；绝不直开 YOLO 数据库或密钥。',
-    yoloKbName: 'YOLO 目标知识库',
-    yoloKbDesc: '存在多个知识库时指定默认查询目标。',
-    yoloKbAuto: '自动选择默认知识库',
-    embEnableName: '内置语义向量（可选）',
-    embEnableDesc: '连接 Ollama 或 OpenAI 兼容 /v1/embeddings，在独立 IndexedDB 内做 Int8 粗排 + Float32 精排。',
-    embUrlName: 'Embeddings 接口地址',
-    embModelName: 'Embeddings 模型 ID',
-    embKeyName: 'Embeddings API Key（可选）',
+  lexicalName: 'Built-in keyword & CJK index',
+  lexicalDesc: 'BM25 + CJK bigram tokenization with title/alias/tag weighting (always enabled).',
+  backendPrefName: 'Preferred retrieval engine',
+  backendPrefDesc: 'Auto uses YOLO semantic search fused with BM25 when detected, and falls back to built-in engines.',
+  optAuto: 'Auto (YOLO hybrid if available, else built-in)',
+  optBuiltin: 'Built-in engine only',
+  optYolo: 'Prefer YOLO + BM25 hybrid',
+  yoloName: 'YOLO plugin semantic reuse',
+  yoloChecking: 'Probing local YOLO plugin...',
+  yoloDetected: 'Detected YOLO',
+  yoloNotDetected: 'YOLO plugin not detected (optional). ThoughtDAG built-in retrieval remains active.',
+  yoloEnableName: 'Reuse YOLO vector index',
+  yoloEnableDesc: 'Read-only duck-typed reuse via getRagAccess() fused with built-in BM25 (RRF k=60). Never writes YOLO IndexedDB.',
+  yoloKbName: 'Default YOLO target knowledge base',
+  yoloKbDesc: 'Used when a YOLO Mirror KB or default KB has no per-KB override.',
+  yoloKbAuto: 'Auto (all available)',
+  embEnableName: 'Built-in vector embeddings (optional)',
+  embEnableDesc: 'Index Markdown chunks via Ollama or an OpenAI-compatible /v1/embeddings endpoint.',
+  embUrlName: 'Embeddings Base URL',
+  embModelName: 'Embeddings Model ID',
+  embKeyName: 'Embeddings API Key (optional)',
 
-    s3Title: '3. 防污染与写回规则',
-    s3Desc: 'Fail-closed 分层门禁确保外部剪藏与未标定草稿绝不会静默污染个人观点与上下文。',
-    tierPresetName: '默认防污染档位',
-    tierPresetDesc: '控制画布搜索、展开关联与找证据时允许召回的笔记层级。',
-    tierL1: '仅原创 L1（严格防污染）',
-    tierL1L2: '原创 + 批注（L1 + L2）',
-    tierAll: '全库含外部参考（L1-L3，排除归档）',
-    tierCustom: '自定义目录与标签规则',
-    importPolicyName: '治理策略文件（vault-policy.json）',
-    importPolicyLoaded: '已导入策略文件',
-    importPolicyNone: '尚未导入 vault-policy.json，当前执行内置 fail-closed 默认策略。',
-    importPolicyBtn: '一键导入 vault-policy.json',
-    importPolicyOk: '已导入 vault-policy.json',
-    importPolicyMissing: 'Vault 根目录未找到 vault-policy.json。',
-    writeFolderName: '默认沉淀保存目录',
-    writeFolderDesc: '从画布「沉淀回 Obsidian」时的默认目标目录（每次保存均可在预览弹窗自由切换）。',
-    includeFoldersName: '仅包含目录（逗号分隔）',
-    excludeFoldersName: '排除目录（逗号分隔）',
-    includeTagsName: '仅包含标签（逗号分隔）',
-    excludeTagsName: '排除标签（逗号分隔）',
+  advTitle: 'Advanced Retrieval & Indexing Settings',
+  advChunkSizeName: 'Chunk size (characters)',
+  advChunkSizeDesc: 'Character target per vector chunk (200-4000, default 1000).',
+  advChunkRebuildWarn: 'Chunk size changed: click Full Rebuild above to re-slice existing embeddings.',
+  advMinSimName: 'Minimum similarity score',
+  advMinSimDesc: 'Minimum vector/YOLO similarity threshold in [0, 1] (default 0 keeps all matches).',
+  advTopKName: 'Default Top-K results',
+  advTopKDesc: 'Default number of evidence hits retrieved per query (1-50, default 10).',
+  advConcurrencyName: 'Embedding concurrency pool',
+  advConcurrencyDesc: 'Concurrent embedding API requests during sync (1-24, default 10, automatic 429 backoff).',
+  advYoloTimeoutName: 'YOLO cold-start query timeout (seconds)',
+  advYoloTimeoutDesc: 'Wait budget for cold embedding model warmup in YOLO (5-120s, default 30s).',
+  advIndexPdfName: 'Index PDF attachments (Wave 2 preview)',
+  advIndexPdfDesc: 'Reserved toggle stored now; PDF page-level extraction activates in Wave 2.',
 
-    s4Title: '4. 索引状态与维护',
-    s4Desc: '查看已索引文档数、缓存体积、当前活跃引擎及降级状态，并手动执行增量同步或全量重建。',
-    statusCardLoading: '正在读取索引状态...',
-    syncBtn: '增量同步',
-    rebuildBtn: '全量重建',
-    syncDoneNotice: '知识库索引已完成增量同步。',
-    rebuildDoneNotice: '知识库索引已全量重建。',
-  },
+  s3Title: '3. Anti-Pollution & Write-Back Rules',
+  s3Desc: 'Fail-closed source-tier boundaries prevent external clippings or unverified drafts from polluting user context.',
+  tierPresetName: 'Active tier preset',
+  tierPresetDesc: 'Synced with the active knowledge base for canvas search, graph expand, and evidence retrieval.',
+  tierL1: 'Original L1 only (strict)',
+  tierL1L2: 'Original + Annotated (L1 + L2)',
+  tierAll: 'Full vault incl. external refs (L1-L3, excludes ignore)',
+  tierCustom: 'Custom folder / tag rules',
+  importPolicyName: 'Vault policy file (vault-policy.json)',
+  importPolicyLoaded: 'Policy active from',
+  importPolicyNone: 'No vault-policy.json imported yet. Built-in fail-closed defaults apply.',
+  importPolicyBtn: 'Import vault-policy.json',
+  importPolicyOk: 'Imported vault-policy.json',
+  importPolicyMissing: 'vault-policy.json not found in vault root.',
+  writeFolderName: 'Default save-back directory',
+  writeFolderDesc: 'Target folder when saving canvas conclusions back to Obsidian.',
+  includeFoldersName: 'Global include folders (comma-separated)',
+  excludeFoldersName: 'Global exclude folders (comma-separated)',
+  includeTagsName: 'Include tags (comma-separated)',
+  excludeTagsName: 'Exclude tags (comma-separated)',
+
+  s4Title: '4. Web & Multi-Platform Search Center',
+  s4Desc:
+    'Configure web search failover queue, keyless scholarly databases, and local Agent Reach CLI channels. API keys stay strictly inside Obsidian plugin data.json.',
+  preferNativeName: 'Prefer model built-in search',
+  preferNativeDesc: 'Use the model provider native web search first; fall back to enabled services below when unsupported or disabled.',
+  searchEnabledHeader: 'Enabled Services (Priority Order — drag or use arrows to reorder)',
+  searchEnabledEmpty: 'No web search service enabled yet. Enable one below and enter its API key.',
+  searchAvailHeader: 'Available Services',
+  searchAvailEmpty: 'All built-in web search services are currently enabled.',
+  searchApiKeyPlaceholder: 'Paste API key (stored only in plugin data.json)',
+  searchShowKey: 'Show',
+  searchHideKey: 'Hide',
+  searchGetKey: 'Get Key',
+  searchTestBtn: 'Test',
+  searchTesting: 'Testing...',
+  searchMoveUp: 'Up',
+  searchMoveDown: 'Down',
+  searchTestOk: 'Connected',
+  searchTestFail: 'Failed',
+  searchKeyConfigured: 'Configured',
+
+  acadTitle: 'Academic Search (Keyless, Out of the Box)',
+  arxivName: 'arXiv Preprints',
+  arxivDesc: 'Public Atom API for math, CS, physics, and quantitative papers.',
+  semScholarName: 'Semantic Scholar',
+  semScholarDesc: 'Public citation & abstract graph API.',
+
+  arTitle: 'Local Agent Reach Multi-Platform Connector',
+  arDesc: 'Read-only subprocess execution (no shell, 25s timeout). Never handles passwords or cookies.',
+  arEnableName: 'Enable local Agent Reach',
+  arEnableDesc: 'Expose installed read-only platform search and URL extraction inside the canvas search drawer.',
+  arFallbackName: 'Use Agent Reach as web fallback',
+  arFallbackDesc: 'When configured API search keys are absent or fail, fall back to agent-reach web search if installed.',
+  arCustomPathName: 'Custom agent-reach binary path (optional)',
+  arCustomPathPlaceholder: 'Auto-detect from PATH or user local bin',
+  arTimeoutName: 'Execution timeout (seconds)',
+  arRefreshBtn: 'Refresh Detection',
+  arDetecting: 'Probing local agent-reach installation...',
+  arInstalled: 'Detected agent-reach',
+  arNotInstalled: 'agent-reach not found on PATH or standard user bin directory.',
+  arReadyChannels: 'Ready Channels',
+  arOptionalChannels: 'Not Added / Login Required (run `agent-reach add/login <channel>` in terminal)',
 } as const;
+
+const ZH_LABELS: Record<keyof typeof EN_LABELS, string> = {
+  s1Title: '1. 快捷入口与本地通道',
+  s1Desc: '一键直达 ThoughtDAG 画布或模型 API Key 弹窗，并管理当前库的固定回环端口。',
+  quickActionsName: '快捷操作',
+  quickActionsDesc: '在 Obsidian 中打开画布，或直接打开模型与 API Key 配置弹窗。',
+  openCanvasBtn: '打开 ThoughtDAG 画布',
+  openKeysBtn: '打开模型与 API Key 设置',
+  bridgeStatusName: '本地通道状态',
+  bridgeServing: '正在运行于',
+  bridgeFailed: '端口监听失败',
+  bridgeStopped: '本地通道未运行',
+  mountedName: '挂载当前 Vault 知识库',
+  mountedDesc: '向画布暴露只读全文检索、图谱关联展开、证据召回与预览式安全写回能力。',
+  portName: '固定本地端口',
+  portDesc: '每个 Obsidian 库绑定独立的回环端口，以防多个库的 IndexedDB 混用。修改端口前请先导出 .thoughtdag.json 备份。',
+  saveRestartBtn: '保存并重启通道',
+  portInvalidNotice: '请输入 1024 到 65535 之间的合法 TCP 端口。',
+  portAlreadyNotice: 'ThoughtDAG 通道已运行在端口',
+
+  s2Title: '2. 知识库工作台（Multi-KB）',
+  s2Desc: '管理策略化的多知识库集合、自动增量更新开关、YOLO 向量复用与高级检索参数。',
+  policyWarnTitle: '检测到 Vault 根目录存在 vault-policy.json，但尚未导入。',
+  policyWarnDesc: '当前启用了严格默认 fail-closed 规则，可能会隐藏缺少完整 YAML 头部的原创笔记。请点击一键导入。',
+  overviewLoading: '正在加载知识库总览状态…',
+  overviewDocs: '总索引文档',
+  overviewModel: '当前使用模型',
+  overviewPending: '待更新变更',
+  overviewLastSync: '上次更新',
+  overviewNever: '尚未同步',
+  autoUpdateName: '自动更新（监听 Vault 文件变更）',
+  autoUpdateDesc: '笔记增删改时自动合批防抖（4 秒）触发增量更新，关闭后仅手动点击生效。',
+  updateNowBtn: '立即更新',
+  rebuildBtn: '全量重建',
+  clearIndexBtn: '清空索引',
+  cancelIndexBtn: '取消',
+  syncDoneNotice: '知识库增量更新完成。',
+  rebuildDoneNotice: '知识库已全量重建。',
+  clearDoneNotice: '内置知识库索引已清空。',
+  cancelDoneNotice: '已请求取消正在执行的索引任务。',
+
+  kbSectionTitle: '多知识库卡片区',
+  kbSectionDesc: '每个知识库独立绑定目录范围、来源模式（内置 / YOLO 镜像）与 L1/L2/L3 防污染档位。',
+  kbNewBtn: '+ 新建知识库',
+  kbPresetPrefix: '一键预设模板：',
+  kbBadgeActive: '当前活跃',
+  kbModeBuiltin: '内置索引',
+  kbModeYoloMirror: 'YOLO 镜像 + 防污染门禁',
+  kbScopeAll: '全部未忽略目录',
+  kbDocsLabel: '文档数',
+  kbChunksLabel: '向量块数',
+  kbMbLabel: '估算占用',
+  kbPendingLabel: '待更新',
+  kbSetActiveBtn: '设为当前',
+  kbEditBtn: '编辑',
+  kbDeleteBtn: '删除',
+  kbActivatedNotice: '已切换当前活跃知识库。',
+  kbDeletedNotice: '已删除该知识库。',
+  kbSavedNotice: '知识库配置已保存。',
+  kbStatusReady: '就绪',
+  kbStatusIndexing: '索引中',
+  kbStatusStale: '待更新',
+  kbStatusDegraded: '已降级',
+
+  kbFormCreateTitle: '新建知识库',
+  kbFormEditTitle: '编辑知识库',
+  kbFormName: '知识库名称',
+  kbFormNamePlaceholder: '如：原创与批注研究库',
+  kbFormTier: '防污染档位',
+  kbFormMode: '索引来源模式',
+  kbFormYoloKb: '镜像的 YOLO 知识库',
+  kbFormYoloAuto: '自动（联合 / 默认 YOLO 库）',
+  kbFormInclude: '仅包含目录（英文逗号分隔，留空为全库）',
+  kbFormExclude: '额外排除目录（英文逗号分隔）',
+  kbFormWriteWhitelist: '写回白名单目录（可选，逗号分隔）',
+  kbFormSave: '保存知识库',
+  kbFormCancel: '取消',
+  kbNameRequired: '知识库名称不能为空。',
+
+  lexicalName: '内置中文分词与关键词引擎',
+  lexicalDesc: '内置 BM25 + 中文双字切分（标题/别名/标签加权），零配置始终开启。',
+  backendPrefName: '首选检索引擎',
+  backendPrefDesc: '「自动」模式在检测到本机 YOLO 插件时与之融合排序，否则静默回退内置引擎。',
+  optAuto: '自动（有 YOLO 则混合 RRF，否则内置）',
+  optBuiltin: '仅使用内置检索引擎',
+  optYolo: '优先 YOLO + BM25 混合检索',
+  yoloName: 'YOLO 插件向量复用（只读）',
+  yoloChecking: '正在探测本机 YOLO 插件…',
+  yoloDetected: '已检测到 YOLO',
+  yoloNotDetected: '未检测到 YOLO 插件（可选）。ThoughtDAG 内置检索继续全功能运行。',
+  yoloEnableName: '启用 YOLO 向量复用',
+  yoloEnableDesc: '通过只读接口 getRagAccess() 检索后与内置 BM25 做 RRF 融合，不写入 YOLO 库。',
+  yoloKbName: '默认 YOLO 目标知识库',
+  yoloKbDesc: '当知识库未单独指定 YOLO ID 时使用的默认目标库。',
+  yoloKbAuto: '自动（全部可用库）',
+  embEnableName: '内置向量嵌入检索（可选）',
+  embEnableDesc: '支持通过 Ollama 或 OpenAI 兼容 /v1/embeddings 接口构建本地向量索引。',
+  embUrlName: 'Embeddings 接口地址',
+  embModelName: 'Embeddings 模型 ID',
+  embKeyName: 'Embeddings API Key（可选）',
+
+  advTitle: '高级检索与索引设置（折叠面板）',
+  advChunkSizeName: '切片长度 (chunkSize)',
+  advChunkSizeDesc: '每个向量切片的目标字符数（200-4000，默认 1000）。',
+  advChunkRebuildWarn: '切片长度已调整：请点击上方「全量重建」以重新切分已有向量块。',
+  advMinSimName: '最小相似度阈值 (minSimilarity)',
+  advMinSimDesc: '向量与 YOLO 语义召回的最低相似度过滤（0-1，默认 0 不过滤）。',
+  advTopKName: '默认召回上限 (topK)',
+  advTopKDesc: '单次检索默认返回的最大命中条数（1-50，默认 10）。',
+  advConcurrencyName: 'Embedding 并发池大小',
+  advConcurrencyDesc: '索引生成时的并发请求上限（1-24，默认 10，内置 429 指数退避）。',
+  advYoloTimeoutName: 'YOLO 冷启动查询超时（秒）',
+  advYoloTimeoutDesc: '大模型闲置后冷启动唤醒的等待预算（5-120 秒，默认 30 秒）。',
+  advIndexPdfName: '索引附件中的 PDF（Wave 2 接入）',
+  advIndexPdfDesc: 'Wave 1 预留配置开关，开启后将在 Wave 2 自动抽取 PDF 分页文本。',
+
+  s3Title: '3. 防污染边界与安全写回规则',
+  s3Desc: '严格遵循 Fail-closed 原则，防止外部剪藏和未标注草稿冒充本人观点。',
+  tierPresetName: '当前档位策略',
+  tierPresetDesc: '与当前活跃知识库联动，控制画布搜库、展开关联与证据找回的准入范围。',
+  tierL1: '仅原创 L1（最严格推荐）',
+  tierL1L2: '原创 + 个人批注（L1 + L2）',
+  tierAll: '全库含外部参考（L1-L3，仍排除 ignore）',
+  tierCustom: '自定义目录与标签规则',
+  importPolicyName: 'Vault 策略文件 (vault-policy.json)',
+  importPolicyLoaded: '已生效策略路径',
+  importPolicyNone: '尚未导入 vault-policy.json，当前生效内置严格默认规则。',
+  importPolicyBtn: '导入 vault-policy.json',
+  importPolicyOk: '已成功导入 vault-policy.json',
+  importPolicyMissing: 'Vault 根目录下未找到 vault-policy.json。',
+  writeFolderName: '默认写回目录',
+  writeFolderDesc: '将画布结论沉淀为 L1 原创笔记时的默认存放目录。',
+  includeFoldersName: '全局包含目录（逗号分隔）',
+  excludeFoldersName: '全局排除目录（逗号分隔）',
+  includeTagsName: '包含标签（逗号分隔）',
+  excludeTagsName: '排除标签（逗号分隔）',
+
+  s4Title: '4. 联网搜索服务与 Agent Reach 接入（New Max 风格）',
+  s4Desc: '配置网页 AI 搜索回退队列、免 Key 学术引擎与本机 Agent Reach 多平台连接。所有 API Key 仅存插件 data.json。',
+  preferNativeName: '优先使用模型自带搜索',
+  preferNativeDesc: '模型支持联网搜索时优先用自带搜索；不支持或关闭时按下方启用队列的优先级自动回退。',
+  searchEnabledHeader: '已启用的服务（按优先级队列回退 —— 支持拖拽卡片或上下移动排序）',
+  searchEnabledEmpty: '当前尚未启用任何网页搜索引擎。可从下方可用服务开启并填写 API Key。',
+  searchAvailHeader: '可用服务',
+  searchAvailEmpty: '全部内置网页搜索引擎均已加入上方启用队列。',
+  searchApiKeyPlaceholder: '填入 API Key（仅存本机 data.json，绝不下发前端）',
+  searchShowKey: '显示',
+  searchHideKey: '隐藏',
+  searchGetKey: '获取密钥',
+  searchTestBtn: '测试',
+  searchTesting: '测试中…',
+  searchMoveUp: '上移',
+  searchMoveDown: '下移',
+  searchTestOk: '连通正常',
+  searchTestFail: '连接失败',
+  searchKeyConfigured: '已配置 Key',
+
+  acadTitle: '学术检索（免 Key 开箱即用）',
+  arxivName: 'arXiv 预印本检索',
+  arxivDesc: '通过官方公开 Atom API 检索计算机、数学与物理论文。',
+  semScholarName: 'Semantic Scholar',
+  semScholarDesc: '公开学术摘要与引文元数据检索接口。',
+
+  arTitle: '本机 Agent Reach 多平台接入',
+  arDesc: '严格只读子进程执行（禁止 shell 拼接，25 秒超时）。绝不代登或读取 Cookie。',
+  arEnableName: '启用本机 Agent Reach',
+  arEnableDesc: '在画布搜索抽屉开放多平台只读检索与单链接/字幕抽取。',
+  arFallbackName: '作为网页搜索末位兜底',
+  arFallbackDesc: '当上方 API 搜索引擎未配 Key 或全部失败时，尝试使用 agent-reach web 检索。',
+  arCustomPathName: '自定义 agent-reach 可执行路径（可选）',
+  arCustomPathPlaceholder: '留空则自动探测 PATH 与用户本地目录',
+  arTimeoutName: '单次执行超时（秒）',
+  arRefreshBtn: '刷新探测',
+  arDetecting: '正在探测本机 Agent Reach 可用渠道…',
+  arInstalled: '已探测到 agent-reach',
+  arNotInstalled: '未在 PATH 或标准用户目录下找到 agent-reach。',
+  arReadyChannels: '已就绪渠道',
+  arOptionalChannels: '未添加 / 需登录渠道（请在本机终端运行 `agent-reach add/login <channel>`）',
+};
+
+const LABELS: Record<Lang, Record<keyof typeof EN_LABELS, string>> = {
+  en: EN_LABELS,
+  zh: ZH_LABELS,
+};
 
 function splitCsv(raw: string): string[] {
   return raw
@@ -193,9 +432,57 @@ function closeObsidianSettingsIfOpen(app: App): void {
   withSetting.setting?.close?.();
 }
 
+function formatLastUpdated(iso: string | null, neverLabel: string): string {
+  if (!iso) return neverLabel;
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso;
+  }
+}
+
+function resequenceEngines(
+  engines: SearchEngineConfig[],
+  orderedEnabledIds: WebSearchEngineId[],
+): SearchEngineConfig[] {
+  const byId = new Map(engines.map((e) => [e.id, e]));
+  const result: SearchEngineConfig[] = [];
+  let priority = 0;
+
+  for (const id of orderedEnabledIds) {
+    const item = byId.get(id);
+    if (!item) continue;
+    result.push({ ...item, enabled: true, priority: priority++ });
+    byId.delete(id);
+  }
+
+  for (const item of [...engines].sort((a, b) => a.priority - b.priority)) {
+    if (!byId.has(item.id)) continue;
+    result.push({ ...item, priority: priority++ });
+  }
+  return result;
+}
+
+interface KbFormDraft {
+  id: string;
+  name: string;
+  tierPreset: TierPreset;
+  sourceMode: KnowledgeBaseSourceMode;
+  yoloKbId: string;
+  includeFolders: string;
+  excludeFolders: string;
+  writeWhitelistFolders: string;
+}
+
 export class ThoughtDAGSettingTab extends PluginSettingTab {
   private plugin: SettingsHostPlugin;
   private draftPort = '';
+  private editingKbId: string | 'new' | null = null;
+  private kbDraft: KbFormDraft | null = null;
+  private chunkSizeChanged = false;
+  private revealedKeys = new Set<string>();
+  private searchTestResults: Record<string, { ok: boolean; msg: string; testing?: boolean }> = {};
+  private draggingEngineId: WebSearchEngineId | null = null;
 
   constructor(app: App, plugin: SettingsHostPlugin) {
     // @ts-expect-error PluginSettingTab expects full Plugin at runtime; interface keeps test coupling slim.
@@ -203,25 +490,54 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  private async persistSearch(next: SearchSettings): Promise<void> {
+    this.plugin.settings.search = next;
+    this.plugin.getSearchRouter()?.updateSettings(next);
+    await this.plugin.saveSettings();
+    this.plugin.notifyViewsVaultChanged();
+  }
+
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
     const lang = detectObsidianLang();
     const L = LABELS[lang];
-    const ks = this.plugin.settings.knowledge;
 
+    this.renderBridgeSection(containerEl, L);
+    const workbenchRefs = this.renderKnowledgeWorkbenchSection(containerEl, lang, L);
+    this.renderPolicySection(containerEl, L);
+    const searchRefs = this.renderSearchSection(containerEl, lang, L);
+
+    const km = this.plugin.getKnowledge();
+    if (km) {
+      void km.getStatus().then((status) => {
+        if (!containerEl.isConnected) return;
+        this.hydrateKnowledgeWorkbench(status, workbenchRefs, lang, L);
+      });
+    }
+
+    const searchRouter = this.plugin.getSearchRouter();
+    if (searchRouter && this.plugin.settings.search.agentReach.enabled) {
+      void searchRouter.listAgentReachChannels(false).then((payload) => {
+        if (!containerEl.isConnected) return;
+        this.renderAgentReachStatus(searchRefs.agentReachStatusEl, payload, L);
+      });
+    } else if (!this.plugin.settings.search.agentReach.enabled) {
+      searchRefs.agentReachStatusEl.empty();
+    }
+  }
+
+  private renderBridgeSection(containerEl: HTMLElement, L: Record<keyof typeof EN_LABELS, string>): void {
+    const ks = this.plugin.settings.knowledge;
     const currentPort = this.plugin.settings.port;
     this.draftPort = currentPort ? String(currentPort) : '';
     const info = this.plugin.getBridgeInfo();
     const error = this.plugin.getBridgeError();
 
-    // ── Section 1: Quick Actions & Bridge ──
     const s1 = containerEl.createDiv({ cls: 'thoughtdag-settings-section' });
     new Setting(s1).setName(L.s1Title).setDesc(L.s1Desc).setHeading();
 
-    const quickSetting = new Setting(s1)
-      .setName(L.quickActionsName)
-      .setDesc(L.quickActionsDesc);
+    const quickSetting = new Setting(s1).setName(L.quickActionsName).setDesc(L.quickActionsDesc);
     quickSetting.addButton((btn) => {
       btn.setButtonText(L.openCanvasBtn).setCta();
       btn.buttonEl.dataset.tdagSetting = 'open-canvas';
@@ -239,15 +555,13 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       });
     });
 
-    new Setting(s1)
-      .setName(L.bridgeStatusName)
-      .setDesc(
-        info
-          ? `${L.bridgeServing} ${info.url}`
-          : error
-            ? `${L.bridgeFailed} ${currentPort ?? '(unset)'}: ${error}`
-            : L.bridgeStopped,
-      );
+    new Setting(s1).setName(L.bridgeStatusName).setDesc(
+      info
+        ? `${L.bridgeServing} ${info.url}`
+        : error
+          ? `${L.bridgeFailed} ${currentPort ?? '(unset)'}: ${error}`
+          : L.bridgeStopped,
+    );
 
     new Setting(s1)
       .setName(L.mountedName)
@@ -292,11 +606,141 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
             this.display();
           }),
       );
+  }
 
-    // ── Section 2: Knowledge Retrieval Engine ──
+  private renderKnowledgeWorkbenchSection(
+    containerEl: HTMLElement,
+    lang: Lang,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): {
+    warningBannerEl: HTMLElement;
+    overviewEl: HTMLElement;
+    kbGridEl: HTMLElement;
+    kbFormHostEl: HTMLElement;
+    yoloContainerEl: HTMLElement;
+    yoloStatusSetting: Setting;
+  } {
+    const ks = this.plugin.settings.knowledge;
     const s2 = containerEl.createDiv({ cls: 'thoughtdag-settings-section' });
     new Setting(s2).setName(L.s2Title).setDesc(L.s2Desc).setHeading();
 
+    const warningBannerEl = s2.createDiv();
+    const overviewEl = s2.createDiv({ cls: 'thoughtdag-kb-overview' });
+    overviewEl.dataset.tdagSetting = 'stats-summary';
+    overviewEl.createSpan({ cls: 'thoughtdag-kb-muted', text: L.overviewLoading });
+
+    // Action row: Auto-update + manual actions
+    const autoRow = new Setting(s2)
+      .setName(L.autoUpdateName)
+      .setDesc(L.autoUpdateDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ks.retrieval.autoUpdateEnabled).onChange(async (val) => {
+          const nextRetrieval = { ...ks.retrieval, autoUpdateEnabled: val };
+          ks.retrieval = nextRetrieval;
+          this.plugin.getKnowledge()?.updateSettings({ retrieval: nextRetrieval });
+          await this.plugin.saveSettings();
+          this.plugin.notifyViewsVaultChanged();
+          this.display();
+        });
+      });
+    autoRow.addButton((btn) => {
+      btn.setButtonText(L.updateNowBtn).setCta();
+      btn.buttonEl.dataset.tdagSetting = 'sync-index';
+      btn.onClick(async () => {
+        const km = this.plugin.getKnowledge();
+        if (!km) return;
+        await km.reindex({ action: 'sync' });
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(L.syncDoneNotice);
+        this.display();
+      });
+    });
+    autoRow.addButton((btn) => {
+      btn.setButtonText(L.rebuildBtn);
+      btn.buttonEl.dataset.tdagSetting = 'rebuild-index';
+      btn.onClick(async () => {
+        const km = this.plugin.getKnowledge();
+        if (!km) return;
+        this.chunkSizeChanged = false;
+        await km.reindex({ action: 'rebuild' });
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(L.rebuildDoneNotice);
+        this.display();
+      });
+    });
+    autoRow.addButton((btn) => {
+      btn.setButtonText(L.clearIndexBtn);
+      btn.buttonEl.dataset.tdagSetting = 'clear-index';
+      btn.onClick(async () => {
+        const km = this.plugin.getKnowledge();
+        if (!km) return;
+        await km.reindex({ action: 'clear' });
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(L.clearDoneNotice);
+        this.display();
+      });
+    });
+
+    // Multi-KB Header + Quick Template buttons
+    const kbHeader = s2.createDiv({ cls: 'thoughtdag-kb-header-row' });
+    const kbTitleBox = kbHeader.createDiv();
+    kbTitleBox.createEl('h4', { cls: 'thoughtdag-kb-subtitle', text: L.kbSectionTitle });
+    kbTitleBox.createEl('p', { cls: 'thoughtdag-kb-muted', text: L.kbSectionDesc });
+
+    const newBtn = kbHeader.createEl('button', {
+      cls: 'mod-cta thoughtdag-btn-sm',
+      text: L.kbNewBtn,
+      attr: { type: 'button', 'data-tdag-setting': 'new-kb' },
+    });
+    newBtn.addEventListener('click', () => {
+      this.editingKbId = 'new';
+      this.kbDraft = {
+        id: '',
+        name: '',
+        tierPreset: 'l1-only',
+        sourceMode: 'builtin',
+        yoloKbId: '',
+        includeFolders: '',
+        excludeFolders: '',
+        writeWhitelistFolders: '',
+      };
+      this.display();
+    });
+
+    const presetRow = s2.createDiv({ cls: 'thoughtdag-preset-row' });
+    presetRow.createSpan({ cls: 'thoughtdag-kb-muted', text: L.kbPresetPrefix });
+    for (const tpl of KB_PRESET_TEMPLATES) {
+      const tplBtn = presetRow.createEl('button', {
+        cls: 'thoughtdag-btn-sm',
+        text: lang === 'zh' ? tpl.nameZh : tpl.nameEn,
+        attr: {
+          type: 'button',
+          title: lang === 'zh' ? tpl.descZh : tpl.descEn,
+          'data-tdag-preset-tpl': tpl.templateId,
+        },
+      });
+      tplBtn.addEventListener('click', async () => {
+        const km = this.plugin.getKnowledge();
+        if (!km) return;
+        await km.createKnowledgeBase({
+          name: lang === 'zh' ? tpl.nameZh : tpl.nameEn,
+          tierPreset: tpl.tierPreset,
+          sourceMode: tpl.sourceMode,
+          includeFolders: [...tpl.includeFolders],
+          excludeFolders: [...tpl.excludeFolders],
+        });
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(L.kbSavedNotice);
+        this.display();
+      });
+    }
+
+    const kbGridEl = s2.createDiv({ cls: 'thoughtdag-kb-grid' });
+    const kbFormHostEl = s2.createDiv();
+
+    // Retrieval engine & YOLO block
     new Setting(s2).setName(L.lexicalName).setDesc(L.lexicalDesc);
 
     new Setting(s2)
@@ -317,11 +761,9 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
         });
       });
 
-    const yoloContainer = s2.createDiv({ cls: 'thoughtdag-yolo-card' });
-    yoloContainer.dataset.tdagSetting = 'yolo-card';
-    const yoloStatusSetting = new Setting(yoloContainer)
-      .setName(L.yoloName)
-      .setDesc(L.yoloChecking);
+    const yoloContainerEl = s2.createDiv({ cls: 'thoughtdag-yolo-card' });
+    yoloContainerEl.dataset.tdagSetting = 'yolo-card';
+    const yoloStatusSetting = new Setting(yoloContainerEl).setName(L.yoloName).setDesc(L.yoloChecking);
 
     new Setting(s2)
       .setName(L.embEnableName)
@@ -337,48 +779,542 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
       });
 
     if (ks.embedding.enabled) {
-      new Setting(s2)
-        .setName(L.embUrlName)
-        .addText((text) => {
-          text
-            .setPlaceholder('http://127.0.0.1:11434/v1')
-            .setValue(ks.embedding.baseURL)
-            .onChange(async (val) => {
-              ks.embedding.baseURL = val.trim();
-              this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding } });
-              await this.plugin.saveSettings();
-            });
-        });
+      new Setting(s2).setName(L.embUrlName).addText((text) => {
+        text
+          .setPlaceholder('http://127.0.0.1:11434/v1')
+          .setValue(ks.embedding.baseURL)
+          .onChange(async (val) => {
+            ks.embedding.baseURL = val.trim();
+            this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding } });
+            await this.plugin.saveSettings();
+          });
+      });
 
-      new Setting(s2)
-        .setName(L.embModelName)
-        .addText((text) => {
-          text
-            .setPlaceholder('nomic-embed-text')
-            .setValue(ks.embedding.model)
-            .onChange(async (val) => {
-              ks.embedding.model = val.trim();
-              this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding } });
-              await this.plugin.saveSettings();
-            });
-        });
+      new Setting(s2).setName(L.embModelName).addText((text) => {
+        text
+          .setPlaceholder('nomic-embed-text')
+          .setValue(ks.embedding.model)
+          .onChange(async (val) => {
+            ks.embedding.model = val.trim();
+            this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding } });
+            await this.plugin.saveSettings();
+          });
+      });
 
-      new Setting(s2)
-        .setName(L.embKeyName)
-        .addText((text) => {
-          text.inputEl.type = 'password';
-          text
-            .setPlaceholder('sk-...')
-            .setValue(ks.embedding.apiKey)
-            .onChange(async (val) => {
-              ks.embedding.apiKey = val.trim();
-              this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding } });
-              await this.plugin.saveSettings();
-            });
-        });
+      new Setting(s2).setName(L.embKeyName).addText((text) => {
+        text.inputEl.type = 'password';
+        text
+          .setPlaceholder('sk-...')
+          .setValue(ks.embedding.apiKey)
+          .onChange(async (val) => {
+            ks.embedding.apiKey = val.trim();
+            this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding } });
+            await this.plugin.saveSettings();
+          });
+      });
     }
 
-    // ── Section 3: Anti-Pollution & Write-Back Rules ──
+    // Collapsible Advanced Retrieval & Indexing Settings
+    const advDetails = s2.createEl('details', { cls: 'thoughtdag-advanced-details' });
+    advDetails.createEl('summary', { cls: 'thoughtdag-advanced-summary', text: L.advTitle });
+    const advBody = advDetails.createDiv({ cls: 'thoughtdag-advanced-body' });
+
+    let rebuildHintEl: HTMLElement | null = null;
+    new Setting(advBody)
+      .setName(L.advChunkSizeName)
+      .setDesc(L.advChunkSizeDesc)
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '200';
+        text.inputEl.max = '4000';
+        text.setValue(String(ks.embedding.chunkSize)).onChange(async (val) => {
+          const parsed = Number(val);
+          if (!Number.isFinite(parsed) || parsed < 200 || parsed > 4000) return;
+          const rounded = Math.round(parsed);
+          if (rounded !== ks.embedding.chunkSize) {
+            ks.embedding.chunkSize = rounded;
+            this.chunkSizeChanged = true;
+            this.plugin.getKnowledge()?.updateSettings({ embedding: { ...ks.embedding, chunkSize: rounded } });
+            await this.plugin.saveSettings();
+            if (rebuildHintEl) rebuildHintEl.style.display = 'block';
+          }
+        });
+      });
+
+    rebuildHintEl = advBody.createDiv({
+      cls: 'thoughtdag-inline-warn',
+      text: L.advChunkRebuildWarn,
+    });
+    rebuildHintEl.style.display = this.chunkSizeChanged ? 'block' : 'none';
+
+    new Setting(advBody)
+      .setName(L.advMinSimName)
+      .setDesc(L.advMinSimDesc)
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '0';
+        text.inputEl.max = '1';
+        text.inputEl.step = '0.05';
+        text.setValue(String(ks.retrieval.minSimilarity)).onChange(async (val) => {
+          const parsed = Number(val);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) return;
+          ks.retrieval.minSimilarity = parsed;
+          this.plugin.getKnowledge()?.updateSettings({ retrieval: { ...ks.retrieval } });
+          await this.plugin.saveSettings();
+          this.plugin.notifyViewsVaultChanged();
+        });
+      });
+
+    new Setting(advBody)
+      .setName(L.advTopKName)
+      .setDesc(L.advTopKDesc)
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '1';
+        text.inputEl.max = '50';
+        text.setValue(String(ks.retrieval.topK)).onChange(async (val) => {
+          const parsed = Number(val);
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > 50) return;
+          ks.retrieval.topK = Math.round(parsed);
+          this.plugin.getKnowledge()?.updateSettings({ retrieval: { ...ks.retrieval } });
+          await this.plugin.saveSettings();
+          this.plugin.notifyViewsVaultChanged();
+        });
+      });
+
+    new Setting(advBody)
+      .setName(L.advConcurrencyName)
+      .setDesc(L.advConcurrencyDesc)
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '1';
+        text.inputEl.max = '24';
+        text.setValue(String(ks.retrieval.embeddingConcurrency)).onChange(async (val) => {
+          const parsed = Number(val);
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > 24) return;
+          ks.retrieval.embeddingConcurrency = Math.round(parsed);
+          this.plugin.getKnowledge()?.updateSettings({ retrieval: { ...ks.retrieval } });
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(advBody)
+      .setName(L.advYoloTimeoutName)
+      .setDesc(L.advYoloTimeoutDesc)
+      .addText((text) => {
+        text.inputEl.type = 'number';
+        text.inputEl.min = '5';
+        text.inputEl.max = '120';
+        text.setValue(String(Math.round(ks.retrieval.yoloQueryTimeoutMs / 1000))).onChange(async (val) => {
+          const parsed = Number(val);
+          if (!Number.isFinite(parsed) || parsed < 5 || parsed > 120) return;
+          ks.retrieval.yoloQueryTimeoutMs = Math.round(parsed * 1000);
+          this.plugin.getKnowledge()?.updateSettings({ retrieval: { ...ks.retrieval } });
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(advBody)
+      .setName(L.advIndexPdfName)
+      .setDesc(L.advIndexPdfDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ks.retrieval.indexPdf).onChange(async (val) => {
+          ks.retrieval.indexPdf = val;
+          this.plugin.getKnowledge()?.updateSettings({ retrieval: { ...ks.retrieval, indexPdf: val } });
+          await this.plugin.saveSettings();
+          this.plugin.notifyViewsVaultChanged();
+        });
+      });
+
+    return {
+      warningBannerEl,
+      overviewEl,
+      kbGridEl,
+      kbFormHostEl,
+      yoloContainerEl,
+      yoloStatusSetting,
+    };
+  }
+
+  private hydrateKnowledgeWorkbench(
+    status: VaultStatusPayload,
+    refs: {
+      warningBannerEl: HTMLElement;
+      overviewEl: HTMLElement;
+      kbGridEl: HTMLElement;
+      kbFormHostEl: HTMLElement;
+      yoloContainerEl: HTMLElement;
+      yoloStatusSetting: Setting;
+    },
+    lang: Lang,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const km = this.plugin.getKnowledge();
+    const ks = this.plugin.settings.knowledge;
+
+    // 1. Policy unimported warning banner
+    refs.warningBannerEl.empty();
+    if (status.policyFileDetected && !status.policyLoaded) {
+      const banner = refs.warningBannerEl.createDiv({ cls: 'thoughtdag-warning-banner' });
+      const textCol = banner.createDiv();
+      textCol.createEl('strong', { text: L.policyWarnTitle });
+      textCol.createEl('p', { text: L.policyWarnDesc });
+      const importBtn = banner.createEl('button', {
+        cls: 'mod-cta thoughtdag-btn-sm',
+        text: L.importPolicyBtn,
+        attr: { type: 'button', 'data-tdag-setting': 'banner-import-policy' },
+      });
+      importBtn.addEventListener('click', async () => {
+        if (!km) return;
+        const res = await km.importVaultPolicy();
+        if (!res.loaded) {
+          new Notice(L.importPolicyMissing);
+          return;
+        }
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(`${L.importPolicyOk} (${res.ruleCount})`);
+        this.display();
+      });
+    }
+
+    // 2. Top Overview Bar
+    refs.overviewEl.empty();
+    const metricsWrap = refs.overviewEl.createDiv({ cls: 'thoughtdag-overview-metrics' });
+    const addMetric = (label: string, val: string) => {
+      const m = metricsWrap.createDiv({ cls: 'thoughtdag-overview-metric' });
+      m.createSpan({ cls: 'thoughtdag-overview-label', text: label });
+      m.createSpan({ cls: 'thoughtdag-overview-val', text: val });
+    };
+    addMetric(L.overviewDocs, String(status.indexedCount));
+    addMetric(L.overviewModel, status.activeModelLabel);
+    addMetric(L.overviewPending, String(status.pendingChanges));
+    addMetric(L.overviewLastSync, formatLastUpdated(status.lastUpdatedAt, L.overviewNever));
+
+    if (status.indexing && km) {
+      const cancelBtn = refs.overviewEl.createEl('button', {
+        cls: 'thoughtdag-btn-sm',
+        text: L.cancelIndexBtn,
+        attr: { type: 'button', 'data-tdag-setting': 'cancel-index' },
+      });
+      cancelBtn.addEventListener('click', () => {
+        km.cancelIndex();
+        new Notice(L.cancelDoneNotice);
+        this.display();
+      });
+    }
+
+    // 3. Multi-KB Card Grid
+    refs.kbGridEl.empty();
+    for (const kbInfo of status.knowledgeBases) {
+      this.renderKbCard(refs.kbGridEl, kbInfo, status.knowledgeBases.length, L);
+    }
+
+    // 4. Inline Create/Edit KB Form
+    refs.kbFormHostEl.empty();
+    if (this.editingKbId && this.kbDraft) {
+      this.renderKbForm(refs.kbFormHostEl, status, L);
+    }
+
+    // 5. YOLO card details & KB stats
+    if (status.yoloDetected.present) {
+      const kbList = status.yoloDetected.kbList ?? [];
+      const ver = status.yoloDetected.version ? ` v${status.yoloDetected.version}` : '';
+      const dimSuffix = status.yoloDetected.embeddingDimension ? ` (${status.yoloDetected.embeddingDimension}d)` : '';
+      const modelNote = status.yoloDetected.embeddingModelId
+        ? ` · ${status.yoloDetected.embeddingModelName || status.yoloDetected.embeddingModelId}${dimSuffix}`
+        : '';
+      refs.yoloStatusSetting.setDesc(`${L.yoloDetected}${ver} (${kbList.length} KB)${modelNote}`);
+
+      if (kbList.some((k) => k.stats)) {
+        const statsStrip = refs.yoloContainerEl.createDiv({ cls: 'thoughtdag-stats-summary' });
+        statsStrip.setText(
+          kbList
+            .map((k) =>
+              k.stats
+                ? `${k.name}: ${k.stats.indexedDocs} ${L.kbDocsLabel} / ${k.stats.vectorChunks} ${L.kbChunksLabel} / ${k.stats.estimatedMb.toFixed(2)} MB`
+                : k.name,
+            )
+            .join(' | '),
+        );
+      }
+
+      if (km) {
+        new Setting(refs.yoloContainerEl)
+          .setName(L.yoloEnableName)
+          .setDesc(L.yoloEnableDesc)
+          .addToggle((toggle) => {
+            toggle.setValue(ks.yoloEnabled).onChange(async (val) => {
+              ks.yoloEnabled = val;
+              km.updateSettings({ yoloEnabled: val });
+              await this.plugin.saveSettings();
+              this.plugin.notifyViewsVaultChanged();
+              this.display();
+            });
+          });
+
+        if (kbList.length > 0) {
+          new Setting(refs.yoloContainerEl)
+            .setName(L.yoloKbName)
+            .setDesc(L.yoloKbDesc)
+            .addDropdown((dd) => {
+              dd.addOption('', L.yoloKbAuto);
+              for (const ykb of kbList) {
+                dd.addOption(ykb.id, ykb.model ? `${ykb.name} (${ykb.model})` : ykb.name);
+              }
+              dd.setValue(ks.yoloKbId);
+              dd.onChange(async (val) => {
+                ks.yoloKbId = val;
+                km.updateSettings({ yoloKbId: val });
+                await this.plugin.saveSettings();
+                this.plugin.notifyViewsVaultChanged();
+              });
+            });
+        }
+      }
+    } else {
+      refs.yoloStatusSetting.setDesc(L.yoloNotDetected);
+    }
+    void lang;
+  }
+
+  private renderKbCard(
+    gridEl: HTMLElement,
+    kbInfo: KnowledgeBaseRuntimeInfo,
+    totalCount: number,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const cfg = kbInfo.config;
+    const card = gridEl.createDiv({
+      cls: `thoughtdag-kb-card ${kbInfo.active ? 'is-active' : ''}`,
+    });
+    card.dataset.tdagKbCard = cfg.id;
+
+    const top = card.createDiv({ cls: 'thoughtdag-kb-card-top' });
+    top.createSpan({ cls: 'thoughtdag-kb-title', text: cfg.name });
+
+    const badges = top.createDiv({ cls: 'thoughtdag-kb-badges' });
+    if (kbInfo.active) {
+      badges.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-active', text: L.kbBadgeActive });
+    }
+    const statusLabelMap = {
+      ready: L.kbStatusReady,
+      indexing: L.kbStatusIndexing,
+      stale: L.kbStatusStale,
+      degraded: L.kbStatusDegraded,
+    } as const;
+    badges.createSpan({
+      cls: `thoughtdag-badge thoughtdag-badge-${kbInfo.status}`,
+      text: statusLabelMap[kbInfo.status],
+    });
+
+    const scopeParts: string[] = [
+      cfg.sourceMode === 'yolo-mirror' ? L.kbModeYoloMirror : L.kbModeBuiltin,
+      cfg.tierPreset,
+    ];
+    if (cfg.includeFolders.length > 0) {
+      scopeParts.push(`+${cfg.includeFolders.join(', ')}`);
+    } else {
+      scopeParts.push(L.kbScopeAll);
+    }
+    if (cfg.excludeFolders.length > 0) {
+      scopeParts.push(`-${cfg.excludeFolders.join(', ')}`);
+    }
+    card.createDiv({ cls: 'thoughtdag-kb-scope', text: scopeParts.join(' · ') });
+
+    const metrics = card.createDiv({ cls: 'thoughtdag-kb-metrics' });
+    const addCell = (label: string, value: string) => {
+      const cell = metrics.createDiv();
+      cell.createDiv({ cls: 'thoughtdag-kb-metric-val', text: value });
+      cell.createDiv({ cls: 'thoughtdag-kb-metric-lbl', text: label });
+    };
+    addCell(L.kbDocsLabel, String(kbInfo.indexedDocs));
+    addCell(L.kbChunksLabel, String(kbInfo.vectorChunks));
+    addCell(L.kbMbLabel, `${kbInfo.estimatedMb.toFixed(2)} MB`);
+
+    const metaLine = `${L.kbPendingLabel}: ${kbInfo.pendingChanges} · ${formatLastUpdated(kbInfo.lastUpdatedAt, L.overviewNever)}`;
+    card.createDiv({ cls: 'thoughtdag-kb-muted', text: metaLine });
+
+    const actions = card.createDiv({ cls: 'thoughtdag-kb-actions' });
+    if (!kbInfo.active) {
+      const actBtn = actions.createEl('button', {
+        cls: 'mod-cta thoughtdag-btn-sm',
+        text: L.kbSetActiveBtn,
+        attr: { type: 'button' },
+      });
+      actBtn.addEventListener('click', async () => {
+        const km = this.plugin.getKnowledge();
+        if (!km) return;
+        await km.setActiveKnowledgeBase(cfg.id);
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(L.kbActivatedNotice);
+        this.display();
+      });
+    }
+
+    const editBtn = actions.createEl('button', {
+      cls: 'thoughtdag-btn-sm',
+      text: L.kbEditBtn,
+      attr: { type: 'button' },
+    });
+    editBtn.addEventListener('click', () => {
+      this.editingKbId = cfg.id;
+      this.kbDraft = {
+        id: cfg.id,
+        name: cfg.name,
+        tierPreset: cfg.tierPreset,
+        sourceMode: cfg.sourceMode,
+        yoloKbId: cfg.yoloKbId ?? '',
+        includeFolders: cfg.includeFolders.join(', '),
+        excludeFolders: cfg.excludeFolders.join(', '),
+        writeWhitelistFolders: (cfg.writeWhitelistFolders ?? []).join(', '),
+      };
+      this.display();
+    });
+
+    if (totalCount > 1) {
+      const delBtn = actions.createEl('button', {
+        cls: 'thoughtdag-btn-sm',
+        text: L.kbDeleteBtn,
+        attr: { type: 'button' },
+      });
+      delBtn.addEventListener('click', async () => {
+        const km = this.plugin.getKnowledge();
+        if (!km) return;
+        await km.deleteKnowledgeBase(cfg.id);
+        this.plugin.settings.knowledge = km.getSettings();
+        await this.plugin.saveSettings();
+        this.plugin.notifyViewsVaultChanged();
+        new Notice(L.kbDeletedNotice);
+        this.display();
+      });
+    }
+  }
+
+  private renderKbForm(
+    hostEl: HTMLElement,
+    status: VaultStatusPayload,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const draft = this.kbDraft;
+    if (!draft) return;
+
+    const formBox = hostEl.createDiv({ cls: 'thoughtdag-kb-form' });
+    formBox.createEl('h4', {
+      text: this.editingKbId === 'new' ? L.kbFormCreateTitle : L.kbFormEditTitle,
+    });
+
+    new Setting(formBox).setName(L.kbFormName).addText((t) => {
+      t.setPlaceholder(L.kbFormNamePlaceholder).setValue(draft.name).onChange((v) => {
+        draft.name = v;
+      });
+    });
+
+    new Setting(formBox).setName(L.kbFormTier).addDropdown((dd) => {
+      dd.addOption('l1-only', L.tierL1);
+      dd.addOption('l1-l2', L.tierL1L2);
+      dd.addOption('all', L.tierAll);
+      dd.addOption('custom', L.tierCustom);
+      dd.setValue(draft.tierPreset);
+      dd.onChange((v) => {
+        draft.tierPreset = (v === 'l1-l2' || v === 'all' || v === 'custom' ? v : 'l1-only') as TierPreset;
+      });
+    });
+
+    new Setting(formBox).setName(L.kbFormMode).addDropdown((dd) => {
+      dd.addOption('builtin', L.kbModeBuiltin);
+      dd.addOption('yolo-mirror', L.kbModeYoloMirror);
+      dd.setValue(draft.sourceMode);
+      dd.onChange((v) => {
+        draft.sourceMode = v === 'yolo-mirror' ? 'yolo-mirror' : 'builtin';
+        this.display();
+      });
+    });
+
+    if (draft.sourceMode === 'yolo-mirror') {
+      new Setting(formBox).setName(L.kbFormYoloKb).addDropdown((dd) => {
+        dd.addOption('', L.kbFormYoloAuto);
+        for (const ykb of status.yoloDetected.kbList ?? []) {
+          dd.addOption(ykb.id, ykb.model ? `${ykb.name} (${ykb.model})` : ykb.name);
+        }
+        dd.setValue(draft.yoloKbId);
+        dd.onChange((v) => {
+          draft.yoloKbId = v;
+        });
+      });
+    }
+
+    new Setting(formBox).setName(L.kbFormInclude).addText((t) => {
+      t.setValue(draft.includeFolders).onChange((v) => {
+        draft.includeFolders = v;
+      });
+    });
+
+    new Setting(formBox).setName(L.kbFormExclude).addText((t) => {
+      t.setValue(draft.excludeFolders).onChange((v) => {
+        draft.excludeFolders = v;
+      });
+    });
+
+    new Setting(formBox).setName(L.kbFormWriteWhitelist).addText((t) => {
+      t.setValue(draft.writeWhitelistFolders).onChange((v) => {
+        draft.writeWhitelistFolders = v;
+      });
+    });
+
+    const footer = formBox.createDiv({ cls: 'thoughtdag-kb-actions' });
+    const saveBtn = footer.createEl('button', {
+      cls: 'mod-cta thoughtdag-btn-sm',
+      text: L.kbFormSave,
+      attr: { type: 'button' },
+    });
+    saveBtn.addEventListener('click', async () => {
+      const km = this.plugin.getKnowledge();
+      if (!km) return;
+      if (!draft.name.trim()) {
+        new Notice(L.kbNameRequired);
+        return;
+      }
+      const payload: Partial<Omit<KnowledgeBaseConfig, 'id'>> & { name: string } = {
+        name: draft.name.trim(),
+        tierPreset: draft.tierPreset,
+        sourceMode: draft.sourceMode,
+        yoloKbId: draft.sourceMode === 'yolo-mirror' ? draft.yoloKbId.trim() : '',
+        includeFolders: splitCsv(draft.includeFolders),
+        excludeFolders: splitCsv(draft.excludeFolders),
+        writeWhitelistFolders: splitCsv(draft.writeWhitelistFolders),
+      };
+      if (this.editingKbId === 'new') {
+        await km.createKnowledgeBase(payload);
+      } else if (this.editingKbId) {
+        await km.updateKnowledgeBase(this.editingKbId, payload);
+      }
+      this.plugin.settings.knowledge = km.getSettings();
+      await this.plugin.saveSettings();
+      this.plugin.notifyViewsVaultChanged();
+      this.editingKbId = null;
+      this.kbDraft = null;
+      new Notice(L.kbSavedNotice);
+      this.display();
+    });
+
+    const cancelBtn = footer.createEl('button', {
+      cls: 'thoughtdag-btn-sm',
+      text: L.kbFormCancel,
+      attr: { type: 'button' },
+    });
+    cancelBtn.addEventListener('click', () => {
+      this.editingKbId = null;
+      this.kbDraft = null;
+      this.display();
+    });
+  }
+
+  private renderPolicySection(containerEl: HTMLElement, L: Record<keyof typeof EN_LABELS, string>): void {
+    const ks = this.plugin.settings.knowledge;
     const s3 = containerEl.createDiv({ cls: 'thoughtdag-settings-section' });
     new Setting(s3).setName(L.s3Title).setDesc(L.s3Desc).setHeading();
 
@@ -444,150 +1380,378 @@ export class ThoughtDAGSettingTab extends PluginSettingTab {
           });
       });
 
-    new Setting(s3)
-      .setName(L.includeFoldersName)
-      .addText((text) => {
-        text.setValue(ks.policy.includeFolders.join(', ')).onChange(async (val) => {
-          ks.policy.includeFolders = splitCsv(val);
-          this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
-          await this.plugin.saveSettings();
-        });
+    new Setting(s3).setName(L.includeFoldersName).addText((text) => {
+      text.setValue(ks.policy.includeFolders.join(', ')).onChange(async (val) => {
+        ks.policy.includeFolders = splitCsv(val);
+        this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
+        await this.plugin.saveSettings();
       });
+    });
 
-    new Setting(s3)
-      .setName(L.excludeFoldersName)
-      .addText((text) => {
-        text.setValue(ks.policy.excludeFolders.join(', ')).onChange(async (val) => {
-          ks.policy.excludeFolders = splitCsv(val);
-          this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
-          await this.plugin.saveSettings();
-        });
+    new Setting(s3).setName(L.excludeFoldersName).addText((text) => {
+      text.setValue(ks.policy.excludeFolders.join(', ')).onChange(async (val) => {
+        ks.policy.excludeFolders = splitCsv(val);
+        this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
+        await this.plugin.saveSettings();
       });
+    });
 
-    new Setting(s3)
-      .setName(L.includeTagsName)
-      .addText((text) => {
-        text.setValue(ks.policy.includeTags.join(', ')).onChange(async (val) => {
-          ks.policy.includeTags = splitCsv(val);
-          this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
-          await this.plugin.saveSettings();
-        });
+    new Setting(s3).setName(L.includeTagsName).addText((text) => {
+      text.setValue(ks.policy.includeTags.join(', ')).onChange(async (val) => {
+        ks.policy.includeTags = splitCsv(val);
+        this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
+        await this.plugin.saveSettings();
       });
+    });
 
-    new Setting(s3)
-      .setName(L.excludeTagsName)
-      .addText((text) => {
-        text.setValue(ks.policy.excludeTags.join(', ')).onChange(async (val) => {
-          ks.policy.excludeTags = splitCsv(val);
-          this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
-          await this.plugin.saveSettings();
-        });
+    new Setting(s3).setName(L.excludeTagsName).addText((text) => {
+      text.setValue(ks.policy.excludeTags.join(', ')).onChange(async (val) => {
+        ks.policy.excludeTags = splitCsv(val);
+        this.plugin.getKnowledge()?.updateSettings({ policy: ks.policy });
+        await this.plugin.saveSettings();
       });
+    });
+  }
 
-    // ── Section 4: Index Status & Maintenance ──
+  private renderSearchSection(
+    containerEl: HTMLElement,
+    lang: Lang,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): { agentReachStatusEl: HTMLElement } {
+    const ss = this.plugin.settings.search;
     const s4 = containerEl.createDiv({ cls: 'thoughtdag-settings-section' });
     new Setting(s4).setName(L.s4Title).setDesc(L.s4Desc).setHeading();
 
-    const statsEl = s4.createDiv({ cls: 'thoughtdag-stats-summary', text: L.statusCardLoading });
-    statsEl.dataset.tdagSetting = 'stats-summary';
+    new Setting(s4)
+      .setName(L.preferNativeName)
+      .setDesc(L.preferNativeDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ss.preferNativeModelSearch).onChange(async (val) => {
+          await this.persistSearch({ ...this.plugin.settings.search, preferNativeModelSearch: val });
+        });
+      });
 
-    const maint = new Setting(s4).setName(lang === 'zh' ? '索引维护' : 'Maintenance');
-    maint.addButton((btn) => {
-      btn.setButtonText(L.syncBtn);
-      btn.buttonEl.dataset.tdagSetting = 'sync-index';
-      btn.onClick(async () => {
-        const km = this.plugin.getKnowledge();
-        if (!km) return;
-        await km.reindex({ full: false });
-        this.plugin.notifyViewsVaultChanged();
-        new Notice(L.syncDoneNotice);
-        this.display();
+    const sorted = [...ss.engines].sort((a, b) => a.priority - b.priority);
+    const enabledEngines = sorted.filter((e) => e.enabled);
+    const availableEngines = sorted.filter((e) => !e.enabled);
+
+    s4.createEl('h4', { cls: 'thoughtdag-search-group-title', text: L.searchEnabledHeader });
+    if (enabledEngines.length === 0) {
+      s4.createDiv({ cls: 'thoughtdag-kb-muted', text: L.searchEnabledEmpty });
+    } else {
+      const enabledList = s4.createDiv({ cls: 'thoughtdag-search-list' });
+      enabledEngines.forEach((cfg, idx) => {
+        this.renderSearchEngineCard(enabledList, cfg, true, idx, enabledEngines, lang, L);
+      });
+    }
+
+    s4.createEl('h4', { cls: 'thoughtdag-search-group-title', text: L.searchAvailHeader });
+    if (availableEngines.length === 0) {
+      s4.createDiv({ cls: 'thoughtdag-kb-muted', text: L.searchAvailEmpty });
+    } else {
+      const availList = s4.createDiv({ cls: 'thoughtdag-search-list' });
+      availableEngines.forEach((cfg, idx) => {
+        this.renderSearchEngineCard(availList, cfg, false, idx, enabledEngines, lang, L);
+      });
+    }
+
+    // Academic Search block
+    s4.createEl('h4', { cls: 'thoughtdag-search-group-title', text: L.acadTitle });
+    new Setting(s4)
+      .setName(L.arxivName)
+      .setDesc(L.arxivDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ss.academic.arxivEnabled).onChange(async (val) => {
+          const cur = this.plugin.settings.search;
+          await this.persistSearch({ ...cur, academic: { ...cur.academic, arxivEnabled: val } });
+        });
+      });
+
+    new Setting(s4)
+      .setName(L.semScholarName)
+      .setDesc(L.semScholarDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ss.academic.semanticScholarEnabled).onChange(async (val) => {
+          const cur = this.plugin.settings.search;
+          await this.persistSearch({ ...cur, academic: { ...cur.academic, semanticScholarEnabled: val } });
+        });
+      });
+
+    // Local Agent Reach block
+    s4.createEl('h4', { cls: 'thoughtdag-search-group-title', text: L.arTitle });
+    s4.createDiv({ cls: 'thoughtdag-kb-muted', text: L.arDesc });
+
+    new Setting(s4)
+      .setName(L.arEnableName)
+      .setDesc(L.arEnableDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ss.agentReach.enabled).onChange(async (val) => {
+          const cur = this.plugin.settings.search;
+          await this.persistSearch({ ...cur, agentReach: { ...cur.agentReach, enabled: val } });
+          this.display();
+        });
+      });
+
+    new Setting(s4)
+      .setName(L.arFallbackName)
+      .setDesc(L.arFallbackDesc)
+      .addToggle((toggle) => {
+        toggle.setValue(ss.agentReach.useAsWebFallback).onChange(async (val) => {
+          const cur = this.plugin.settings.search;
+          await this.persistSearch({ ...cur, agentReach: { ...cur.agentReach, useAsWebFallback: val } });
+        });
+      });
+
+    new Setting(s4).setName(L.arCustomPathName).addText((t) => {
+      t.setPlaceholder(L.arCustomPathPlaceholder).setValue(ss.agentReach.customPath).onChange(async (val) => {
+        const cur = this.plugin.settings.search;
+        await this.persistSearch({ ...cur, agentReach: { ...cur.agentReach, customPath: val.trim() } });
       });
     });
-    maint.addButton((btn) => {
-      btn.setButtonText(L.rebuildBtn);
-      btn.buttonEl.dataset.tdagSetting = 'rebuild-index';
+
+    const timeoutRow = new Setting(s4).setName(L.arTimeoutName);
+    timeoutRow.addText((t) => {
+      t.inputEl.type = 'number';
+      t.inputEl.min = '5';
+      t.inputEl.max = '60';
+      t.setValue(String(Math.round(ss.agentReach.timeoutMs / 1000))).onChange(async (val) => {
+        const sec = Number(val);
+        if (!Number.isFinite(sec) || sec < 5 || sec > 60) return;
+        const cur = this.plugin.settings.search;
+        await this.persistSearch({ ...cur, agentReach: { ...cur.agentReach, timeoutMs: Math.round(sec * 1000) } });
+      });
+    });
+    timeoutRow.addButton((btn) => {
+      btn.setButtonText(L.arRefreshBtn);
+      btn.buttonEl.dataset.tdagSetting = 'refresh-agent-reach';
       btn.onClick(async () => {
-        const km = this.plugin.getKnowledge();
-        if (!km) return;
-        await km.reindex({ full: true });
+        const router = this.plugin.getSearchRouter();
+        if (!router) return;
+        agentReachStatusEl.empty();
+        agentReachStatusEl.createSpan({ cls: 'thoughtdag-kb-muted', text: L.arDetecting });
+        const payload = await router.listAgentReachChannels(true);
+        this.renderAgentReachStatus(agentReachStatusEl, payload, L);
         this.plugin.notifyViewsVaultChanged();
-        new Notice(L.rebuildDoneNotice);
-        this.display();
       });
     });
 
-    // Async refresh of YOLO detection and index stats
-    const km = this.plugin.getKnowledge();
-    if (km) {
-      void km.getStatus().then((status) => {
-        if (!containerEl.isConnected) return;
-        if (status.yoloDetected.present) {
-          const kbCount = status.yoloDetected.kbList?.length ?? 0;
-          const ver = status.yoloDetected.version ? ` v${status.yoloDetected.version}` : '';
-          yoloStatusSetting.setDesc(
-            `${L.yoloDetected}${ver} (${kbCount} KB${kbCount === 1 ? '' : 's'}).`,
-          );
-          new Setting(yoloContainer)
-            .setName(L.yoloEnableName)
-            .setDesc(L.yoloEnableDesc)
-            .addToggle((toggle) => {
-              toggle.setValue(ks.yoloEnabled).onChange(async (val) => {
-                ks.yoloEnabled = val;
-                km.updateSettings({ yoloEnabled: val });
-                await this.plugin.saveSettings();
-                this.plugin.notifyViewsVaultChanged();
-              });
-            });
-          const kbs = status.yoloDetected.kbList ?? [];
-          if (kbs.length > 0) {
-            new Setting(yoloContainer)
-              .setName(L.yoloKbName)
-              .setDesc(L.yoloKbDesc)
-              .addDropdown((dd) => {
-                dd.addOption('', L.yoloKbAuto);
-                for (const kb of kbs) {
-                  dd.addOption(kb.id, kb.model ? `${kb.name} (${kb.model})` : kb.name);
-                }
-                dd.setValue(ks.yoloKbId);
-                dd.onChange(async (val) => {
-                  ks.yoloKbId = val;
-                  km.updateSettings({ yoloKbId: val });
-                  await this.plugin.saveSettings();
-                });
-              });
-          }
-        } else {
-          yoloStatusSetting.setDesc(L.yoloNotDetected);
-        }
+    const agentReachStatusEl = s4.createDiv({ cls: 'thoughtdag-ar-status' });
+    if (ss.agentReach.enabled) {
+      agentReachStatusEl.createSpan({ cls: 'thoughtdag-kb-muted', text: L.arDetecting });
+    }
 
-        const kbSize =
-          status.cacheBytes >= 1024 * 1024
-            ? `${(status.cacheBytes / (1024 * 1024)).toFixed(2)} MB`
-            : `${(status.cacheBytes / 1024).toFixed(1)} KB`;
-        const parts =
-          lang === 'zh'
-            ? [
-                `Vault：${status.vaultName}`,
-                `引擎：${status.activeBackend}`,
-                `已索引笔记：${status.indexedCount} 篇`,
-                `向量切片：${status.vectorIndexedCount}`,
-                `词法缓存：${kbSize}`,
-                `策略：${status.policyLoaded ? '已导入' : '默认 fail-closed'}`,
-              ]
-            : [
-                `Vault: ${status.vaultName}`,
-                `Backend: ${status.activeBackend}`,
-                `Indexed docs: ${status.indexedCount}`,
-                `Vector chunks: ${status.vectorIndexedCount}`,
-                `Lexical cache: ${kbSize}`,
-                `Policy: ${status.policyLoaded ? 'Loaded' : 'Default fail-closed'}`,
-              ];
-        if (status.degradedReason) {
-          parts.push(lang === 'zh' ? `降级原因：${status.degradedReason}` : `Degraded: ${status.degradedReason}`);
-        }
-        statsEl.setText(parts.join(' · '));
+    return { agentReachStatusEl };
+  }
+
+  private renderSearchEngineCard(
+    listEl: HTMLElement,
+    cfg: SearchEngineConfig,
+    isEnabledGroup: boolean,
+    idx: number,
+    enabledEngines: SearchEngineConfig[],
+    lang: Lang,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    const meta = WEB_SEARCH_ENGINE_META.find((m) => m.id === cfg.id);
+    if (!meta) return;
+
+    const card = listEl.createDiv({ cls: 'thoughtdag-search-card' });
+    card.dataset.tdagSearchEngine = cfg.id;
+
+    if (isEnabledGroup) {
+      card.draggable = true;
+      card.addEventListener('dragstart', () => {
+        this.draggingEngineId = cfg.id;
+        card.addClass('is-dragging');
       });
+      card.addEventListener('dragend', () => {
+        this.draggingEngineId = null;
+        card.removeClass('is-dragging');
+      });
+      card.addEventListener('dragover', (e) => {
+        e.preventDefault();
+      });
+      card.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        const fromId = this.draggingEngineId;
+        if (!fromId || fromId === cfg.id) return;
+        const ids = enabledEngines.map((x) => x.id);
+        const fromIdx = ids.indexOf(fromId);
+        const toIdx = ids.indexOf(cfg.id);
+        if (fromIdx < 0 || toIdx < 0) return;
+        ids.splice(fromIdx, 1);
+        ids.splice(toIdx, 0, fromId);
+        const nextEngines = resequenceEngines(this.plugin.settings.search.engines, ids);
+        await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
+        this.display();
+      });
+    }
+
+    const header = card.createDiv({ cls: 'thoughtdag-search-card-head' });
+    const titleWrap = header.createDiv({ cls: 'thoughtdag-search-title-wrap' });
+    titleWrap.createSpan({
+      cls: 'thoughtdag-kb-title',
+      text: isEnabledGroup ? `#${idx + 1} · ${lang === 'zh' ? meta.nameZh : meta.name}` : lang === 'zh' ? meta.nameZh : meta.name,
+    });
+    if (cfg.apiKey.trim()) {
+      titleWrap.createSpan({ cls: 'thoughtdag-badge thoughtdag-badge-ready', text: L.searchKeyConfigured });
+    }
+
+    const controls = header.createDiv({ cls: 'thoughtdag-kb-actions' });
+    if (isEnabledGroup) {
+      if (idx > 0) {
+        const upBtn = controls.createEl('button', { cls: 'thoughtdag-btn-sm', text: L.searchMoveUp, attr: { type: 'button' } });
+        upBtn.addEventListener('click', async () => {
+          const ids = enabledEngines.map((x) => x.id);
+          [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
+          const nextEngines = resequenceEngines(this.plugin.settings.search.engines, ids);
+          await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
+          this.display();
+        });
+      }
+      if (idx < enabledEngines.length - 1) {
+        const downBtn = controls.createEl('button', { cls: 'thoughtdag-btn-sm', text: L.searchMoveDown, attr: { type: 'button' } });
+        downBtn.addEventListener('click', async () => {
+          const ids = enabledEngines.map((x) => x.id);
+          [ids[idx + 1], ids[idx]] = [ids[idx], ids[idx + 1]];
+          const nextEngines = resequenceEngines(this.plugin.settings.search.engines, ids);
+          await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
+          this.display();
+        });
+      }
+    }
+
+    const toggleInput = controls.createEl('input', {
+      attr: { type: 'checkbox', 'aria-label': meta.name },
+    });
+    toggleInput.checked = cfg.enabled;
+    toggleInput.addEventListener('change', async () => {
+      const checked = toggleInput.checked;
+      const cur = this.plugin.settings.search.engines;
+      const updated = cur.map((x) => (x.id === cfg.id ? { ...x, enabled: checked } : x));
+      const enabledIds = updated
+        .filter((x) => x.enabled)
+        .sort((a, b) => a.priority - b.priority)
+        .map((x) => x.id);
+      const nextEngines = resequenceEngines(updated, enabledIds);
+      await this.persistSearch({ ...this.plugin.settings.search, engines: nextEngines });
+      this.display();
+    });
+
+    card.createDiv({ cls: 'thoughtdag-kb-muted', text: lang === 'zh' ? meta.descZh : meta.descEn });
+
+    const keyRow = card.createDiv({ cls: 'thoughtdag-search-key-row' });
+    const revealed = this.revealedKeys.has(cfg.id);
+    const keyInput = keyRow.createEl('input', {
+      cls: 'thoughtdag-search-key-input',
+      attr: {
+        type: revealed ? 'text' : 'password',
+        placeholder: L.searchApiKeyPlaceholder,
+      },
+    });
+    keyInput.value = cfg.apiKey;
+    keyInput.addEventListener('change', async () => {
+      const nextVal = keyInput.value.trim();
+      const cur = this.plugin.settings.search;
+      const nextEngines = cur.engines.map((x) => (x.id === cfg.id ? { ...x, apiKey: nextVal } : x));
+      await this.persistSearch({ ...cur, engines: nextEngines });
+      delete this.searchTestResults[cfg.id];
+      this.display();
+    });
+
+    const eyeBtn = keyRow.createEl('button', {
+      cls: 'thoughtdag-btn-sm',
+      text: revealed ? L.searchHideKey : L.searchShowKey,
+      attr: { type: 'button' },
+    });
+    eyeBtn.addEventListener('click', () => {
+      if (this.revealedKeys.has(cfg.id)) this.revealedKeys.delete(cfg.id);
+      else this.revealedKeys.add(cfg.id);
+      this.display();
+    });
+
+    keyRow.createEl('a', {
+      cls: 'thoughtdag-btn-sm thoughtdag-link-btn',
+      text: L.searchGetKey,
+      attr: {
+        href: meta.docsUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+      },
+    });
+
+    const testState = this.searchTestResults[cfg.id];
+    const testBtn = keyRow.createEl('button', {
+      cls: 'thoughtdag-btn-sm',
+      text: testState?.testing ? L.searchTesting : L.searchTestBtn,
+      attr: { type: 'button', 'data-tdag-test-engine': cfg.id },
+    });
+    testBtn.disabled = Boolean(testState?.testing);
+    testBtn.addEventListener('click', async () => {
+      const router = this.plugin.getSearchRouter();
+      if (!router) return;
+      this.searchTestResults[cfg.id] = { ok: false, msg: L.searchTesting, testing: true };
+      this.display();
+      const res = await router.testEngine(cfg.id);
+      this.searchTestResults[cfg.id] = {
+        ok: res.ok,
+        msg: res.ok
+          ? `${L.searchTestOk} (${res.count} hit, ${res.durationMs}ms)`
+          : `${L.searchTestFail}: ${res.error ?? 'error'}`,
+      };
+      this.display();
+    });
+
+    if (testState && !testState.testing) {
+      card.createDiv({
+        cls: `thoughtdag-test-result ${testState.ok ? 'is-ok' : 'is-fail'}`,
+        text: testState.msg,
+      });
+    }
+  }
+
+  private renderAgentReachStatus(
+    hostEl: HTMLElement,
+    payload: AgentReachChannelsPayload,
+    L: Record<keyof typeof EN_LABELS, string>,
+  ): void {
+    hostEl.empty();
+    if (!payload.installed) {
+      hostEl.createDiv({
+        cls: 'thoughtdag-kb-muted',
+        text: payload.error ? `${L.arNotInstalled} (${payload.error})` : L.arNotInstalled,
+      });
+      return;
+    }
+
+    const ver = payload.version ? ` ${payload.version}` : '';
+    hostEl.createDiv({ cls: 'thoughtdag-ar-summary', text: `${L.arInstalled}${ver}` });
+
+    const ready = payload.channels.filter((c) => c.available);
+    const optional = payload.channels.filter((c) => !c.available);
+
+    if (ready.length > 0) {
+      hostEl.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.arReadyChannels });
+      const grid = hostEl.createDiv({ cls: 'thoughtdag-channel-grid' });
+      for (const ch of ready) {
+        grid.createSpan({
+          cls: 'thoughtdag-channel-pill is-ready',
+          text: `${ch.name} (${ch.actions.join('/')})`,
+          attr: { title: ch.description },
+        });
+      }
+    }
+
+    if (optional.length > 0) {
+      hostEl.createDiv({ cls: 'thoughtdag-ar-subhead', text: L.arOptionalChannels });
+      const grid = hostEl.createDiv({ cls: 'thoughtdag-channel-grid' });
+      for (const ch of optional) {
+        grid.createSpan({
+          cls: 'thoughtdag-channel-pill is-optional',
+          text: `${ch.name} [${ch.status}]`,
+          attr: { title: ch.hint || ch.description },
+        });
+      }
     }
   }
 }
