@@ -3,7 +3,7 @@ import type { ThoughtNode, ThoughtEdge } from '../../types';
 import { generateId, countTokens } from '../../utils';
 import { COLORS } from '../../lib/constants';
 import { healLegacyNoteEdges, autoLayout, placeNewNodes, estimateNodeHeight, nodeHeight } from '../../lib/layout';
-import { clearNodesScrollOffsets, shiftVersionScrollOffsets } from '../../lib/scroll-memory';
+import { clearNodesScrollOffsets, clearVersionScrollOffsetsFrom } from '../../lib/scroll-memory';
 import { getDescendantIds, walkUpAncestors } from '../../lib/graph';
 import { referenceBlockContent, upstreamFingerprint, buildContext } from '../context-builder';
 import { pruneHighlights } from '../../lib/highlight-match';
@@ -377,7 +377,7 @@ export const createNodeSlice: StateCreator<StoreState, [], [], NodeSlice> = (set
   deleteVersion: (nodeId: string, versionIndex: number) => {
     const existing = get().nodes.find((n) => n.id === nodeId);
     if (existing && existing.data.responses.length > 1) {
-      shiftVersionScrollOffsets(nodeId, versionIndex);
+      clearVersionScrollOffsetsFrom(nodeId, versionIndex);
     }
     get().pushHistory();
     set((state) => ({

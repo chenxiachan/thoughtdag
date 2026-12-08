@@ -64,30 +64,20 @@ export function clearNodesScrollOffsets(ids: Iterable<string>): void {
   }
 }
 
-export function shiftVersionScrollOffsets(nodeId: string, deletedIndex: number): void {
+// Deleting a version renumbers the ones after it. Their offsets are dropped rather than shifted,
+// because undo swaps the canvas snapshot back without telling this map, and shifted offsets
+// would then land on the wrong versions.
+export function clearVersionScrollOffsetsFrom(nodeId: string, deletedIndex: number): void {
   if (!Number.isInteger(deletedIndex) || deletedIndex < 0) return;
 
   for (const prefix of VERSIONED_PREFIXES) {
     const keyPrefix = `${prefix}${nodeId}:`;
-    const toDelete: string[] = [];
-    const updates: Array<[number, number]> = [];
-
-    for (const [k, value] of offsets.entries()) {
+    for (const k of [...offsets.keys()]) {
       if (!k.startsWith(keyPrefix)) continue;
       const verStr = k.slice(keyPrefix.length);
       const idx = Number(verStr);
       if (!Number.isInteger(idx) || verStr !== String(idx)) continue;
-      if (idx === deletedIndex) {
-        toDelete.push(k);
-      } else if (idx > deletedIndex) {
-        toDelete.push(k);
-        updates.push([idx - 1, value]);
-      }
-    }
-
-    for (const k of toDelete) offsets.delete(k);
-    for (const [newIdx, value] of updates) {
-      offsets.set(`${keyPrefix}${newIdx}`, value);
+      if (idx >= deletedIndex) offsets.delete(k);
     }
   }
 }

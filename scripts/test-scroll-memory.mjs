@@ -24,7 +24,7 @@ const {
   clearScrollOffset,
   clearNodeScrollOffsets,
   clearNodesScrollOffsets,
-  shiftVersionScrollOffsets,
+  clearVersionScrollOffsetsFrom,
   clearAllScrollOffsets,
 } = mod;
 
@@ -128,24 +128,23 @@ await test('clearNodeScrollOffsets and clearNodesScrollOffsets remove target nod
   assert(getScrollOffset(scrollKey.panelMain('n2')) === 0, 'n2 not cleared by batch');
 });
 
-await test('shiftVersionScrollOffsets deletes removed index, shifts higher indices down, and isolates siblings', () => {
+await test('clearVersionScrollOffsetsFrom drops the deleted version and the ones after it, and isolates siblings', () => {
   setScrollOffset(scrollKey.cardResponse('n1', 0), 100);
   setScrollOffset(scrollKey.cardResponse('n1', 1), 200);
   setScrollOffset(scrollKey.cardResponse('n1', 2), 300);
   setScrollOffset(scrollKey.panelMain('n1'), 450);
   setScrollOffset(scrollKey.cardResponse('n2', 1), 999);
 
-  shiftVersionScrollOffsets('n1', 1);
+  clearVersionScrollOffsetsFrom('n1', 1);
 
   assert(getScrollOffset(scrollKey.cardResponse('n1', 0)) === 100, 'v0 changed unexpectedly');
-  assert(getScrollOffset(scrollKey.cardResponse('n1', 1)) === 300, 'v2 did not shift down to v1');
-  assert(getScrollOffset(scrollKey.cardResponse('n1', 2)) === 0, 'old v2 key not cleared');
-  assert(getScrollOffset(scrollKey.panelMain('n1')) === 450, 'panelMain should not shift on deleteVersion');
-  assert(getScrollOffset(scrollKey.cardResponse('n2', 1)) === 999, 'sibling n2 version shifted unexpectedly');
+  assert(getScrollOffset(scrollKey.cardResponse('n1', 1)) === 0, 'v1 not cleared');
+  assert(getScrollOffset(scrollKey.cardResponse('n1', 2)) === 0, 'v2 not cleared');
+  assert(getScrollOffset(scrollKey.panelMain('n1')) === 450, 'panelMain should not change on deleteVersion');
+  assert(getScrollOffset(scrollKey.cardResponse('n2', 1)) === 999, 'sibling n2 version changed unexpectedly');
 
-  shiftVersionScrollOffsets('n1', 0);
-  assert(getScrollOffset(scrollKey.cardResponse('n1', 0)) === 300, 'v1 did not shift down to v0');
-  assert(getScrollOffset(scrollKey.cardResponse('n1', 1)) === 0, 'old v1 key not cleared');
+  clearVersionScrollOffsetsFrom('n1', 0);
+  assert(getScrollOffset(scrollKey.cardResponse('n1', 0)) === 0, 'v0 not cleared');
 });
 
 // Store-slice integration test: bundle createLlmSlice + real scroll-memory.ts in one module graph

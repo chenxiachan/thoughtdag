@@ -80,7 +80,8 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
 
   const node = nodes.find((n) => n.id === selectedNodeId);
   const mainScrollRef = useRef<HTMLDivElement>(null);
-  const pauseMainScrollSave = !!(node?.data.isLoading || node?.data.isEditing || node?.data.isEditingResponse);
+  // Not paused while streaming: a reader who scrolls down to follow the answer stays there when it lands.
+  const pauseMainScrollSave = !!(node?.data.isEditing || node?.data.isEditingResponse);
   useScrollMemory(
     mainScrollRef,
     selectedNodeId && node ? scrollKey.panelMain(selectedNodeId) : null,
@@ -151,7 +152,6 @@ export default function FocusPanel({ onFocusNode }: { onFocusNode?: (id: string)
 
       {/* Scrollable content: one card per section */}
       <div
-        key={`panel-main-${selectedNodeId}`}
         ref={mainScrollRef}
         className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5"
       >
