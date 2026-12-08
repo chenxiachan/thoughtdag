@@ -16,6 +16,7 @@ const { snapshotDir, diffSnapshots } = require('./fs-diff.cjs');
 
 const fsp = fs.promises;
 const RESPONSE_MS = 30 * 1000;
+const THREAD_QUERY_MS = 10 * 1000;
 const { locate, childEnv: envWith, spawnAgent } = require('./where.cjs');
 const EXTRA_HOMES = [path.join(os.homedir(), '.codex', 'bin')];
 
@@ -45,7 +46,8 @@ const threadIdOf = (sessionPath) => {
 function createCodexRuntime({ log } = {}) {
   const say = log || (() => {});
   let proc = null;            // the app-server child
-  let ready = null;           // initialize handshake
+  let ready = null;           // lookup through the initialize handshake
+  let stopped = false;
   let buf = '';
   let nextId = 1;
   const pending = new Map();  // our request id → resolve
@@ -78,8 +80,7 @@ function createCodexRuntime({ log } = {}) {
   const retire = setInterval(() => {
     if (!proc || runs.size || pending.size || Date.now() - lastUse < SERVER_IDLE_MS) return;
     say('codex app-server idle; stopping it');
-    try { proc.kill(); } catch { /* gone */ }
-    proc = null; ready = null;
+    stopServer('codex app-server retired');
   }, 30 * 1000);
   retire.unref?.();
 
@@ -90,13 +91,31 @@ function createCodexRuntime({ log } = {}) {
     proc = null; ready = null;
   };
 
-  async function ensureServer() {
-    if (proc && ready) return ready;
+  function stopServer(reason) {
+    const child = proc;
+    die(reason);
+    try { child?.kill(); } catch { /* gone */ }
+  }
+
+  function ensureServer() {
+    if (ready) return ready;
+    const attempt = startServer().catch((error) => {
+      if (ready === attempt) stopServer(error.message);
+      throw error;
+    });
+    ready = attempt;
+    return attempt;
+  }
+
+  async function startServer() {
     const b = await bin();
+    if (stopped) throw new Error('codex runtime is shut down');
     if (!b) throw new Error('codex is not installed (no `codex` on PATH or in the usual places)');
-    proc = spawnAgent(b, ['app-server'], { env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawnAgent(b, ['app-server'], { env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    proc = child;
     buf = '';
-    proc.stdout.on('data', (d) => {
+    child.stdout.on('data', (d) => {
+      if (proc !== child) return;
       buf += d.toString();
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
@@ -106,12 +125,13 @@ function createCodexRuntime({ log } = {}) {
         dispatch(msg);
       }
     });
-    proc.stderr.on('data', (d) => say('[codex stderr] ' + d.toString().trim().slice(0, 400)));
-    proc.on('error', (e) => die('spawn error: ' + e.message));
-    proc.on('exit', (code, signal) => die(`codex exited (${signal || code})`));
-    ready = send('initialize', { clientInfo: { name: 'thoughtdag', title: 'ThoughtDAG', version: '0.5.0' }, capabilities: null })
-      .then(() => { write({ jsonrpc: '2.0', method: 'initialized', params: {} }); });
-    return ready;
+    child.stderr.on('data', (d) => say('[codex stderr] ' + d.toString().trim().slice(0, 400)));
+    const onFailure = (reason) => { if (proc === child) die(reason); };
+    child.on('error', (e) => onFailure('spawn error: ' + e.message));
+    child.stdin.on('error', (e) => { if (proc === child) stopServer('codex stdin closed: ' + e.message); });
+    child.on('exit', (code, signal) => onFailure(`codex exited (${signal || code})`));
+    await send('initialize', { clientInfo: { name: 'thoughtdag', title: 'ThoughtDAG', version: '0.5.0' }, capabilities: null });
+    if (proc !== child || !write({ jsonrpc: '2.0', method: 'initialized', params: {} })) throw new Error('codex stdin closed');
   }
 
   // the effort a turn ran at, as the rollout records it (turn_context.effort):
@@ -293,6 +313,18 @@ function createCodexRuntime({ log } = {}) {
   return {
     available: () => bin(),
 
+    async listThreads() {
+      await ensureServer();
+      const result = await send('thread/list', { limit: 200 }, THREAD_QUERY_MS);
+      return Array.isArray(result?.data) ? result.data : null;
+    },
+
+    async readThread(threadId) {
+      await ensureServer();
+      const result = await send('thread/read', { threadId, includeTurns: true }, THREAD_QUERY_MS);
+      return result?.thread ?? null;
+    },
+
     async models() {
       const b = await bin();
       if (!b) return { installed: false, models: [], default: null, searched: await searched() };
@@ -385,7 +417,11 @@ function createCodexRuntime({ log } = {}) {
       return true;
     },
 
-    shutdown() { clearInterval(retire); try { proc?.kill(); } catch { /* gone */ } proc = null; ready = null; },
+    shutdown() {
+      stopped = true;
+      clearInterval(retire);
+      stopServer('codex runtime is shut down');
+    },
   };
 }
 

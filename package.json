@@ -32,6 +32,7 @@
     "test:thinking": "node scripts/test-thinking.mjs",
     "test:harness-workspace": "node scripts/test-harness-workspace.mjs",
     "test:agent-launch": "node --test scripts/test-agent-launch.mjs",
+    "test:codex-session-atlas": "node --test scripts/test-codex-session-atlas.mjs",
     "test:claude-fork": "node scripts/test-claude-fork.mjs",
     "desktop:why": "esbuild cli/src/lib.ts --bundle --platform=node --format=esm --target=node20 --define:import.meta.env={} --outfile=desktop/why.mjs --log-level=warning"
   },
