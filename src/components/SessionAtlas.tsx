@@ -206,8 +206,9 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
       setCards(scanned);
       setChanges(diffAgainstWatermark(scanned));
       // Tier 2 enrichment, fire-and-forget: real thread names + fork
-      // lineage from the codex app-server; silence on any failure
-      void window.desktopSessions?.codexThreads?.().then((threads) => {
+      // lineage from the codex app-server; silence on any failure. Only
+      // when the scan found Codex sessions: asking starts the app-server.
+      if (scanned.some((c) => c.runner === 'codex')) void window.desktopSessions?.codexThreads?.().then((threads) => {
         if (!threads) return;
         setThreadNames(new Map(threads.filter((t) => t.name && t.sessionId).map((t) => [t.sessionId, t.name!])));
         setThreadForks(new Map(threads.filter((t) => t.forkedFromId && t.sessionId).map((t) => [t.sessionId, t.forkedFromId!])));
