@@ -60,9 +60,18 @@ try {
     assert(extractToolError({}) === undefined, 'empty object');
   });
 
-  test('extractToolError caps output length to 600 chars', () => {
-    const long = 'x'.repeat(1000);
-    assert(extractToolError(long).length === 600, 'truncated to 600 chars');
+  test('extractToolError keeps the start and the end of long output', () => {
+    const long = `${'x'.repeat(1000)}\nFAIL: 3 tests failed`;
+    const out = extractToolError(long);
+    assert(out.length <= 603, `kept to about 600 chars (${out.length})`);
+    assert(out.startsWith('xxx'), 'start kept');
+    assert(out.endsWith('FAIL: 3 tests failed'), 'end kept');
+  });
+
+  test('extractToolError reads MCP content blocks sent as JSON text', () => {
+    const json = JSON.stringify([{ type: 'text', text: 'tool failed: not found' }]);
+    assert(extractToolError(json) === 'tool failed: not found', 'JSON text blocks');
+    assert(extractToolError('[not json') === '[not json', 'bracketed plain text stays as is');
   });
 } finally {
   await vite.close();

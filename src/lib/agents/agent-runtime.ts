@@ -318,24 +318,46 @@ function toolQuery(name: string, args: unknown): string {
   return typeof first === 'string' ? first.slice(0, 120) : name;
 }
 
+const TOOL_ERROR_MAX = 600;
+
+/** Long tool output keeps its start and its end: a failing command usually says why last. */
+function clipToolError(raw: string): string | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (s.length <= TOOL_ERROR_MAX) return s;
+  const half = TOOL_ERROR_MAX / 2;
+  return `${s.slice(0, half)}\n…\n${s.slice(-half)}`;
+}
+
+function textBlocks(v: unknown): string | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const texts = v
+    .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string' ? (c as { text: string }).text.trim() : ''))
+    .filter(Boolean);
+  return texts.length > 0 ? texts.join('\n') : undefined;
+}
+
 /** Extract a concise displayable error string from a failed tool_execution_end result
- *  across all agent runtimes (plain strings from Claude Code/Codex, or structured
- *  content/error objects from Pi). */
+ *  across all agent runtimes (plain strings from Claude Code/Codex, the JSON text of
+ *  MCP content blocks, or structured content/error objects from Pi). */
 export function extractToolError(result: unknown): string | undefined {
   if (typeof result === 'string') {
     const s = result.trim();
-    return s ? s.slice(0, 600) : undefined;
+    if (s.startsWith('[')) {
+      try { const blocks = textBlocks(JSON.parse(s)); if (blocks) return clipToolError(blocks); } catch { /* plain text */ }
+    }
+    return clipToolError(s);
+  }
+  if (Array.isArray(result)) {
+    const blocks = textBlocks(result);
+    return blocks ? clipToolError(blocks) : undefined;
   }
   if (result && typeof result === 'object') {
     const obj = result as { error?: unknown; message?: unknown; content?: unknown };
-    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim().slice(0, 600);
-    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim().slice(0, 600);
-    if (Array.isArray(obj.content)) {
-      const texts = obj.content
-        .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string' ? (c as { text: string }).text.trim() : ''))
-        .filter(Boolean);
-      if (texts.length > 0) return texts.join('\n').slice(0, 600);
-    }
+    if (typeof obj.error === 'string' && obj.error.trim()) return clipToolError(obj.error);
+    if (typeof obj.message === 'string' && obj.message.trim()) return clipToolError(obj.message);
+    const blocks = textBlocks(obj.content);
+    if (blocks) return clipToolError(blocks);
   }
   return undefined;
 }

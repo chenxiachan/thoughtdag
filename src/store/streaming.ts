@@ -584,20 +584,25 @@ export async function runNodeGeneration(
     } else {
       // Real failure: details go to a toast, the node gets a Retry affordance
       const message = err instanceof Error ? err.message : t('toast.unknownError');
+      // What the failure banner keeps: the localized line where the toast gives one, else the
+      // provider's words, cut to a few lines (they can be long and carry local paths).
+      let detail = message;
       if (/no model configured/i.test(message)) {
         // The one failure with an obvious remedy: summon the key dialog
         // right here, with a localized line instead of the raw server text.
         toast('info', t('toast.noModelYet'));
+        detail = t('toast.noModelYet');
         useUiStore.getState().setApiKeyModalOpen(true);
       } else if (/429|too many requests|rate.?limit|quota/i.test(message)) {
         // Free tiers meter requests per minute — a pause fixes it, and the
         // raw provider text reads like a failure of the app rather than a
         // property of the free key. Say what it actually is.
         toast('info', t('toast.rateLimited'));
+        detail = t('toast.rateLimited');
       } else {
         toast('error', fmt(t('toast.generationFailed'), { message }));
       }
-      writeFinal(partial || t('node.failedPlaceholder'), true, message);
+      writeFinal(partial || t('node.failedPlaceholder'), true, detail.length > 600 ? `${detail.slice(0, 600)}…` : detail);
     }
     get().settleNode(nodeId);
   }

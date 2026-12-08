@@ -43,6 +43,8 @@ export async function buildViewerLink(nodes: ThoughtNode[], edges: ThoughtEdge[]
       data: {
         ...n.data,
         isLoading: false, isEditing: false, isEditingResponse: false, reasoning: undefined,
+        // A failure's raw reason can name local paths or endpoints; the link keeps only that it failed.
+        generationError: undefined,
         // Heavy asset bytes stay home: original PDF bytes, rendered page
         // images, a notebook's JSON and figures, and full-size image
         // originals would blow the URL past what address bars and share

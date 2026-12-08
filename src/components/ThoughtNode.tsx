@@ -1055,7 +1055,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
 
           {/* Failed generation: retry in place */}
           {data.generationFailed && !data.isLoading && (
-            <div className="mt-2 flex flex-col gap-1.5 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-100 dark:border-red-900/50 rounded-lg px-3 py-2">
+            <div className="mt-2 flex flex-col gap-1.5 text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-2">
               <div className="flex items-center gap-2">
                 <AlertTriangle size={14} strokeWidth={1.75} className="shrink-0" />
                 <span>{t('common.generationFailed')}</span>
@@ -1069,7 +1069,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
                 {!isViewerMode && (
                   <button
                     onClick={(e) => { e.stopPropagation(); editQuestion(id, data.question); }}
-                    className="ml-auto bg-card border border-red-200 dark:border-red-800/70 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-600 dark:text-red-300 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shrink-0"
+                    className="ml-auto bg-card border border-red-200 hover:bg-red-100 text-red-600 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shrink-0"
                   >
                     <RefreshCw size={12} strokeWidth={1.75} /> {t('common.retry')}
                   </button>
@@ -1077,7 +1077,7 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
               </div>
               {data.generationError && (
                 <p
-                  className="text-2xs text-red-700/90 dark:text-red-300/90 leading-relaxed break-words line-clamp-3 select-text"
+                  className="text-2xs text-red-700/90 leading-relaxed break-words line-clamp-3 select-text"
                   title={data.generationError}
                   data-generation-error
                 >
