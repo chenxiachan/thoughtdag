@@ -177,7 +177,8 @@ export function resolveDagArrowNav(
   nodes: ThoughtNode[],
   edges: ThoughtEdge[],
 ): string | undefined {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
+  // Hidden nodes (e.g. unlinked notes while notes are hidden) are not stops.
+  const byId = new Map(nodes.filter((n) => !n.hidden).map((n) => [n.id, n]));
   const cur = byId.get(selectedNodeId);
   if (!cur) return undefined;
 
@@ -241,7 +242,7 @@ export function resolveDagArrowNav(
         structural.filter((ed) => ed.source === parentId && byId.has(ed.target)).map((ed) => ed.target),
       ))
     : nodes
-        .filter((n) => n.data.stepKind !== 'frame'
+        .filter((n) => byId.has(n.id) && n.data.stepKind !== 'frame'
           && CONTENT_KINDS.has(n.data.stepKind ?? '') === isContent
           && !structural.some((ed) => ed.target === n.id))
         .map((n) => n.id);

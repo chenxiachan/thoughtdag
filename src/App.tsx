@@ -49,8 +49,7 @@ import { generateId, isImeComposing } from './utils';
 import { recapToNote, recapCamera } from './lib/recap';
 import type { Attachment, ThoughtNode as ThoughtNodeType, ThoughtEdge } from './types';
 import { processFile, FILE_INPUT_ACCEPT } from './lib/attachments';
-import { walkUpAncestors, partitionContext } from './lib/graph';
-import { resolveDagArrowNav, type DagArrowDirection } from './lib/graph';
+import { walkUpAncestors, partitionContext, resolveDagArrowNav, type DagArrowDirection } from './lib/graph';
 import { buildContext } from './store/context-builder';
 import { exportActiveParadigm, exportActiveProjectJson, exportEventLogCsv } from './lib/export';
 import { countTokens } from './utils';
@@ -756,14 +755,14 @@ function Canvas() {
       }
       {
         const target = e.target as HTMLElement;
-        const inField = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+        const inField = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable;
         const isArrow = e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight';
         // DAG navigation:
-        // - Outside text fields: plain arrows or Alt/Option + arrows
+        // - Outside text fields: plain arrows (Alt + left/right stays the browser's back/forward)
         // - Inside text fields (e.g. Focus Panel follow-up input): Cmd/Ctrl + Alt + arrows
         //   (keeps macOS Option+Arrow word/paragraph jump and Cmd+Arrow line jump intact)
         const allowDagNav = selectedNodeId && !isParadigm && isArrow && (
-          (!inField && !e.metaKey && !e.ctrlKey)
+          (!inField && !e.metaKey && !e.ctrlKey && !e.altKey)
           || (e.altKey && (e.metaKey || e.ctrlKey))
         );
         if (allowDagNav) {
@@ -1197,6 +1196,8 @@ function Canvas() {
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         deleteKeyCode={null}
+        // The app's own arrow keys walk the graph; React Flow's would also nudge the focused node 5px, outside undo.
+        disableKeyboardA11y
         fitView
         // Cull off-viewport nodes: a content-heavy canvas keeps dozens of
         // full markdown/KaTeX card DOMs mounted otherwise, and zoom/pan

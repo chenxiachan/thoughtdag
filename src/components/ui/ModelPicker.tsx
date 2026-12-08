@@ -45,13 +45,12 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
   const [effortStepFor, setEffortStepFor] = useState<string | null>(null);
   const agentEffort = useUiStore((s) => s.agentEffort);
   const [openRuntimes, setOpenRuntimes] = useState<Set<string>>(loadOpenRuntimes);
-  const [recentIds, setRecentIds] = useState<string[]>(loadRecentModels);
+  // Read from storage on each render of the open menu, so the canvas picker and a node's
+  // picker never overwrite each other's picks with a stale copy.
+  const recentIds = open ? loadRecentModels() : [];
   const recordRecent = (id: string) => {
-    setRecentIds((prev) => {
-      const next = [id, ...prev.filter((x) => x !== id)].slice(0, MAX_RECENT_MODELS);
-      try { localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-      return next;
-    });
+    const next = [id, ...loadRecentModels().filter((x) => x !== id)].slice(0, MAX_RECENT_MODELS);
+    try { localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next)); } catch { /* per-session then */ }
   };
   const toggleRuntime = (label: string) => setOpenRuntimes((prev) => { const next = new Set(prev); if (next.has(label)) next.delete(label); else next.add(label); try { localStorage.setItem(OPEN_RUNTIMES_KEY, JSON.stringify([...next])); } catch { /* per-session then */ } return next; });
   const rootRef = useRef<HTMLDivElement>(null);
@@ -189,7 +188,7 @@ export default function ModelPicker({ value, onChange, compact }: PickerProps) {
                     title={m.name}
                     className={`w-full text-left px-3 py-1 text-xs flex items-center gap-2 transition-colors hover:bg-wash ${m.id === activeId ? 'text-accent font-medium' : 'text-ink'}`}
                   >
-                    <span className="truncate flex-1">{m.name.replace(` (${m.provider})`, '')}</span>
+                    <span className={isAgentModel(m.id) ? 'flex-1 break-words leading-snug' : 'truncate flex-1'}>{m.name.replace(` (${m.provider})`, '')}</span>
                     {m.id === activeId && <Check size={13} strokeWidth={2} className="shrink-0" />}
                   </button>
                 ))}

@@ -35,6 +35,7 @@
     "test:codex-session-atlas": "node --test scripts/test-codex-session-atlas.mjs",
     "test:claude-fork": "node scripts/test-claude-fork.mjs",
     "test:scroll-memory": "node scripts/test-scroll-memory.mjs",
+    "test:dag-nav": "node scripts/test-dag-nav.mjs",
     "desktop:why": "esbuild cli/src/lib.ts --bundle --platform=node --format=esm --target=node20 --define:import.meta.env={} --outfile=desktop/why.mjs --log-level=warning"
   },
   "dependencies": {

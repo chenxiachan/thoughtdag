@@ -103,5 +103,11 @@ test('Root sibling navigation excludes frames and separates content roots from t
   assert(resolveDagArrowNav('note1', 'ArrowRight', nodes, []) === 'file1', 'note1 -> file1');
 });
 
+test('Hidden nodes are skipped', () => {
+  const hiddenNote = { ...mkNode('note-hidden', 300, 0, 'note'), hidden: true };
+  const nodes = [mkNode('note1', 0, 0, 'note'), hiddenNote, mkNode('note2', 600, 0, 'note')];
+  assert(resolveDagArrowNav('note1', 'ArrowRight', nodes, []) === 'note2', 'note1 -> note2, skipping the hidden note');
+});
+
 console.log(failures ? `\n${failures} failing` : '\nall passed');
 process.exit(failures ? 1 : 0);
