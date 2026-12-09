@@ -2,6 +2,7 @@ import type { Position } from '@xyflow/react';
 import type { ThoughtNode } from '../types';
 import { nodeHeight } from './layout';
 import { NODE_CSS_WIDTH } from './constants';
+import { activeSummary } from '../utils';
 
 // Collision-aware bezier routing, the light way: build the natural arc,
 // then — if it passes through any node card — try a few sideways "bends"
@@ -46,6 +47,7 @@ export function routeEdge(
   targetX: number, targetY: number, targetPosition: Position | undefined,
   sourceId: string, targetId: string,
   nodes: ThoughtNode[],
+  glyphTier = false,
 ): RoutedPath {
   // Horizontal edges carry fixed semantic anchors (source right edge →
   // target left edge). When the target's CENTER lies left of the source's
@@ -74,17 +76,37 @@ export function routeEdge(
   const p0: Pt = { x: sourceX, y: sourceY };
   const p3: Pt = { x: targetX, y: targetY };
   const dist = Math.hypot(targetX - sourceX, targetY - sourceY);
-  const offset = Math.min(Math.max(dist * 0.45, 40), 260);
+  const offset = glyphTier
+    ? Math.min(Math.max(dist * 0.35, 32), 200)
+    : Math.min(Math.max(dist * 0.45, 40), 260);
 
-  // Obstacles: every card except the two endpoints, inflated by MARGIN
+  // Obstacles: every card except the two endpoints (and background frames),
+  // inflated by MARGIN. At glyph tier, nodes render as centered seals/dots
+  // rather than full cards, so route around each seal's centered footprint.
   const obstacles = nodes
-    .filter((n) => n.id !== sourceId && n.id !== targetId)
-    .map((n) => ({
-      x1: n.position.x - MARGIN,
-      y1: n.position.y - MARGIN,
-      x2: n.position.x + (n.measured?.width ?? NODE_CSS_WIDTH) + MARGIN,
-      y2: n.position.y + nodeHeight(n) + MARGIN,
-    }));
+    .filter((n) => n.id !== sourceId && n.id !== targetId && n.data.stepKind !== 'frame')
+    .map((n) => {
+      const w = n.measured?.width ?? NODE_CSS_WIDTH;
+      const h = nodeHeight(n);
+      if (glyphTier) {
+        const sk = n.data.stepKind ?? '';
+        const isSeal = ['file', 'link', 'note'].includes(sk)
+          || !!n.data.isEvaluator
+          || !!n.data.digestOf
+          || !!n.data.summaryTypes?.[n.data.responseIndex]
+          || !!activeSummary(n.data);
+        const half = (isSeal ? 64 : 38) + MARGIN;
+        const cx = n.position.x + w / 2;
+        const cy = n.position.y + h / 2;
+        return { x1: cx - half, y1: cy - half, x2: cx + half, y2: cy + half };
+      }
+      return {
+        x1: n.position.x - MARGIN,
+        y1: n.position.y - MARGIN,
+        x2: n.position.x + w + MARGIN,
+        y2: n.position.y + h + MARGIN,
+      };
+    });
 
   // Unit normal to the straight source→target line, for sideways bending
   const nx = dist > 0 ? -(targetY - sourceY) / dist : 0;

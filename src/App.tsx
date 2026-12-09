@@ -972,6 +972,8 @@ function Canvas() {
     return out;
   }, [nodes, edges, annotationsHidden, searchHitIds, focusSets, selectedNodeId]);
 
+  const [isGlyphTier, setIsGlyphTier] = useState(false);
+
   const highlightedEdges = useMemo((): ThoughtEdge[] => {
     // Visual law: SOLID = structural (conversation, layout, cascade),
     // DASHED = bypass (references, watch). Explore branches are structural,
@@ -980,6 +982,9 @@ function Canvas() {
     // Theme mapping happens here too: storage keeps the canonical light hex
     // as the edge's semantic identity, the render layer resolves it against
     // the active theme — old backups need no migration.
+    // At glyph tier, edges thicken to stay legible at distance; scale down the
+    // strokeWidth-relative arrowhead marker so tips stay proportional to dots.
+    const markerSize = isGlyphTier ? { width: 11, height: 11 } : null;
     const base = edges.map((raw) => {
       const e = raw.data?.isBranchFromSelection
         ? { ...raw, animated: false, style: { ...raw.style, strokeDasharray: undefined } }
@@ -987,11 +992,13 @@ function Canvas() {
       const strokeSlot = typeof e.style?.stroke === 'string' ? LEGACY_EDGE_HEX[e.style.stroke.toUpperCase()] : undefined;
       const marker = e.markerEnd && typeof e.markerEnd === 'object' ? e.markerEnd : undefined;
       const markerSlot = typeof marker?.color === 'string' ? LEGACY_EDGE_HEX[marker.color.toUpperCase()] : undefined;
-      if (!strokeSlot && !markerSlot) return e;
+      if (!strokeSlot && !markerSlot && !markerSize) return e;
       return {
         ...e,
         ...(strokeSlot ? { style: { ...e.style, stroke: themePalette[strokeSlot] } } : {}),
-        ...(markerSlot && marker ? { markerEnd: { ...marker, color: themePalette[markerSlot] } } : {}),
+        ...(marker && (markerSlot || markerSize)
+          ? { markerEnd: { ...marker, ...(markerSlot ? { color: themePalette[markerSlot] } : {}), ...(markerSize ?? {}) } }
+          : {}),
       };
     });
     if (focusSets) {
@@ -1001,7 +1008,7 @@ function Canvas() {
             ...e,
             className: 'focus-e-path',
             style: { ...e.style, stroke: themePalette.accent, strokeWidth: 3.5, opacity: 1 },
-            markerEnd: { type: 'arrowclosed' as const, ...((e.markerEnd && typeof e.markerEnd === 'object') ? e.markerEnd : {}), color: themePalette.accent },
+            markerEnd: { type: 'arrowclosed' as const, ...((e.markerEnd && typeof e.markerEnd === 'object') ? e.markerEnd : {}), color: themePalette.accent, ...(markerSize ?? {}) },
             zIndex: 10,
             data: { ...e.data, focusRole: 'path' as const },
           };
@@ -1016,7 +1023,7 @@ function Canvas() {
             ...e,
             className: 'focus-e-down',
             style: { ...e.style, strokeWidth: 2.5, opacity: 0.85 },
-            markerEnd: { type: 'arrowclosed' as const, ...((e.markerEnd && typeof e.markerEnd === 'object') ? e.markerEnd : {}) },
+            markerEnd: { type: 'arrowclosed' as const, ...((e.markerEnd && typeof e.markerEnd === 'object') ? e.markerEnd : {}), ...(markerSize ?? {}) },
             zIndex: 5,
             data: { ...e.data, focusRole: 'down' as const },
           };
@@ -1035,7 +1042,7 @@ function Canvas() {
         return {
           ...e,
           style: { ...e.style, stroke: themePalette.trace, strokeWidth: 3.5, opacity: 1 },
-          markerEnd: { type: 'arrowclosed' as const, ...((e.markerEnd && typeof e.markerEnd === 'object') ? e.markerEnd : {}), color: themePalette.trace },
+          markerEnd: { type: 'arrowclosed' as const, ...((e.markerEnd && typeof e.markerEnd === 'object') ? e.markerEnd : {}), color: themePalette.trace, ...(markerSize ?? {}) },
           zIndex: 10,
         };
       }
@@ -1046,7 +1053,7 @@ function Canvas() {
         zIndex: 0,
       };
     });
-  }, [nodes, edges, selectedNodeIds, themePalette, focusSets]);
+  }, [nodes, edges, selectedNodeIds, themePalette, focusSets, isGlyphTier]);
 
   // The panel is an overlay — the canvas never resizes. When it opens (or
   // the selection moves while it is open) and the selected node would be
@@ -1212,7 +1219,7 @@ function Canvas() {
           type: 'smoothstep',
           animated: false,
           style: { stroke: themePalette.accent, strokeWidth: 2 },
-          markerEnd: { type: 'arrowclosed' as const, color: themePalette.accent, width: 18, height: 18 },
+          markerEnd: { type: 'arrowclosed' as const, color: themePalette.accent, width: isGlyphTier ? 11 : 18, height: isGlyphTier ? 11 : 18 },
         }}
         snapToGrid={paperTexture === 'grid'}
         snapGrid={[22, 22]}
@@ -1243,7 +1250,7 @@ function Canvas() {
         ) : (
           <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--canvas-dot)" />
         )}
-        <ZoomTierTag />
+        <ZoomTierTag onGlyphChange={setIsGlyphTier} />
         <ThoughtMapPill panelShiftWidth={panelOpen ? livePanelWidth : 0} />
         <TimelineBar />
         <Controls position="bottom-left" />
@@ -2215,12 +2222,13 @@ function ThoughtMapPill({ panelShiftWidth }: { panelShiftWidth: number }) {
 }
 
 // Must live inside <ReactFlow> to reach the flow store.
-function ZoomTierTag() {
+function ZoomTierTag({ onGlyphChange }: { onGlyphChange: (glyph: boolean) => void }) {
   const tier = useZoomTier();
   const zoom = useRfStore((s) => s.transform[2]);
   useEffect(() => {
+    onGlyphChange(tier === 'glyph');
     document.querySelector('.react-flow')?.setAttribute('data-zoom-tier', tier);
-  }, [tier]);
+  }, [tier, onGlyphChange]);
   useEffect(() => {
     (document.querySelector('.react-flow') as HTMLElement | null)?.style.setProperty('--tdag-zoom', String(zoom));
   }, [zoom]);
