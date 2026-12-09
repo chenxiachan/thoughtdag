@@ -1488,6 +1488,7 @@ export const en = {
   'obsidian.noteDuplicate': 'Already on canvas: {path}',
   'obsidian.noteTruncated': 'Note truncated at 200 KB: {name}',
   'obsidian.noteTruncatedNotice': 'Note truncated at 200 KB',
+  'obsidian.openFromTab': 'Open this canvas from the ThoughtDAG tab in Obsidian.',
   'vault.tier.L1': 'L1 Original',
   'vault.tier.L2': 'L2 Annotated',
   'vault.tier.L3': 'L3 Reference',

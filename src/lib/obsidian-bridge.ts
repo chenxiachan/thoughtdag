@@ -3,7 +3,12 @@
 // becomes a material card at the drop point, and the canvas follows the
 // host's light/dark theme. Only the Obsidian build installs it; everywhere
 // else installObsidianBridge is a no-op.
-import { IN_OBSIDIAN_FRAME, isAllowedObsidianOrigin, resolveObsidianHostOrigin } from './embedded';
+import {
+  IN_OBSIDIAN_FRAME,
+  isAllowedObsidianOrigin,
+  resolveObsidianHostOrigin,
+  setObsidianToken,
+} from './embedded';
 import { spawnContentNode } from './content';
 import { useAppearance } from './appearance';
 import { flushPendingWrites } from './persistence';
@@ -32,6 +37,11 @@ interface DropNoteMessage {
 interface ThemeMessage {
   type: 'thoughtdag:theme';
   theme?: 'light' | 'dark';
+}
+
+interface TokenMessage {
+  type: 'thoughtdag:token';
+  token?: string;
 }
 
 interface FlushMessage {
@@ -137,6 +147,7 @@ export function installObsidianBridge(flowPosAt: FlowPosAt): () => void {
     const data = event.data as
       | DropNoteMessage
       | ThemeMessage
+      | TokenMessage
       | FlushMessage
       | OpenApiKeysMessage
       | VaultStatusChangedMessage
@@ -145,6 +156,13 @@ export function installObsidianBridge(flowPosAt: FlowPosAt): () => void {
 
     if (data.type === 'thoughtdag:open-api-keys') {
       useUiStore.getState().setApiKeyModalOpen(true);
+      return;
+    }
+
+    if (data.type === 'thoughtdag:token' && typeof data.token === 'string' && data.token) {
+      // The host rotates the session token (bridge restart); keep the fetch
+      // wrapper and sessionStorage in sync without a full reload.
+      setObsidianToken(data.token);
       return;
     }
 

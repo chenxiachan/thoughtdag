@@ -1487,6 +1487,7 @@ export const zh: Record<keyof typeof en, string> = {
   'obsidian.noteDuplicate': '画布上已有此笔记：{path}',
   'obsidian.noteTruncated': '笔记超过 200 KB，已截断：{name}',
   'obsidian.noteTruncatedNotice': '笔记超过 200 KB，已截断',
+  'obsidian.openFromTab': '请从 Obsidian 的 ThoughtDAG 标签页打开此画布。',
   'vault.tier.L1': 'L1 原创',
   'vault.tier.L2': 'L2 批注',
   'vault.tier.L3': 'L3 外部参考',

@@ -1,4 +1,5 @@
 import { ItemView, Notice, TFile, TFolder, type WorkspaceLeaf } from 'obsidian';
+import { fmt, t } from './i18n';
 import type { VaultKnowledgeModule } from './knowledge/module';
 import type { BackendPreference, SourceTier, TierPreset } from './knowledge/types';
 
@@ -45,8 +46,8 @@ type DragClassification =
   | { kind: 'md'; files: TFile[]; skippedCount: number }
   | { kind: 'unsupported'; reason: 'folder' | 'non-md' };
 
-function currentObsidianTheme(): 'dark' | 'light' {
-  return document.body.classList.contains('theme-dark') ? 'dark' : 'light';
+function currentObsidianTheme(doc: Document): 'dark' | 'light' {
+  return doc.body.classList.contains('theme-dark') ? 'dark' : 'light';
 }
 
 function openExternalUrl(url: string): void {
@@ -89,7 +90,7 @@ export class ThoughtDAGView extends ItemView {
   }
 
   getDisplayText(): string {
-    return 'ThoughtDAG';
+    return t('viewDisplayText');
   }
 
   getIcon(): string {
@@ -99,12 +100,14 @@ export class ThoughtDAGView extends ItemView {
   async onOpen(): Promise<void> {
     this.contentEl.empty();
     this.contentEl.addClass('thoughtdag-view-content');
+    const viewWin = this.contentEl.win;
+    const viewDoc = this.contentEl.doc;
 
     const bridge = this.plugin.getBridgeInfo();
     if (!bridge) {
-      const msg = this.plugin.getBridgeError() ?? 'ThoughtDAG local bridge is not running.';
+      const msg = this.plugin.getBridgeError() ?? t('viewBridgeNotRunning');
       const errBox = this.contentEl.createDiv({ cls: 'thoughtdag-bridge-error' });
-      errBox.createEl('h3', { text: 'ThoughtDAG bridge unavailable' });
+      errBox.createEl('h3', { text: t('viewBridgeUnavailableTitle') });
       errBox.createEl('p', { text: msg });
       return;
     }
@@ -113,7 +116,7 @@ export class ThoughtDAGView extends ItemView {
       cls: 'thoughtdag-iframe is-loading',
     });
     iframe.setAttribute('allow', 'clipboard-read; clipboard-write');
-    iframe.setAttribute('title', 'ThoughtDAG Canvas');
+    iframe.setAttribute('title', t('viewIframeTitle'));
     this.iframe = iframe;
 
     const overlay = this.contentEl.createDiv({ cls: 'thoughtdag-drop-overlay' });
@@ -129,7 +132,7 @@ export class ThoughtDAGView extends ItemView {
 
     const tryMountIframe = () => {
       if (this.mounted || !this.iframe) return;
-      if (document.visibilityState === 'hidden') return;
+      if (viewDoc.visibilityState === 'hidden') return;
       if (this.contentEl.clientWidth <= 0 || this.contentEl.clientHeight <= 0) return;
 
       const info = this.plugin.getBridgeInfo();
@@ -140,8 +143,9 @@ export class ThoughtDAGView extends ItemView {
       this.resizeObserver?.disconnect();
       this.resizeObserver = null;
 
-      const theme = currentObsidianTheme();
+      const theme = currentObsidianTheme(viewDoc);
       this.iframe.src = `${info.url}/#obs-token=${encodeURIComponent(info.token)}&obs-theme=${theme}`;
+      this.syncTokenToViewStorage(info);
       fallbackRevealTimer = window.setTimeout(() => {
         this.iframe?.classList.remove('is-loading');
       }, 1500);
@@ -151,9 +155,9 @@ export class ThoughtDAGView extends ItemView {
     this.resizeObserver.observe(this.contentEl);
 
     const onVisibility = () => tryMountIframe();
-    document.addEventListener('visibilitychange', onVisibility);
+    viewDoc.addEventListener('visibilitychange', onVisibility);
     this.cleanups.push(() => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      viewDoc.removeEventListener('visibilitychange', onVisibility);
       clearFallbackTimer();
     });
 
@@ -175,6 +179,7 @@ export class ThoughtDAGView extends ItemView {
         clearFallbackTimer();
         this.iframe?.classList.remove('is-loading');
         this.postTheme();
+        this.postToken();
         this.flushQueuedNotes();
         if (this.pendingOpenApiKeys) {
           this.pendingOpenApiKeys = false;
@@ -217,8 +222,8 @@ export class ThoughtDAGView extends ItemView {
         void this.plugin.syncVaultPrefs({ tierPreset, backendPreference, activeKbId });
       }
     };
-    window.addEventListener('message', onMessage);
-    this.cleanups.push(() => window.removeEventListener('message', onMessage));
+    viewWin.addEventListener('message', onMessage);
+    this.cleanups.push(() => viewWin.removeEventListener('message', onMessage));
 
     const cssChangeRef = this.app.workspace.on('css-change', () => {
       this.postTheme();
@@ -314,15 +319,15 @@ export class ThoughtDAGView extends ItemView {
       if (classified.kind === 'unsupported') {
         new Notice(
           classified.reason === 'folder'
-            ? 'Folders cannot be dropped into ThoughtDAG. Drag Markdown (.md) notes instead.'
-            : 'Only Markdown (.md) notes can be dropped from Obsidian.',
+            ? t('viewDropFolder')
+            : t('viewDropNonMd'),
         );
         return;
       }
       if (classified.kind !== 'md' || !this.iframe) return;
 
       if (classified.skippedCount > 0) {
-        new Notice(`Skipped ${classified.skippedCount} non-Markdown item(s); only .md notes are dropped.`);
+        new Notice(fmt(t('viewDropSkipped'), { count: classified.skippedCount }));
       }
 
       const rect = this.iframe.getBoundingClientRect();
@@ -346,7 +351,12 @@ export class ThoughtDAGView extends ItemView {
             authorship: noteMeta?.authorship,
           });
         } catch (err) {
-          new Notice(`Failed to read note "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
+          new Notice(
+            fmt(t('viewNoteReadFailed'), {
+              name: file.name,
+              message: err instanceof Error ? err.message : String(err),
+            }),
+          );
         }
       }
     };
@@ -361,25 +371,25 @@ export class ThoughtDAGView extends ItemView {
       if (this.dragMode && e.buttons === 0) hideOverlay();
     };
 
-    window.addEventListener('dragstart', onWindowDragStart, true);
-    window.addEventListener('dragenter', onWindowDragStartOrOver, true);
-    window.addEventListener('dragover', onWindowDragStartOrOver, true);
-    window.addEventListener('dragend', onDragEnd, true);
-    window.addEventListener('blur', onWindowBlur);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('pointermove', onPointerMove, true);
+    viewWin.addEventListener('dragstart', onWindowDragStart, true);
+    viewWin.addEventListener('dragenter', onWindowDragStartOrOver, true);
+    viewWin.addEventListener('dragover', onWindowDragStartOrOver, true);
+    viewWin.addEventListener('dragend', onDragEnd, true);
+    viewWin.addEventListener('blur', onWindowBlur);
+    viewWin.addEventListener('keydown', onKeyDown, true);
+    viewWin.addEventListener('pointermove', onPointerMove, true);
     overlay.addEventListener('dragenter', onOverlayDragEnter);
     overlay.addEventListener('dragover', onOverlayDragOver);
     overlay.addEventListener('drop', (e) => { void onOverlayDrop(e); });
 
     this.cleanups.push(() => {
-      window.removeEventListener('dragstart', onWindowDragStart, true);
-      window.removeEventListener('dragenter', onWindowDragStartOrOver, true);
-      window.removeEventListener('dragover', onWindowDragStartOrOver, true);
-      window.removeEventListener('dragend', onDragEnd, true);
-      window.removeEventListener('blur', onWindowBlur);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('pointermove', onPointerMove, true);
+      viewWin.removeEventListener('dragstart', onWindowDragStart, true);
+      viewWin.removeEventListener('dragenter', onWindowDragStartOrOver, true);
+      viewWin.removeEventListener('dragover', onWindowDragStartOrOver, true);
+      viewWin.removeEventListener('dragend', onDragEnd, true);
+      viewWin.removeEventListener('blur', onWindowBlur);
+      viewWin.removeEventListener('keydown', onKeyDown, true);
+      viewWin.removeEventListener('pointermove', onPointerMove, true);
     });
 
     requestAnimationFrame(() => tryMountIframe());
@@ -434,7 +444,24 @@ export class ThoughtDAGView extends ItemView {
   }
 
   private postTheme(): void {
-    this.postToIframe({ type: 'thoughtdag:theme', theme: currentObsidianTheme() });
+    this.postToIframe({ type: 'thoughtdag:theme', theme: currentObsidianTheme(this.contentEl.doc) });
+  }
+
+  private postToken(): void {
+    const info = this.plugin.getBridgeInfo();
+    if (!info) return;
+    this.postToIframe({ type: 'thoughtdag:token', token: info.token });
+    this.syncTokenToViewStorage(info);
+  }
+
+  private syncTokenToViewStorage(info: BridgeRuntimeInfo): void {
+    try {
+      const win = this.contentEl.win;
+      if (new URL(info.url).origin !== win.location.origin) return;
+      win.sessionStorage.setItem('thoughtdag.obsidian.token', info.token);
+    } catch {
+      /* cross-origin storage or storage disabled */
+    }
   }
 
   private sendOrQueueNote(note: PendingNote): void {

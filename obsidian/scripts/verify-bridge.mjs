@@ -277,6 +277,7 @@ try {
                 export const OBSIDIAN_HOST_ORIGIN = 'app://obsidian.md';
                 export const isAllowedObsidianOrigin = () => false;
                 export const resolveObsidianHostOrigin = () => 'app://obsidian.md';
+                export const setObsidianToken = () => {};
                 export const spawnContentNode = () => '';
                 export const useAppearance = { getState: () => ({ lighting: 'light', setLighting: () => {} }) };
                 export const flushPendingWrites = async () => {};
@@ -1137,7 +1138,10 @@ try {
       assert.equal(occupiedPlugin.getBridgeInfo(), null, 'Plugin must refuse silent fallback when configured port is in use');
       assert.equal(occupiedPlugin.settings.port, pluginOccupiedPort, 'Persisted port must remain untouched');
       const errMsg = occupiedPlugin.getBridgeError() || '';
-      assert.ok(errMsg.includes(String(pluginOccupiedPort)) && /already in use/i.test(errMsg), `Expected EADDRINUSE message, got: ${errMsg}`);
+      assert.ok(
+        errMsg.includes(String(pluginOccupiedPort)) && /already in use|已被占用/.test(errMsg),
+        `Expected localized EADDRINUSE message, got: ${errMsg}`,
+      );
       assert.ok(notices.some((n) => n.includes(String(pluginOccupiedPort))), `Expected Notice mentioning port ${pluginOccupiedPort}, got: ${JSON.stringify(notices)}`);
       occupiedPlugin.onunload();
       recordPass('Port EADDRINUSE refusal (ThoughtDAGPlugin)', `refused silent port slide for occupied port ${pluginOccupiedPort}`);
@@ -1164,6 +1168,32 @@ try {
       const cssListeners = new Set();
       const createdIframes = [];
       const flushCalls = [];
+      const contentWinListeners = new Map();
+      const contentDocListeners = new Map();
+      const postedMessages = [];
+      let darkMode = false;
+
+      const contentWin = {
+        addEventListener: (t, fn) => {
+          if (!contentWinListeners.has(t)) contentWinListeners.set(t, new Set());
+          contentWinListeners.get(t).add(fn);
+        },
+        removeEventListener: (t, fn) => contentWinListeners.get(t)?.delete(fn),
+        setTimeout: (...args) => setTimeout(...args),
+        clearTimeout: (id) => clearTimeout(id),
+      };
+      const contentDoc = {
+        visibilityState: 'visible',
+        body: { classList: { contains: (c) => darkMode && c === 'theme-dark' } },
+        addEventListener: (t, fn) => {
+          if (!contentDocListeners.has(t)) contentDocListeners.set(t, new Set());
+          contentDocListeners.get(t).add(fn);
+        },
+        removeEventListener: (t, fn) => contentDocListeners.get(t)?.delete(fn),
+      };
+      const dispatchViewEvent = (type, ev = {}) => {
+        for (const fn of [...(contentWinListeners.get(type) ?? [])]) fn(ev);
+      };
 
       const makeMockEl = (tag) => {
         const listeners = new Map();
@@ -1174,6 +1204,8 @@ try {
           clientHeight: 600,
           dataset: {},
           style: {},
+          win: contentWin,
+          doc: contentDoc,
           classList: {
             add: (...cs) => cs.forEach((c) => classes.add(c)),
             remove: (...cs) => cs.forEach((c) => classes.delete(c)),
@@ -1185,6 +1217,9 @@ try {
             listeners.get(type).add(fn);
           },
           removeEventListener: (type, fn) => listeners.get(type)?.delete(fn),
+          dispatchEvent: (type, ev = {}) => {
+            for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
+          },
           empty: () => {},
           addClass: (c) => classes.add(c),
           createDiv: (opts = {}) => {
@@ -1204,6 +1239,7 @@ try {
           let iframeOrigin = '';
           const cw = {
             postMessage: (msg, targetOrigin) => {
+              postedMessages.push({ msg, targetOrigin });
               if (msg?.type === 'thoughtdag:flush') {
                 flushCalls.push({
                   msg,
@@ -1214,7 +1250,7 @@ try {
                 // Simulate Chromium's targetOrigin gate: drop cross-origin postMessage silently
                 if (targetOrigin === iframeOrigin) {
                   queueMicrotask(() => {
-                    for (const fn of windowListeners.get('message') ?? []) {
+                    for (const fn of contentWinListeners.get('message') ?? []) {
                       fn({ source: cw, origin: iframeOrigin, data: { type: 'thoughtdag:flushed', id: msg.id } });
                     }
                   });
@@ -1236,7 +1272,7 @@ try {
       };
 
       const dispatchWinMessage = (ev) => {
-        for (const fn of [...(windowListeners.get('message') ?? [])]) fn(ev);
+        for (const fn of [...(contentWinListeners.get('message') ?? [])]) fn(ev);
       };
 
       globalThis.window = {
@@ -1302,6 +1338,12 @@ try {
           origin: `http://127.0.0.1:${restartPort1}`,
           data: { type: 'thoughtdag:ready' },
         });
+        assert.equal((contentWinListeners.get('message')?.size ?? 0), 1, 'view must receive thoughtdag:ready from its own window');
+        assert.equal((windowListeners.get('message')?.size ?? 0), 0, 'message listener must not attach to the global window');
+        assert.equal((contentDocListeners.get('visibilitychange')?.size ?? 0), 1, 'visibilitychange must be scoped to the view document');
+        for (const type of ['dragstart', 'dragenter', 'dragover', 'dragend', 'blur', 'keydown', 'pointermove']) {
+          assert.equal((windowListeners.get(type)?.size ?? 0), 0, `${type} listener must not attach to the global window`);
+        }
 
         restartPlugin.settings.port = restartPort2;
         await restartPlugin.restartBridge();
@@ -1322,6 +1364,66 @@ try {
         assert.equal(createdIframes.length, 2, 'View must reopen on new bridge');
         assert.equal(new URL(createdIframes[1].src).origin, `http://127.0.0.1:${restartPort2}`);
         assert.equal(cssListeners.size, 1, 'css-change listener must not leak across restart');
+        assert.equal((contentWinListeners.get('message')?.size ?? 0), 1, 'reopened view must re-attach message listener in its own window');
+        assert.equal((contentDocListeners.get('visibilitychange')?.size ?? 0), 1, 'reopened view must re-attach visibilitychange listener');
+        for (const type of ['dragstart', 'dragenter', 'dragover', 'dragend', 'blur', 'keydown', 'pointermove']) {
+          assert.equal((contentWinListeners.get(type)?.size ?? 0), 1, `${type} listener must be scoped to the view window`);
+        }
+
+        const secondIframe = createdIframes[1];
+        dispatchWinMessage({
+          source: secondIframe.contentWindow,
+          origin: `http://127.0.0.1:${restartPort2}`,
+          data: { type: 'thoughtdag:ready' },
+        });
+
+        // Theme switching in the floating window reaches the iframe through the view window.
+        darkMode = true;
+        for (const fn of [...cssListeners]) fn();
+        assert.ok(
+          postedMessages.some((p) => p.msg?.type === 'thoughtdag:theme' && p.msg.theme === 'dark'),
+          'css-change must post the theme through the view window',
+        );
+        darkMode = false;
+
+        // Drag a Markdown note from the view window into the floating window.
+        const mdFile = new MockTFile();
+        mdFile.extension = 'md';
+        mdFile.basename = 'Dropped';
+        mdFile.path = 'Dropped.md';
+        mdFile.name = 'Dropped.md';
+        mdFile.stat = { mtime: 1 };
+        mockApp.dragManager = { draggable: { type: 'file', file: mdFile } };
+        mockApp.vault.cachedRead = async () => '# Dropped\n\nBody.';
+        const overlay = view.overlay;
+        assert.ok(overlay, 'view overlay exists');
+        dispatchViewEvent('dragenter', { preventDefault() {} });
+        assert.ok(overlay.classList.contains('is-active'), 'dragenter in the view window must show the drop overlay');
+        overlay.dispatchEvent('drop', {
+          preventDefault() {},
+          stopPropagation() {},
+          clientX: 12,
+          clientY: 34,
+          dataTransfer: {},
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        const dropMsg = postedMessages.find((p) => p.msg?.type === 'thoughtdag:drop-note');
+        assert.ok(dropMsg, 'dropping a .md note in the view window must post thoughtdag:drop-note');
+        assert.equal(dropMsg.msg.title, 'Dropped');
+        assert.equal(dropMsg.msg.path, 'Dropped.md');
+        assert.ok(!overlay.classList.contains('is-active'), 'drop must dismiss the overlay');
+
+        dispatchViewEvent('dragenter', { preventDefault() {} });
+        assert.ok(overlay.classList.contains('is-active'), 'second dragenter must re-arm the overlay');
+        dispatchViewEvent('keydown', { key: 'Escape' });
+        assert.ok(!overlay.classList.contains('is-active'), 'Escape must dismiss the drop overlay');
+
+        await view.onClose();
+        assert.equal((contentWinListeners.get('message')?.size ?? 0), 0, 'onClose must remove the message listener');
+        assert.equal((contentDocListeners.get('visibilitychange')?.size ?? 0), 0, 'onClose must remove the visibilitychange listener');
+        for (const type of ['dragstart', 'dragenter', 'dragover', 'dragend', 'blur', 'keydown', 'pointermove']) {
+          assert.equal((contentWinListeners.get(type)?.size ?? 0), 0, `onClose must remove the ${type} listener`);
+        }
 
         const oldPortFree = await new Promise((resolveBind, rejectBind) => {
           const s = net.createServer();
@@ -6813,6 +6915,234 @@ try {
       globalThis.localStorage = prevLocalStorage;
       globalThis.requestAnimationFrame = prevRaf;
     }
+  }
+
+  // 5u. Item 74: floating-window-scoped view listeners, Obsidian token
+  //     persistence across iframe reload, and plugin EN/ZH i18n parity.
+  {
+    // ---- Part A: src/lib/embedded.ts token persistence ----
+    const embeddedBundleItem74 = resolve(tmpWork, 'embedded-item74.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(repo, 'src/lib/embedded.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      define: { 'import.meta.env': JSON.stringify({ VITE_OBSIDIAN_PLUGIN: '1' }) },
+      outfile: embeddedBundleItem74,
+      logLevel: 'warning',
+    });
+
+    const makeMemStore = () => {
+      const m = new Map();
+      return {
+        getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null),
+        setItem: (k, v) => { m.set(String(k), String(v)); },
+        removeItem: (k) => { m.delete(String(k)); },
+        clear: () => { m.clear(); },
+        key: (i) => [...m.keys()][i] ?? null,
+        get length() { return m.size; },
+      };
+    };
+
+    const savedTokenGlobals = {
+      window: globalThis.window,
+      sessionStorage: globalThis.sessionStorage,
+    };
+    const tokenStore = makeMemStore();
+    const tokenOrigin = 'http://127.0.0.1:9333';
+    const tokenHistory = [];
+    let tokenHash = '';
+
+    const makeTokenWindow = () => ({
+      location: {
+        protocol: 'http:',
+        host: '127.0.0.1:9333',
+        hostname: '127.0.0.1',
+        port: '9333',
+        pathname: '/',
+        search: '',
+        get hash() { return tokenHash; },
+        origin: tokenOrigin,
+        href: `${tokenOrigin}/${tokenHash}`,
+      },
+      history: {
+        replaceState: (_s, _t, url) => {
+          tokenHistory.push(url);
+          const hashAt = typeof url === 'string' ? url.indexOf('#') : -1;
+          tokenHash = hashAt >= 0 ? url.slice(hashAt) : '';
+        },
+      },
+      sessionStorage: tokenStore,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    globalThis.sessionStorage = tokenStore;
+    globalThis.window = makeTokenWindow();
+
+    const consoleCaptured = [];
+    const origConsole = { ...console };
+    ['log', 'info', 'warn', 'error', 'debug'].forEach((level) => {
+      console[level] = (...args) => { consoleCaptured.push(args.map((a) => String(a)).join(' ')); };
+    });
+
+    try {
+      const token = randomBytes(16).toString('hex');
+      tokenHash = `#obs-token=${token}&obs-theme=dark`;
+      const first = await import(`${pathToFileURL(embeddedBundleItem74).href}?item74=1`);
+      assert.equal(first.consumeObsidianToken(), token, 'hash token must be consumed');
+      assert.equal(tokenStore.getItem('thoughtdag.obsidian.token'), token, 'hash token must be persisted to sessionStorage');
+      assert.equal(tokenHash, '', 'obs hash must be stripped from the URL');
+
+      // Simulate iframe location.reload(): fresh module evaluation, no hash.
+      const second = await import(`${pathToFileURL(embeddedBundleItem74).href}?item74=2`);
+      assert.equal(second.consumeObsidianToken(), token, 'token must be restored from sessionStorage after reload');
+
+      // No hash and no stored token: the canvas must not get a usable token.
+      tokenStore.removeItem('thoughtdag.obsidian.token');
+      const third = await import(`${pathToFileURL(embeddedBundleItem74).href}?item74=3`);
+      assert.equal(third.consumeObsidianToken(), null, 'missing hash and storage must yield no token');
+
+      // Token rotation must be applied and persisted.
+      const rotated = 'rotated-' + randomBytes(8).toString('hex');
+      third.setObsidianToken(rotated);
+      assert.equal(third.getObsidianToken(), rotated, 'setObsidianToken must update the active token');
+      assert.equal(tokenStore.getItem('thoughtdag.obsidian.token'), rotated, 'setObsidianToken must persist rotation');
+
+      assert.ok(
+        !consoleCaptured.some((line) => line.includes(token) || line.includes(rotated)),
+        'the Obsidian token must never appear in logs',
+      );
+    } finally {
+      ['log', 'info', 'warn', 'error', 'debug'].forEach((level) => {
+        console[level] = origConsole[level];
+      });
+      for (const [k, v] of Object.entries(savedTokenGlobals)) {
+        if (v === undefined) delete globalThis[k];
+        else globalThis[k] = v;
+      }
+    }
+
+    // Restored token must keep authenticating /api/models after a simulated reload.
+    {
+      const restoredToken = randomBytes(16).toString('hex');
+      tokenStore.setItem('thoughtdag.obsidian.token', restoredToken);
+      tokenHash = '';
+      globalThis.sessionStorage = tokenStore;
+      globalThis.window = makeTokenWindow();
+      try {
+        const restored = await import(`${pathToFileURL(embeddedBundleItem74).href}?item74=4`);
+        const restoredValue = restored.consumeObsidianToken();
+        assert.equal(restoredValue, restoredToken, 'stored token must be restored on reload');
+        const tokenBridge = await startBridgeServer({
+          port: await getFreePort(),
+          sessionToken: restoredToken,
+          assets: syntheticAssets,
+        });
+        try {
+          const modelsRes = await fetch(`${tokenBridge.url}/api/models`, {
+            headers: { 'X-ThoughtDAG-Token': restored.getObsidianToken() ?? '' },
+          });
+          assert.equal(modelsRes.status, 200, 'restored token must keep /api/models at 200');
+        } finally {
+          tokenBridge.stop();
+        }
+      } finally {
+        for (const [k, v] of Object.entries(savedTokenGlobals)) {
+          if (v === undefined) delete globalThis[k];
+          else globalThis[k] = v;
+        }
+      }
+    }
+
+    // ---- Part B: plugin obsidian/src/i18n.ts EN/ZH parity & rendering ----
+    const pluginI18nBundle = resolve(tmpWork, 'obsidian-i18n-item74.mjs');
+    await esbuild.build({
+      entryPoints: [resolve(obsidianDir, 'src/i18n.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile: pluginI18nBundle,
+      logLevel: 'warning',
+    });
+    const pluginI18n = await import(pathToFileURL(pluginI18nBundle).href);
+    const pluginEn = pluginI18n.en;
+    const pluginZh = pluginI18n.zh;
+    const pluginT = pluginI18n.t;
+    const pluginGetLocale = pluginI18n.getLocale;
+
+    const pluginEnKeys = Object.keys(pluginEn).sort();
+    const pluginZhKeys = Object.keys(pluginZh).sort();
+    assert.deepEqual(pluginEnKeys, pluginZhKeys, 'plugin i18n en/zh key sets must match');
+    for (const k of pluginEnKeys) {
+      assert.ok(typeof pluginEn[k] === 'string' && pluginEn[k].length > 0, `plugin en.${k} must be a non-empty string`);
+      assert.ok(typeof pluginZh[k] === 'string' && pluginZh[k].length > 0, `plugin zh.${k} must be a non-empty string`);
+    }
+
+    const savedI18nGlobals = {
+      localStorage: globalThis.localStorage,
+      moment: globalThis.moment,
+    };
+    const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language: 'en-US' } });
+    const i18nStore = makeMemStore();
+    i18nStore.setItem('language', 'zh-CN');
+    globalThis.localStorage = i18nStore;
+    assert.equal(pluginGetLocale(), 'zh');
+    assert.equal(pluginT('mainRibbonOpen'), pluginZh.mainRibbonOpen, 'Chinese Obsidian renders Chinese plugin text');
+    assert.equal(pluginT('viewBridgeUnavailableTitle'), pluginZh.viewBridgeUnavailableTitle);
+
+    i18nStore.setItem('language', 'en-US');
+    globalThis.localStorage = i18nStore;
+    assert.equal(pluginGetLocale(), 'en');
+    assert.equal(pluginT('mainRibbonOpen'), pluginEn.mainRibbonOpen, 'English Obsidian renders English plugin text');
+
+    delete globalThis.localStorage;
+    globalThis.moment = { locale: () => 'zh-cn' };
+    assert.equal(pluginGetLocale(), 'zh', 'moment.locale() must select Chinese when localStorage is absent');
+    delete globalThis.moment;
+    assert.equal(pluginGetLocale(), 'en', 'non-Chinese environment must default to English');
+    for (const [k, v] of Object.entries(savedI18nGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+    if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);
+    else delete globalThis.navigator;
+
+    // ---- Part C: static contract on the three plugin sources ----
+    const mainSrc = readFileSync(resolve(obsidianDir, 'src/main.ts'), 'utf8');
+    const viewSrc = readFileSync(resolve(obsidianDir, 'src/view.ts'), 'utf8');
+    const settingsSrc = readFileSync(resolve(obsidianDir, 'src/settings-tab.ts'), 'utf8');
+
+    assert.ok(mainSrc.includes("t('mainRibbonOpen')"), 'main.ts ribbon text must use plugin i18n');
+    assert.ok(mainSrc.includes("t('mainCommandOpenCanvas')"), 'main.ts command name must use plugin i18n');
+    assert.ok(viewSrc.includes("t('viewBridgeUnavailableTitle')"), 'view.ts bridge title must use plugin i18n');
+    assert.ok(viewSrc.includes("t('viewDropFolder')"), 'view.ts drop notice must use plugin i18n');
+    assert.ok(!mainSrc.includes("'Open ThoughtDAG'"), 'raw English user text must be replaced in main.ts');
+    assert.ok(!viewSrc.includes("'ThoughtDAG bridge unavailable'"), 'raw English user text must be replaced in view.ts');
+    assert.ok(settingsSrc.includes("from './i18n'"), 'settings-tab.ts must source labels from obsidian/src/i18n.ts');
+    assert.ok(!/^const EN_LABELS/m.test(settingsSrc), 'EN_LABELS must move out of settings-tab.ts');
+
+    const usedKeys = new Set();
+    for (const src of [mainSrc, viewSrc, settingsSrc]) {
+      for (const m of src.matchAll(/\bt\(\s*['"]([^'"]+)['"]/g)) usedKeys.add(m[1]);
+    }
+    for (const k of usedKeys) {
+      assert.ok(k in pluginEn && k in pluginZh, `plugin i18n key '${k}' must exist in en and zh dictionaries`);
+    }
+
+    assert.ok(viewSrc.includes('thoughtdag:token'), 'view.ts must push a rotated token to the iframe');
+    assert.ok(viewSrc.includes('sessionStorage'), 'view.ts must sync the token to same-origin sessionStorage');
+    const embeddedSrc = readFileSync(resolve(repo, 'src/lib/embedded.ts'), 'utf8');
+    assert.ok(embeddedSrc.includes('sessionStorage'), 'embedded.ts must persist the Obsidian token');
+    const obsidianBridgeSrc = readFileSync(resolve(repo, 'src/lib/obsidian-bridge.ts'), 'utf8');
+    assert.ok(obsidianBridgeSrc.includes('setObsidianToken'), 'SPA must accept thoughtdag:token messages');
+    const mainTsxSrc = readFileSync(resolve(repo, 'src/main.tsx'), 'utf8');
+    assert.ok(mainTsxSrc.includes("t('obsidian.openFromTab')"), 'SPA must render a localized token-missing hint');
+
+    recordPass('Item 74: scoped view listeners, token persistence & plugin i18n', `listeners on view win/doc only, token in sessionStorage survives reload, EN/ZH plugin parity (${pluginEnKeys.length} keys)`);
   }
 
   console.log(`\nALL ${results.length} VERIFICATION CHECKS PASSED`);

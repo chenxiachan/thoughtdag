@@ -18,6 +18,7 @@ import {
   mergeSearchSettings,
   type SearchSettings,
 } from './search/types';
+import { fmt, t } from './i18n';
 import { ThoughtDAGSettingTab, type SettingsHostPlugin } from './settings-tab';
 import { ThoughtDAGView, VIEW_TYPE_THOUGHTDAG, type BridgeRuntimeInfo, type ThoughtDAGHostPlugin } from './view';
 
@@ -131,13 +132,13 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
 
     this.registerView(VIEW_TYPE_THOUGHTDAG, (leaf) => new ThoughtDAGView(leaf, this));
 
-    this.addRibbonIcon('git-branch', 'Open ThoughtDAG', () => {
+    this.addRibbonIcon('git-branch', t('mainRibbonOpen'), () => {
       void this.activateView();
     });
 
     this.addCommand({
       id: 'open-thoughtdag',
-      name: 'Open ThoughtDAG canvas',
+      name: t('mainCommandOpenCanvas'),
       callback: () => {
         void this.activateView();
       },
@@ -270,12 +271,12 @@ export default class ThoughtDAGPlugin extends Plugin implements ThoughtDAGHostPl
       const code = (err as NodeJS.ErrnoException)?.code;
       const msg =
         code === 'EADDRINUSE'
-          ? `Port ${port} is already in use. Free port ${port} or change it in ThoughtDAG settings (export .thoughtdag.json first).`
+          ? fmt(t('mainPortInUse'), { port })
           : err instanceof Error
             ? err.message
             : String(err);
       this.bridgeError = msg;
-      new Notice(`ThoughtDAG: ${msg}`, 8000);
+      new Notice(`${t('mainBridgeErrorPrefix')}: ${msg}`, 8000);
     }
   }
 

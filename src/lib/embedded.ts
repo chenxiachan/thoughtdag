@@ -26,21 +26,75 @@ function readInitialObsidianHash(): { token: string | null; theme: 'light' | 'da
   return { token, theme };
 }
 
+/** sessionStorage key that carries the bridge token across an iframe reload. */
+export const OBSIDIAN_TOKEN_STORAGE_KEY = 'thoughtdag.obsidian.token';
+
+function readObsidianHashToken(): string | null {
+  if (!IN_OBSIDIAN || typeof window === 'undefined') return null;
+  const raw = window.location.hash;
+  if (!raw.startsWith('#obs-')) return null;
+  return new URLSearchParams(raw.slice(1)).get('obs-token') || null;
+}
+
+function obsidianStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) return window.sessionStorage;
+    if (typeof sessionStorage !== 'undefined') return sessionStorage;
+  } catch {
+    /* storage disabled or cross-origin */
+  }
+  return null;
+}
+
+function readStoredObsidianToken(): string | null {
+  try {
+    return obsidianStorage()?.getItem(OBSIDIAN_TOKEN_STORAGE_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredObsidianToken(token: string | null): void {
+  try {
+    const storage = obsidianStorage();
+    if (!storage) return;
+    if (token) storage.setItem(OBSIDIAN_TOKEN_STORAGE_KEY, token);
+    else storage.removeItem(OBSIDIAN_TOKEN_STORAGE_KEY);
+  } catch {
+    /* storage disabled or cross-origin */
+  }
+}
+
 const initialObsidianHash = readInitialObsidianHash();
-let pendingObsidianToken: string | null = initialObsidianHash.token;
+let activeObsidianToken: string | null = null;
 
 /** Initial host theme captured before the hash is cleared, preventing a white flash on dark launch. */
 export const OBSIDIAN_INITIAL_THEME: 'light' | 'dark' | null = initialObsidianHash.theme;
 
-/** Read the one-time bridge token into a closure and strip the `#obs-*` hash from the URL. */
+/** Read the bridge token, preferring a fresh `#obs-*` hash and falling back to sessionStorage. */
 export function consumeObsidianToken(): string | null {
   if (!IN_OBSIDIAN || typeof window === 'undefined') return null;
-  const token = pendingObsidianToken;
-  pendingObsidianToken = null;
+  const hashToken = readObsidianHashToken();
+  const token = hashToken ?? readStoredObsidianToken();
+  activeObsidianToken = token;
+  if (hashToken) writeStoredObsidianToken(hashToken);
   if (window.location.hash.startsWith('#obs-')) {
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
   }
   return token;
+}
+
+/** Current in-memory token, falling back to sessionStorage when not yet consumed. */
+export function getObsidianToken(): string | null {
+  if (!IN_OBSIDIAN) return null;
+  return activeObsidianToken ?? readStoredObsidianToken();
+}
+
+/** Apply a rotated token (from a host postMessage) and keep sessionStorage in sync. */
+export function setObsidianToken(token: string | null): void {
+  if (!IN_OBSIDIAN) return;
+  activeObsidianToken = token;
+  writeStoredObsidianToken(token);
 }
 
 export const OBSIDIAN_HOST_ORIGIN = 'app://obsidian.md';
