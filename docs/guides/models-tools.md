@@ -16,7 +16,7 @@ Each answer version records the model that produced it. Local models can run wit
 
 Every ask box has **web search** and **scholarly search** switches. They determine which retrieval capabilities the generation may use; the model still decides whether to call them for the question. Search progress and supported references remain with the answer. Enable only the tools needed for the current task.
 
-Developers who need additional tools can configure local or remote MCP servers in `mcp.config.json`. Supported transports include stdio and URL-based connections. Tool availability changes **what the model may call**; it does not change which graph paths enter the request. See [Connection mechanism for developers](/setup#connection-mechanism-for-developers).
+Developers who need additional tools can configure local or remote MCP servers in `mcp.config.json`. Supported transports include stdio and URL-based connections. Tool availability changes **what the model may call**; it does not change which graph paths enter the request. See [Connection mechanism for developers](/setup#connection-mechanism-for-developers). `mcp.config.example.json` includes a commented remote example for Floo, which lets an agent build and run production web apps (hosting, Postgres, auth, scheduled jobs and storage) through MCP.
 
 ## Apply a node role
 
