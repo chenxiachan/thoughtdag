@@ -15,6 +15,12 @@
       "//": "Full web-page reading (needs uv: brew install uv)",
       "command": "uvx",
       "args": ["mcp-server-fetch"]
+    },
+    "//floo": {
+      "//": "Floo - build and run production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP (replace <FLOO_KEY> with your Floo API key; rename to 'floo' to enable)",
+      "type": "http",
+      "url": "https://api.getfloo.com/mcp",
+      "headers": { "Authorization": "Bearer <FLOO_KEY>" }
     }
   }
 }
