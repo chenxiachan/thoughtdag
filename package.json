@@ -13,6 +13,7 @@
     "test:layout": "node scripts/test-layout.mjs",
     "test:backup": "node scripts/test-backup-write.mjs",
     "test:inject-source": "node scripts/test-inject-source.mjs",
+    "test:dsh-host-compat": "node scripts/test-dsh-host-compat.mjs",
     "test:undo": "node scripts/test-undo.mjs",
     "test:notebook": "node scripts/test-notebook.mjs",
     "test:background": "node scripts/test-background.mjs",
