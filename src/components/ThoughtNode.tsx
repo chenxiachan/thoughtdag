@@ -42,6 +42,13 @@ import MentionSurface from './ui/NodeMention';
 import { useMentions } from '../lib/mentions';
 import { isViewerMode } from '../lib/viewer';
 
+// Evict text in blocks. A sliding slice(-400) moved the line breaks of
+// every visible line when the next character arrived.
+function streamTail(text: string): string {
+  const start = Math.floor(text.length / 1024) * 1024 - 1024;
+  return start > 0 ? '…' + text.slice(start) : text;
+}
+
 export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   // Actions are stable references: selecting them one by one (instead of a
   // bare useStore() destructure) means this card no longer re-renders on
@@ -157,9 +164,10 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
     useUiStore.getState().setReaderNodeId(anchorMaterialId, { page: data.anchor.page, threadId: id });
   };
 
-  // Sync local edit buffer when the response changes externally (streaming, undo)
+  // A draft only needs settled answers. Mirroring every chunk into state
+  // forced a second render of the card on each stream update.
   const [prevResponse, setPrevResponse] = useState(data.response);
-  if (prevResponse !== data.response) {
+  if (!data.isLoading && prevResponse !== data.response) {
     setPrevResponse(data.response);
     setEditResponseValue(data.response);
   }
@@ -391,18 +399,22 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   );
   // Map layer: the display summary for the ACTIVE version. Long answers wear
   // it instead of raw text; the full answer lives one double-click away.
-  const versionSummary = activeSummary(data);
+  const versionSummary = data.isLoading ? undefined : activeSummary(data);
   // the zoom ladder of the ACTIVE version: the one its answering model selected, else
   // an instant local one from the takeaway and the answer's own sentences (older
   // nodes, failed builds); computed only while the card is folded
-  const storedLadder = data.summaryLadders?.[data.responseIndex] ?? undefined;
-  const versionTopic = activeTopic(data);
-  const localLadder = useLocalLadder((zoomedOut || data.isCollapsed) && !storedLadder, id, data.question, data.response, versionSummary, versionTopic);
+  // Each partial answer has a different cache key. Building ladders for those
+  // fragments made the plaque alternate between the fallback and zoom text
+  // on every chunk, repeatedly moving its bottom edge and its wires.
+  const storedLadder = data.isLoading ? undefined : data.summaryLadders?.[data.responseIndex] ?? undefined;
+  const versionTopic = data.isLoading ? undefined : activeTopic(data);
+  const localLadder = useLocalLadder((zoomedOut || data.isCollapsed) && !storedLadder, id, data.question, data.isLoading ? undefined : data.response, versionSummary, versionTopic);
   const versionLadder = storedLadder ?? localLadder ?? undefined;
-  const plaqueCap = Math.max(COLLAPSED_LAYOUT_HEIGHT + LAYOUT_V_GAP / 2, estimateNodeHeight({ id, data } as ThoughtNodeType));
+  const plaqueMin = COLLAPSED_LAYOUT_HEIGHT + LAYOUT_V_GAP / 2;
+  const plaqueCap = data.isLoading ? plaqueMin : Math.max(plaqueMin, estimateNodeHeight({ id, data } as ThoughtNodeType));
   const plaqueLine = useRef<HTMLDivElement>(null);
   usePlaqueClip(plaqueLine, zoomedOut && !glyphTier && !!versionLadder, plaqueCap, versionLadder);
-  const takeawayType = data.summaryTypes?.[data.responseIndex] ?? undefined;
+  const takeawayType = data.isLoading ? undefined : data.summaryTypes?.[data.responseIndex] ?? undefined;
   const takeawayConfidence = data.summaryTypeConfidences?.[data.responseIndex] ?? undefined;
   const conclusive = data.summaryConclusiveness?.[data.responseIndex] ?? undefined;
   const settled = conclusive !== undefined && conclusive >= CONCLUSIVE_SETTLED;
@@ -434,6 +446,14 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
   const staleRing = isStale && glyphTier ? ' ring-4 ring-amber-400' : '';
   // "Continue last thread" hover: this node is the flight destination
   const isBeacon = useUiStore((s) => s.beaconNodeId === id);
+  const liveAnswer = data.isLoading && !data.restreaming ? data.response : '';
+  const liveReasoning = (!liveAnswer || TOOL_PLACEHOLDER.test(liveAnswer)) ? data.reasoning : undefined;
+  const liveTrace = !liveAnswer ? data.agentTrace : undefined;
+  // A fixed number of lines from the beginning keeps a small card readable
+  // while the answer grows. The work view below still follows the live tail.
+  const preview = data.isLoading && (zoomedOut || data.isCollapsed)
+    ? liveAnswer.slice(0, 180).replace(/[#*`>-]/g, '').trim() || t('node.generatingTitle')
+    : '';
   const showSummaryCard = !!versionSummary && data.response.length > 400 && !data.isLoading && !data.isEditingResponse;
   const questionActive = !zoomedOut && !data.isCollapsed && !((data.isEditing && !panelOwnsEditor) || isAwaitingHuman || isAwaitingAsk);
   const responseActive = !zoomedOut && !data.isCollapsed && !(isHuman || isAwaitingAsk) && !isWaitingUpstream && !data.isLoading && !data.isEditingResponse && !showSummaryCard;
@@ -554,7 +574,14 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
             if (n) rf.setCenter(n.position.x + 260, n.position.y + 120, { zoom: 1, duration: 300 });
           }}
         >
-          {(versionSummary || data.response) ? (
+          {data.isLoading ? (
+            <>
+              <div className="text-lg text-ink-muted leading-snug line-clamp-2 shrink-0">{data.question}</div>
+              <div className="mt-1.5 text-3xl leading-[1.3] h-[3.9em] line-clamp-3 break-words font-medium text-ink" data-stream-preview>
+                {preview}
+              </div>
+            </>
+          ) : (versionSummary || data.response) ? (
             isRoot ? (
               <>
                 <div className="text-2xl font-semibold text-ink leading-snug line-clamp-3 shrink-0">
@@ -832,52 +859,32 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
               <div className="flex flex-col gap-1.5">
                 {data.pendingApprovals.map((req) => <ApprovalCard key={req.id} nodeId={id} request={req} compact />)}
               </div>
-            ) : data.agentTrace && data.agentTrace.length > 0 && (!data.response || data.restreaming) ? (
-              // An agent's steps and, between them, the model's thinking: the
-              // trace alone reads as a tool log; the thinking says what it is
-              // for. Live tail only — the whole text opens on the finished node.
-              <div className="flex flex-col gap-1.5">
-                <AgentTrace entries={data.agentTrace} compact />
-                {data.reasoning && (
-                  <div className="px-3 py-2 bg-wash/70 rounded-xl max-h-[96px] overflow-hidden flex flex-col justify-end" data-node-reasoning-live>
-                    <div className="text-2xs text-ink-faint mb-0.5">💭 {t('node.reasoningLive')}</div>
-                    <div className="text-xs text-ink-faint italic leading-relaxed whitespace-pre-wrap break-words">
-                      {data.reasoning.length > 200 ? '…' + data.reasoning.slice(-200) : data.reasoning}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : data.response && !data.restreaming ? (
-              // Streaming: show the live tail of the response on the canvas.
-              // While the "response" is still a tool's placeholder line
-              // (the answer has not started), the thinking that led to the
-              // tool stays visible beneath it.
-              <div className="flex flex-col gap-1.5">
-                <div className="text-sm text-ink-muted leading-relaxed px-3 py-2.5 bg-surface rounded-xl max-h-[180px] overflow-hidden flex flex-col justify-end whitespace-pre-wrap break-words">
-                  {data.response.length > 400 ? '…' + data.response.slice(-400) : data.response}
-                  <span className="inline-block w-2 h-4 bg-accent animate-pulse rounded-sm" />
-                </div>
-                {data.reasoning && TOOL_PLACEHOLDER.test(data.response) && (
-                  <div className="px-3 py-2 bg-wash/70 rounded-xl max-h-[96px] overflow-hidden flex flex-col justify-end" data-node-reasoning-live>
-                    <div className="text-2xs text-ink-faint mb-0.5">💭 {t('node.reasoningLive')}</div>
-                    <div className="text-xs text-ink-faint italic leading-relaxed whitespace-pre-wrap break-words">
-                      {data.reasoning.length > 200 ? '…' + data.reasoning.slice(-200) : data.reasoning}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : data.reasoning ? (
-              // Reasoning models think before they answer — show the live
-              // tail of the thinking, visually quieter than an answer
-              <div className="px-3 py-2.5 bg-wash/70 rounded-xl max-h-[140px] overflow-hidden flex flex-col justify-end" data-node-reasoning-live>
-                <div className="text-2xs text-ink-faint mb-1">💭 {t('node.reasoningLive')}</div>
-                <div className="text-xs text-ink-faint italic leading-relaxed whitespace-pre-wrap break-words">
-                  {data.reasoning.length > 300 ? '…' + data.reasoning.slice(-300) : data.reasoning}
-                </div>
-              </div>
             ) : (
-              <div className="flex items-center gap-2 text-sm text-ink-muted">
-                <span className="animate-pulse text-accent">●</span> {t('common.thinking')}
+              // Keep the connection handles fixed through waiting, tool activity
+              // and the answer. Approvals above can still use the space they need.
+              <div className="h-[180px] flex flex-col gap-1.5 overflow-y-auto nowheel nopan" data-stream-preview>
+                {liveTrace?.length ? <AgentTrace entries={liveTrace} compact /> : null}
+                {liveAnswer && (
+                  <div className="text-sm text-ink-muted leading-relaxed px-3 py-2.5 bg-surface rounded-xl flex flex-col justify-end overflow-hidden">
+                    <div className="shrink-0 whitespace-pre-wrap break-words">
+                      {streamTail(liveAnswer)}
+                      <span className="inline-block w-2 h-4 bg-accent animate-pulse rounded-sm" />
+                    </div>
+                  </div>
+                )}
+                {liveReasoning && (
+                  <div className="px-3 py-2 bg-wash/70 rounded-xl flex flex-col min-h-16" data-node-reasoning-live>
+                    <div className="text-2xs text-ink-faint mb-0.5">💭 {t('node.reasoningLive')}</div>
+                    <div className="text-xs text-ink-faint italic leading-relaxed flex flex-col justify-end overflow-hidden">
+                      <div className="shrink-0 whitespace-pre-wrap break-words">{streamTail(liveReasoning)}</div>
+                    </div>
+                  </div>
+                )}
+                {!liveAnswer && !liveReasoning && !liveTrace?.length && (
+                  <div className="flex items-center gap-2 text-sm text-ink-muted">
+                    <span className="animate-pulse text-accent">●</span> {t('common.thinking')}
+                  </div>
+                )}
               </div>
             )
           ) : data.isEditingResponse ? (
@@ -1162,7 +1169,11 @@ export default function ThoughtNode({ id, data }: NodeProps<ThoughtNodeType>) {
               {prints.slice(0, 3).map((f) => `${f.op === 'read' ? '📖' : '✏️'} ${f.name}`).join('   ')}{prints.length > 3 ? `   +${prints.length - 3}` : ''}
             </div>
           )}
-          {versionLadder ? (
+          {data.isLoading ? (
+            <div className="text-xs text-ink-muted mt-1.5 leading-relaxed h-[3.25em] line-clamp-2 break-words" data-stream-preview>
+              {preview}
+            </div>
+          ) : versionLadder ? (
             // the same abstract the map plaque shows, at strip size: zooming
             // in from the plaque changes the type, not the words, and the
             // strip fills the 240px the layout keeps for a folded node
