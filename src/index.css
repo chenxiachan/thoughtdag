@@ -724,3 +724,21 @@ body.tdag-connecting, body.tdag-connecting * {
 @media (prefers-reduced-motion: reduce) {
   .tdag-flow-ov { animation: none; display: none; }
 }
+
+/* Edge animation gate. The infinite dashdraw flow on animated edges would
+   otherwise force a composited frame on every display refresh while the
+   canvas is idle, pinning the GPU process. It is paused by default and only
+   plays while the canvas is actively changing (see use-edge-anim-gate). The
+   dashed look comes from stroke-dasharray, so pausing the animation leaves
+   the edge shape and colour unchanged. */
+.react-flow__edge.animated path {
+  animation-play-state: paused;
+}
+.react-flow.edge-anim-on .react-flow__edge.animated path {
+  animation-play-state: running;
+}
+@media (prefers-reduced-motion: reduce) {
+  .react-flow__edge.animated path {
+    animation: none;
+  }
+}
