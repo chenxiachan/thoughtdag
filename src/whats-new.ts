@@ -40,6 +40,17 @@ const DOCS = 'https://chenxiachan.github.io/thoughtdag/docs';
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
     // a quiet release: the 0.5.27 entry stays the announcement, this one is history only
+    version: '0.5.31',
+    date: '2026-12-25',
+    announce: false,
+    lead: {
+      zh: '提问时可以单独选这一问的思考强度：默认、关闭，或模型自己的档位（@realysy 的 PR #113）。方向键可以沿着画布走：上回到对话的上一轮，下沿着对齐的链往下，左右在同级之间切换；模型多时，选择器顶部固定最近选过的三个（PR #116）。长回答、问题和侧栏在应用打开期间记住滚动位置（PR #115）；回答失败时，卡片和侧栏会写明原因（PR #117）；判断模型可以接阿里云百炼的业务空间（PR #119；以上来自 @mcardZH）。Windows 上用 npm 装的本机 Agent 能正常启动，对话地图也能读到 Codex 会话的标题（@ymt200120 的 PR #112、#121）。画布在 Harness 0.3 里又能找到模型了（@GiracleXua 的 PR #129）。Agent 节点答完后显示最终回答，不再停在开头那句进度说明，Agent 输出里的文字也不会再偶尔乱码（@wangfulin007 的 PR #134）；生成过程中卡片和连线不再跳动（@wangfulin007 的 PR #133）；画布空闲时引用连线停止流动，显卡不再空转（@biyyl234 的 PR #124）。本机代理只接受发往本机地址的请求。',
+      en: "Each ask can set how much the model thinks: default, off, or one of the model's own levels (PR #113 by @realysy). Arrow keys walk the canvas: up to the previous turn, down along the aligned chain, left and right through siblings; with many models, the picker keeps the last three you picked at the top (PR #116). Long answers, questions and the side panel keep their scroll position while the app is open (PR #115), a failed answer says why on the card and in the side panel (PR #117), and the decision model can use an Alibaba Bailian workspace (PR #119; all by @mcardZH). On Windows, agents installed with npm start, and the session atlas reads Codex session titles (PRs #112 and #121 by @ymt200120). In Harness 0.3 the canvas finds its models again (PR #129 by @GiracleXua). An agent node ends on its final answer instead of its opening progress note, and characters in agent output no longer come out garbled now and then (PR #134 by @wangfulin007); cards and wires hold still while an answer streams (PR #133 by @wangfulin007); reference edges stop flowing on an idle canvas, so the GPU rests (PR #124 by @biyyl234). The local proxy only accepts requests addressed to this machine.",
+    },
+    items: [],
+  },
+  {
+    // a quiet release: the 0.5.27 entry stays the announcement, this one is history only
     version: '0.5.30',
     date: '2026-12-03',
     announce: false,
