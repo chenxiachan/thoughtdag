@@ -163,7 +163,7 @@ function createCodexRuntime({ log } = {}) {
 
   // A turn can have several messages. Deltas carry an item ID, but the
   // phase may be supplied only on the started or completed item.
-  const isFinal = (phase) => phase === 'final_answer' || phase === 'finalAnswer';
+  const isFinal = (phase) => phase === 'final_answer';
   function message(run, id) {
     if (!run.messages.has(id)) run.messages.set(id, { text: '' });
     run.last = run.messages.get(id);
@@ -176,39 +176,18 @@ function createCodexRuntime({ log } = {}) {
     if (item.phase) msg.phase = item.phase;
     if (typeof item.text === 'string' && item.text.trim()) msg.text = item.text;
     if (complete) msg.complete = true;
-    // Keep the item itself so later deltas or a saved snapshot can fill it.
+    // Keep the item itself so later deltas or the turn snapshot can fill it.
     if (isFinal(msg.phase)) run.answer = msg;
     else if (run.answer === msg) run.answer = null;
   }
 
-  // A turn/completed notification may omit its items. Only recover from
-  // this exact completed turn, never from a neighbouring turn on resume.
-  async function savedTurn({ threadId, turnId }) {
-    if (!turnId || !proc) return null;
-    const matches = (turn) => turn.id === turnId && turn.status === 'completed';
-    try {
-      const page = await send('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' }, THREAD_QUERY_MS);
-      return page?.data?.find(matches) ?? null;
-    } catch { /* older servers only have thread/read */ }
-    try {
-      const result = await send('thread/read', { threadId, includeTurns: true }, THREAD_QUERY_MS);
-      if (result?.thread?.id === threadId) return result.thread.turns?.find(matches) ?? null;
-    } catch { /* fall back to this turn's own messages */ }
-    return null;
-  }
-
-  async function finalAnswer(run) {
-    // Legacy models omit phase. A completed, unphased last message still
-    // works without a history read. A note followed by a tool does not.
-    if (run.answer?.complete && run.answer.text.trim()) return run.answer.text;
-    if (!run.answer && run.last?.complete && !run.last.phase && run.last.text.trim()) return run.last.text;
-    const saved = await savedTurn(run);
-    for (const item of saved?.items ?? []) noteItem(run, item, true);
-    const text = run.answer?.text ?? (run.last && !run.last.phase ? run.last.text : '');
-    // The renderer falls back to all streamed text for an empty success,
-    // which could turn a commentary-only run into a successful answer.
-    if (!text.trim()) throw new Error('the turn completed without a final answer');
-    return text;
+  // The answer of a finished turn: the message marked final_answer, else a
+  // legacy unphased last message. Providers do not mark phase consistently
+  // (see MessagePhase in the app-server protocol), so with neither the turn
+  // ends as it did before phases: on its last completed message.
+  function finalAnswer(run) {
+    const text = run.answer?.text || (run.last && !run.last.phase ? run.last.text : '');
+    return text.trim() ? text : run.lastCompleted ?? run.text;
   }
 
   // ── the server speaks: responses, notifications, and its own requests ──
@@ -448,7 +427,7 @@ function createCodexRuntime({ log } = {}) {
           state.backlog = null;
           for (const msg of backlog) dispatch(msg);
           const how = await state.done;
-          const text = how === 'end' ? await finalAnswer(state) : state.lastCompleted ?? state.text;
+          const text = how === 'end' ? finalAnswer(state) : state.lastCompleted ?? state.text;
           const ran = await turnEffortOf(thread.path);
           if (ran) state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: 'codex', id: model, name: model } : null, cwd, effort: ran });
           if (before) {

@@ -165,8 +165,9 @@ function createClaudeRuntime({ log } = {}) {
           let buf = '';
           const finished = new Promise((resolve) => {
             const done = (how) => { if (state.ended) return; state.ended = true; resolve(how); };
-            proc.stdout.on('data', (d) => {
-              buf += d.toString();
+            // decode as a stream: a character split across two chunks stays whole
+            proc.stdout.setEncoding('utf8').on('data', (d) => {
+              buf += d;
               let i;
               while ((i = buf.indexOf('\n')) >= 0) {
                 const line = buf.slice(0, i); buf = buf.slice(i + 1);

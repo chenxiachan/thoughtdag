@@ -48,7 +48,8 @@ class PiProcess {
     const extra = (process.env.TD_PI_EXTRA_EXTENSIONS || '').split(':').filter(Boolean).flatMap((e) => ['-e', e]);
     const args = ['--mode', 'rpc', ...(opts.noSession ? ['--no-session'] : ['-e', GUARD, ...extra])];
     this.proc = spawnAgent(bin, args, { cwd, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
-    this.proc.stdout.on('data', (d) => this.feed(d.toString()));
+    // decode as a stream: a character split across two chunks stays whole
+    this.proc.stdout.setEncoding('utf8').on('data', (d) => this.feed(d));
     this.proc.stderr.on('data', (d) => this.log('[pi stderr] ' + d.toString().trim().slice(0, 400)));
     this.proc.on('error', (e) => { this.log('[pi] spawn error: ' + e.message); this.die('spawn error: ' + e.message); });
     this.proc.on('exit', (code, signal) => this.die(`pi exited (${signal || code})`));
