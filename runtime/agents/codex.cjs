@@ -87,7 +87,7 @@ function createCodexRuntime({ log } = {}) {
   const die = (reason) => {
     for (const p of pending.values()) p({ error: { message: reason } });
     pending.clear();
-    for (const r of runs.values()) { r.emit({ type: 'run_error', message: reason }); r.end('exit'); }
+    for (const r of runs.values()) if (!r.ended) { r.emit({ type: 'run_error', message: reason }); r.end('exit'); }
     proc = null; ready = null;
   };
 
@@ -114,9 +114,9 @@ function createCodexRuntime({ log } = {}) {
     const child = spawnAgent(b, ['app-server'], { env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     proc = child;
     buf = '';
-    child.stdout.on('data', (d) => {
+    child.stdout.setEncoding('utf8').on('data', (d) => {
       if (proc !== child) return;
-      buf += d.toString();
+      buf += d;
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i); buf = buf.slice(i + 1);
@@ -129,7 +129,8 @@ function createCodexRuntime({ log } = {}) {
     const onFailure = (reason) => { if (proc === child) die(reason); };
     child.on('error', (e) => onFailure('spawn error: ' + e.message));
     child.stdin.on('error', (e) => { if (proc === child) stopServer('codex stdin closed: ' + e.message); });
-    child.on('exit', (code, signal) => onFailure(`codex exited (${signal || code})`));
+    // Drain the last notifications from stdout before failing outstanding runs.
+    child.on('close', (code, signal) => onFailure(`codex exited (${signal || code})`));
     await send('initialize', { clientInfo: { name: 'thoughtdag', title: 'ThoughtDAG', version: '0.5.0' }, capabilities: null });
     if (proc !== child || !write({ jsonrpc: '2.0', method: 'initialized', params: {} })) throw new Error('codex stdin closed');
   }
@@ -160,38 +161,100 @@ function createCodexRuntime({ log } = {}) {
 
   const runOf = (threadId) => { const id = byThread.get(threadId); return id ? runs.get(id) : undefined; };
 
+  // A turn can have several messages. Deltas carry an item ID, but the
+  // phase may be supplied only on the started or completed item.
+  const isFinal = (phase) => phase === 'final_answer' || phase === 'finalAnswer';
+  function message(run, id) {
+    if (!run.messages.has(id)) run.messages.set(id, { text: '' });
+    run.last = run.messages.get(id);
+    return run.last;
+  }
+
+  function noteItem(run, item, complete) {
+    if (item.type !== 'agentMessage') { run.last = null; return; }
+    const msg = message(run, item.id);
+    if (item.phase) msg.phase = item.phase;
+    if (typeof item.text === 'string' && item.text.trim()) msg.text = item.text;
+    if (complete) msg.complete = true;
+    // Keep the item itself so later deltas or a saved snapshot can fill it.
+    if (isFinal(msg.phase)) run.answer = msg;
+    else if (run.answer === msg) run.answer = null;
+  }
+
+  // A turn/completed notification may omit its items. Only recover from
+  // this exact completed turn, never from a neighbouring turn on resume.
+  async function savedTurn({ threadId, turnId }) {
+    if (!turnId || !proc) return null;
+    const matches = (turn) => turn.id === turnId && turn.status === 'completed';
+    try {
+      const page = await send('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' }, THREAD_QUERY_MS);
+      return page?.data?.find(matches) ?? null;
+    } catch { /* older servers only have thread/read */ }
+    try {
+      const result = await send('thread/read', { threadId, includeTurns: true }, THREAD_QUERY_MS);
+      if (result?.thread?.id === threadId) return result.thread.turns?.find(matches) ?? null;
+    } catch { /* fall back to this turn's own messages */ }
+    return null;
+  }
+
+  async function finalAnswer(run) {
+    // Legacy models omit phase. A completed, unphased last message still
+    // works without a history read. A note followed by a tool does not.
+    if (run.answer?.complete && run.answer.text.trim()) return run.answer.text;
+    if (!run.answer && run.last?.complete && !run.last.phase && run.last.text.trim()) return run.last.text;
+    const saved = await savedTurn(run);
+    for (const item of saved?.items ?? []) noteItem(run, item, true);
+    const text = run.answer?.text ?? (run.last && !run.last.phase ? run.last.text : '');
+    // The renderer falls back to all streamed text for an empty success,
+    // which could turn a commentary-only run into a successful answer.
+    if (!text.trim()) throw new Error('the turn completed without a final answer');
+    return text;
+  }
+
   // ── the server speaks: responses, notifications, and its own requests ──
   function dispatch(msg) {
     lastUse = Date.now();
     if (msg.id !== undefined && msg.method === undefined) { const p = pending.get(msg.id); if (p) { pending.delete(msg.id); p(msg); } return; }
     const params = msg.params ?? {};
     const run = runOf(params.threadId);
+    // Approvals can block turn/start itself. Only queue notifications.
     if (msg.id !== undefined && msg.method) { serverRequest(msg, run); return; }
-    if (!run) return;
+    if (!run || run.ended) return;
+    // turn/start and the first notifications can share a stdout chunk.
+    if (run.backlog) { run.backlog.push(msg); return; }
+    const turnId = params.turnId ?? params.turn?.id;
+    if (!run.turnId || (turnId && run.turnId !== turnId)) return;
     switch (msg.method) {
-      case 'item/agentMessage/delta':
-        run.text += String(params.delta ?? '');
-        run.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: String(params.delta ?? '') } });
+      case 'item/agentMessage/delta': {
+        const delta = String(params.delta ?? '');
+        // Preserve the interrupted-run fallback until an item completes.
+        if (run.lastCompleted == null) run.text += delta;
+        message(run, params.itemId).text += delta;
+        run.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
         break;
+      }
       case 'item/reasoning/textDelta':
       case 'item/reasoning/summaryTextDelta':
         run.emit({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: String(params.delta ?? '') } });
         break;
       case 'item/started': {
         const it = params.item ?? {};
+        noteItem(run, it, false);
         const t = toolOf(it);
         if (t) run.emit({ type: 'tool_execution_start', toolCallId: it.id, toolName: t.name, args: t.args });
         break;
       }
       case 'item/completed': {
         const it = params.item ?? {};
-        if (it.type === 'agentMessage' && typeof it.text === 'string') run.final = it.text;
+        if (it.type === 'agentMessage' && typeof it.text === 'string') run.lastCompleted = it.text;
+        noteItem(run, it, true);
         const t = toolOf(it);
         if (t) run.emit({ type: 'tool_execution_end', toolCallId: it.id, toolName: t.name, result: t.result, isError: t.isError });
         break;
       }
       case 'turn/completed': {
         const turn = params.turn ?? {};
+        for (const item of turn.items ?? []) noteItem(run, item, true);
         if (turn.status === 'failed') run.emit({ type: 'run_error', message: turn.error?.message ?? 'the turn failed' });
         run.end(turn.status === 'interrupted' ? 'aborted' : turn.status === 'failed' ? 'error' : 'end');
         break;
@@ -345,7 +408,7 @@ function createCodexRuntime({ log } = {}) {
       await ensureServer();
       const runId = randomUUID();
       const emit = (event) => { try { onEvent({ runId, event }); } catch { /* renderer gone */ } };
-      const state = { runId, threadId: null, turnId: null, text: '', final: null, waiting: false, emit, end: null, done: null,
+      const state = { runId, threadId: null, turnId: null, messages: new Map(), text: '', lastCompleted: null, waiting: false, emit, end: null, done: null,
         // what this conversation already allowed for good (see README: `rule`)
         allowRules: new Set(Array.isArray(req.allowRules) ? req.allowRules.filter((s) => typeof s === 'string' && s.startsWith('codex:')) : []) };
       state.done = new Promise((resolve) => { state.end = (how) => { if (state.ended) return; state.ended = true; resolve(how); }; });
@@ -356,7 +419,7 @@ function createCodexRuntime({ log } = {}) {
         const origEmit = state.emit;
         state.emit = (event) => { lastEvent = Date.now(); if (event.type === 'question') state.waiting = true; if (event.type === 'question_answered') state.waiting = false; origEmit(event); };
         const watchdog = setInterval(() => {
-          if (state.waiting || Date.now() - lastEvent < IDLE) return;
+          if (state.ended || state.waiting || Date.now() - lastEvent < IDLE) return;
           state.emit({ type: 'run_error', message: `no activity for ${IDLE >= 60000 ? Math.round(IDLE / 60000) + ' min' : Math.round(IDLE / 1000) + ' s'}; the turn was stopped` });
           if (state.threadId && state.turnId) send('turn/interrupt', { threadId: state.threadId, turnId: state.turnId }).catch(() => {});
           setTimeout(() => state.end('idle'), 5000);
@@ -369,6 +432,7 @@ function createCodexRuntime({ log } = {}) {
           if (req.forkEntryId && resumeId) thread = (await send('thread/fork', { threadId: resumeId, cwd, ...policy, ...(model ? { model } : {}) })).thread;
           else if (resumeId) thread = (await send('thread/resume', { threadId: resumeId, cwd, ...policy, ...(model ? { model } : {}) })).thread;
           else thread = (await send('thread/start', { cwd, ...policy, ...(model ? { model } : {}) })).thread;
+          if (runOf(thread.id)) throw new Error('this thread is already running');
           state.threadId = thread.id;
           byThread.set(thread.id, runId);
           state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: 'codex', id: model, name: model } : null, cwd });
@@ -376,19 +440,25 @@ function createCodexRuntime({ log } = {}) {
           const input = [{ type: 'text', text: String(req.prompt ?? ''), text_elements: [] }];
           for (const img of Array.isArray(req.images) ? req.images : []) if (img && typeof img.data === 'string') input.push({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` });
           const effort = req.effort && model ? effortFor(model, req.effort) : null;
+          state.backlog = [];
           const started = await send('turn/start', { threadId: thread.id, input, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, 60 * 1000);
-          state.turnId = started?.turn?.id ?? null;
+          if (!started?.turn?.id) throw new Error('turn/start returned no turn id');
+          state.turnId = started.turn.id;
+          const backlog = state.backlog;
+          state.backlog = null;
+          for (const msg of backlog) dispatch(msg);
           const how = await state.done;
+          const text = how === 'end' ? await finalAnswer(state) : state.lastCompleted ?? state.text;
           const ran = await turnEffortOf(thread.path);
           if (ran) state.emit({ type: 'session', sessionId: thread.id, sessionFile: thread.path ?? null, model: model ? { provider: 'codex', id: model, name: model } : null, cwd, effort: ran });
           if (before) {
             const after = await snapshotDir(cwd).catch(() => null);
             if (after) { const d = diffSnapshots(before, after); if (d.changed.length || d.added.length || d.removed.length || d.truncated) state.emit({ type: 'fs_changes', ...d }); }
           }
-          state.emit({ type: 'run_end', text: state.final ?? state.text, how });
+          state.emit({ type: 'run_end', text, how });
         } catch (e) {
           state.emit({ type: 'run_error', message: e instanceof Error ? e.message : String(e) });
-          state.emit({ type: 'run_end', text: state.final ?? state.text, how: 'error' });
+          state.emit({ type: 'run_end', text: '', how: 'error' });
         } finally {
           clearInterval(watchdog);
           if (state.threadId) byThread.delete(state.threadId);
