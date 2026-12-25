@@ -11,6 +11,7 @@
     "lint": "eslint .",
     "smoke": "node scripts/smoke.mjs",
     "test:layout": "node scripts/test-layout.mjs",
+    "test:canvas-streaming": "node --test scripts/test-canvas-streaming.mjs",
     "test:backup": "node scripts/test-backup-write.mjs",
     "test:inject-source": "node scripts/test-inject-source.mjs",
     "test:dsh-host-compat": "node scripts/test-dsh-host-compat.mjs",
