@@ -47,7 +47,6 @@ import { instantiateParadigm } from './lib/paradigm';
 import { isContentKind, spawnContentNode, ingestFiles, fetchLinkIntoNode, clipboardTextToMarkdown } from './lib/content';
 import { generateId, isImeComposing } from './utils';
 import { recapToNote, recapCamera } from './lib/recap';
-import { useEdgeAnimGate } from './lib/use-edge-anim-gate';
 import type { Attachment, ThoughtNode as ThoughtNodeType, ThoughtEdge } from './types';
 import { processFile, FILE_INPUT_ACCEPT } from './lib/attachments';
 import { walkUpAncestors, partitionContext, resolveDagArrowNav, type DagArrowDirection } from './lib/graph';
@@ -240,13 +239,8 @@ function Canvas() {
   const materialCount = useStore((s) => s.nodes.reduce((sum, n) =>
     sum + (n.data.attachments?.length ?? 0) + (['note', 'link'].includes(n.data.stepKind ?? '') ? 1 : 0), 0));
   const rfInstance = useRef<ReactFlowInstance<ThoughtNodeType, ThoughtEdge> | null>(null);
-  // Gate the infinite edge flow animations: play while the canvas is active,
-  // pause (and stop producing frames) once interaction settles.
-  const { gateClass, markActive } = useEdgeAnimGate();
+  // reference edges flow only while an answer is generated (see index.css, #123)
   const anyLoading = nodes.some((n) => n.data.isLoading);
-  useEffect(() => {
-    if (anyLoading) markActive();
-  }, [anyLoading, markActive]);
   // Arrival focus, runtime lane: a harvest appends to the LIVE canvas (no
   // remount, so onInit never fires) — consume the one-shot here instead.
   const arrivalFocus = useUiStore((s) => s.arrivalFocusNodeId);
@@ -599,7 +593,6 @@ function Canvas() {
     frameDrag.current = { frameId: frame.id, start: frame.position, members };
   }, []);
   const onNodeDrag: OnNodeDrag<ThoughtNodeType> = useCallback((_e, node) => {
-    markActive();
     const drag = frameDrag.current;
     if (!drag || node.id !== drag.frameId) return;
     const dx = node.position.x - drag.start.x;
@@ -611,7 +604,7 @@ function Canvas() {
         return pos ? { ...n, position: pos } : n;
       }),
     }));
-  }, [markActive]);
+  }, []);
   const onNodeDragStop: OnNodeDrag<ThoughtNodeType> = useCallback(() => {
     frameDrag.current = null;
     useStore.getState().pushHistory();
@@ -657,12 +650,11 @@ function Canvas() {
 
   const onConnect: OnConnect = useCallback(
     (connection) => {
-      markActive();
       if (connection.source && connection.target) {
         addCrossLink(connection.source, connection.target);
       }
     },
-    [addCrossLink, markActive]
+    [addCrossLink]
   );
 
   // Wire-drag must never start a text selection in the cards it crosses
@@ -1171,8 +1163,7 @@ function Canvas() {
         }}
       >
       <ReactFlow
-        className={gateClass}
-        onMove={markActive}
+        className={anyLoading ? 'edge-anim-on' : undefined}
         onInit={(instance) => {
           rfInstance.current = instance;
           recapCamera.current = instance;
