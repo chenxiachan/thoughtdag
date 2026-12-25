@@ -525,6 +525,16 @@ function agentTargetOf(id) {
 // the picker groups every agent-run entry under this key (the SPA's AGENT_PROVIDER)
 const AGENT_GROUP = '__agent__'
 
+/** The host's model catalog. DSH 0.3 moved it from
+ *  sessionController.modelCatalog() to modelController.catalog(); keep both
+ *  spellings so this build works before and after that move. */
+async function modelCatalog(ctx) {
+  const controller = typeof ctx.get === 'function' ? ctx.get('modelController') : undefined
+  if (typeof controller?.catalog === 'function') return controller.catalog()
+  if (typeof ctx.sessionController?.modelCatalog === 'function') return ctx.sessionController.modelCatalog()
+  throw new Error('this DSH version exposes no model catalog')
+}
+
 /** Which of a provider's models take images: the adapter's declared input
  *  modalities; a name that says "vision" only when the adapter says nothing. */
 async function visionIdsOf(ctx, providerId, catalogModels) {
@@ -538,7 +548,7 @@ async function visionIdsOf(ctx, providerId, catalogModels) {
 }
 
 async function modelsPayload(ctx, ownProviders = []) {
-  const cat = await ctx.sessionController.modelCatalog()
+  const cat = await modelCatalog(ctx)
   // the harness itself, as an entry: the agent loop with tools, not a bare model
   // the harness's agent loop with tools, once per model it can run on —
   // grouped with the other agent runtimes; the bare models follow by provider
@@ -1057,6 +1067,28 @@ function installApprovalAnswerer(ctx) {
 const CANVAS_PRESETS = { auto: 'auto', allow: 'danger-full-access' }
 let permissionPresets = null
 
+/** The preset names the host currently offers. DSH 0.3 exposes choices as
+ *  catalog().options; older hosts carried a plain `names` array. */
+function permissionPresetNames(presets) {
+  if (Array.isArray(presets?.names)) return presets.names
+  if (typeof presets?.catalog === 'function') {
+    const options = presets.catalog()?.options
+    if (Array.isArray(options)) return options.map(option => option?.value).filter(value => typeof value === 'string')
+  }
+  return []
+}
+
+/** Switch a session to one preset. DSH 0.3's set() owns the approval policy;
+ *  older hosts took an apply() callback that received it. */
+function applyPermissionPreset(ctx, agent, presets, session, name) {
+  if (typeof presets?.set === 'function') { presets.set(session, name); return }
+  if (typeof presets?.apply === 'function') {
+    presets.apply(session, name, (policy) => ctx.approval.setPolicy(agent, policy))
+    return
+  }
+  throw new Error('permission presets service has no setter')
+}
+
 /** Apply the canvas's mode to one turn; returns the undo, or null. */
 function canvasPermission(ctx, agent, mode, emit) {
   const want = CANVAS_PRESETS[mode]
@@ -1066,12 +1098,12 @@ function canvasPermission(ctx, agent, mode, emit) {
   const report = (applied, reason) => emit({ permission: { mode, applied, ...(reason ? { reason } : {}) } })
   if (!presets || !session) { report(false, 'unavailable'); return null }
   try {
-    if (!presets.names.includes(want)) { report(false, 'unavailable'); return null }
+    if (!permissionPresetNames(presets).includes(want)) { report(false, 'unavailable'); return null }
     const before = presets.current(session)
     if (before === want) { report(true); return null }
     // a hand-tuned mix of sandbox and approval has no preset to come back to
     if (before === 'custom') { report(false, 'custom'); return null }
-    const set = (name) => presets.apply(session, name, (policy) => ctx.approval.setPolicy(agent, policy))
+    const set = (name) => applyPermissionPreset(ctx, agent, presets, session, name)
     set(want)
     report(true)
     return () => { try { if (presets.current(session) === want) set(before) } catch { /* the session closed */ } }
@@ -1258,7 +1290,7 @@ async function runAgentTurn(ctx, body, emit, isClosed, { answerApprovals = true 
 
 /** A vision-capable model id ("provider/model") from the catalog, or null. */
 async function visionModel(ctx) {
-  const cat = await ctx.sessionController.modelCatalog()
+  const cat = await modelCatalog(ctx)
   for (const g of cat.groups ?? []) for (const m of g.models ?? []) if (/vision/i.test(m.id) || /vision/i.test(m.name ?? '')) return { provider: g.id, model: m.id }
   return null
 }
@@ -1601,7 +1633,7 @@ export async function apply(ctx, config) {
       // which of the canvas's permission modes this host can honour for its own agent
       if (path === '/permission-modes' && req.method === 'GET') {
         let names = []
-        try { names = permissionPresets ? [...permissionPresets.names] : [] } catch { /* the service went away */ }
+        try { names = permissionPresets ? permissionPresetNames(permissionPresets) : [] } catch { /* the service went away */ }
         return sendJson(res, 200, { auto: names.includes(CANVAS_PRESETS.auto), allow: names.includes(CANVAS_PRESETS.allow) })
       }
       const approvalRoute = /^\/approvals\/([^/]+)$/.exec(path)
