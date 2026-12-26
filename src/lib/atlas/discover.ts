@@ -126,19 +126,40 @@ function cardFromHead(rootKey: string, rel: string, head: string, mtime: number,
   return { runner: 'claude-code', rootKey, rel, sessionId: id, cwd: marker?.cwd ?? null, title, mtime, size };
 }
 
+/** Codex can inject the workspace instructions with or without a directory. */
+export const isCodexInstruction = (text: string): boolean =>
+  /^# AGENTS\.md instructions(?:[ \t]+for\b|[ \t]*(?:\r?\n|$))/.test(text.trimStart());
+
+function codexPromptTitle(input: string): string | null {
+  let text = input.trim();
+  if (/^# (?:Files mentioned by the user|Context from my IDE):/i.test(text)) {
+    text = text.split(/^## My request(?: for Codex)?:/im)[1]?.trim() ?? '';
+  }
+  if (!text || text.startsWith('<') || isCodexInstruction(text)) return null;
+  return text.split(/\r?\n/, 1)[0].slice(0, 80);
+}
+
 /** First human-authored user text in the head, clipped to a card title. */
 function firstUserLine(head: string): string | null {
   for (const raw of head.split('\n')) {
-    if (!raw.includes('"user"')) continue;
+    if (!raw.includes('"user"') && !raw.includes('"user_message"')) continue;
     try {
-      const line = JSON.parse(raw) as { type?: string; payload?: { type?: string; role?: string; content?: Array<{ type?: string; text?: string }> }; message?: { role?: string; content?: unknown } };
-      let text: string | null = null;
-      if (line.type === 'user' && typeof line.message?.content === 'string') text = line.message.content;
-      else if (line.type === 'response_item' && line.payload?.type === 'message' && line.payload.role === 'user') {
-        text = (line.payload.content ?? []).find((p) => p.type === 'input_text' && p.text)?.text ?? null;
-      }
-      if (text && text.trim() && !text.startsWith('<') && !text.startsWith('# AGENTS.md instructions for ')) {
-        return text.trim().split('\n')[0].slice(0, 80);
+      const line = JSON.parse(raw) as { type?: string; payload?: { type?: string; role?: string; message?: string; content?: Array<{ type?: string; text?: string }> }; message?: { role?: string; content?: unknown } };
+      if (line.type === 'user' && typeof line.message?.content === 'string') {
+        const text = line.message.content;
+        if (text.trim() && !text.startsWith('<') && !text.startsWith('# AGENTS.md instructions for ')) {
+          return text.trim().split('\n')[0].slice(0, 80);
+        }
+      } else if (line.type === 'event_msg' && line.payload?.type === 'user_message' && typeof line.payload.message === 'string') {
+        const title = codexPromptTitle(line.payload.message);
+        if (title) return title;
+      } else if (line.type === 'response_item' && line.payload?.type === 'message' && line.payload.role === 'user') {
+        // A real prompt can follow injected blocks in the very same message.
+        for (const part of line.payload.content ?? []) {
+          if (part?.type !== 'input_text' || typeof part.text !== 'string') continue;
+          const title = codexPromptTitle(part.text);
+          if (title) return title;
+        }
       }
     } catch { /* truncated tail line of the head — fine */ }
   }

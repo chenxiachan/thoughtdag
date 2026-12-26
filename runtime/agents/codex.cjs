@@ -11,6 +11,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const { execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { snapshotDir, diffSnapshots } = require('./fs-diff.cjs');
 
@@ -20,9 +21,40 @@ const THREAD_QUERY_MS = 10 * 1000;
 const { locate, childEnv: envWith, spawnAgent } = require('./where.cjs');
 const EXTRA_HOMES = [path.join(os.homedir(), '.codex', 'bin')];
 
-/** The codex binary and the directories walked to find it (see where.cjs). */
+// The Store app bundles a CLI but may not register a codex.exe alias. Ask
+// Windows for the current user's installation only after the usual lookup
+// misses: its directory changes with every package update.
+async function locateCodex() {
+  const result = await locate('codex', EXTRA_HOMES);
+  if (result.path || os.platform() !== 'win32' || !process.env.SystemRoot) return result;
+  const powershell = path.win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const query = `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop |
+      Select-Object PackageFamilyName, InstallLocation | ConvertTo-Json -Compress`;
+  try {
+    const output = await new Promise((resolve) => {
+      execFile(powershell, ['-NoProfile', '-NonInteractive', '-Command', query],
+        { windowsHide: true, timeout: 4000 }, (err, stdout) => resolve(err ? '' : stdout));
+    });
+    if (!output) return result;
+    const packages = JSON.parse(output);
+    const pkg = (Array.isArray(packages) ? packages : [packages]).find((p) => p?.PackageFamilyName === 'OpenAI.Codex_2p2nqsd0c76g0');
+    if (!pkg || typeof pkg.InstallLocation !== 'string' || !/^[a-z]:\\/i.test(pkg.InstallLocation)) return result;
+    const dir = path.win32.join(pkg.InstallLocation, 'app', 'resources');
+    const exe = path.win32.join(dir, 'codex.exe');
+    result.searched.push(dir);
+    if ((await fsp.stat(exe)).isFile()) result.path = exe;
+  } catch { /* AppX discovery is optional; a missing CLI stays retryable. */ }
+  return result;
+}
+
+// Share in-flight lookups and successful results. A miss is retried on
+// the next request, without repeating the query to report searched paths.
 let located = null;
-const findCodex = () => (located ??= locate('codex', EXTRA_HOMES));
+const findCodex = () => (located ??= locateCodex().then((result) => {
+  if (!result.path) located = null;
+  return result;
+}));
 const childEnv = () => envWith(EXTRA_HOMES);
 
 /** The guard file the canvas writes per working directory, as Codex policy:
@@ -54,13 +86,7 @@ function createCodexRuntime({ log } = {}) {
   const runs = new Map();     // runId → run state
   const byThread = new Map(); // threadId → runId
   const serverAsks = new Map(); // question id → { rpcId, respond(answer) }
-  let binPromise = null;
-  const bin = () => {
-    if (!binPromise) binPromise = findCodex().then((r) => { if (!r.path) { located = null; binPromise = null; } return r.path; });
-    return binPromise;
-  };
-  /** Where the lookup walked, for the picker's "not found" note. */
-  const searched = async () => (await findCodex()).searched;
+  const bin = async () => (await findCodex()).path;
 
   const write = (obj) => { try { proc.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; } };
   const send = (method, params, timeoutMs = RESPONSE_MS) => new Promise((resolve, reject) => {
@@ -357,8 +383,24 @@ function createCodexRuntime({ log } = {}) {
 
     async listThreads() {
       await ensureServer();
-      const result = await send('thread/list', { limit: 200 }, THREAD_QUERY_MS);
-      return Array.isArray(result?.data) ? result.data : null;
+      // Older rollouts are still visible in the atlas. Follow their names
+      // within the original time budget, keeping already loaded pages.
+      const deadline = Date.now() + THREAD_QUERY_MS;
+      const first = await send('thread/list', { limit: 200 }, THREAD_QUERY_MS);
+      if (!Array.isArray(first?.data)) return null;
+      const rows = first.data;
+      const seen = new Set();
+      let cursor = first.nextCursor;
+      while (!stopped && rows.length && cursor && !seen.has(cursor)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        seen.add(cursor);
+        const page = await send('thread/list', { limit: 200, cursor }, remaining).catch(() => null);
+        if (!Array.isArray(page?.data) || !page.data.length) break;
+        rows.push(...page.data);
+        cursor = page.nextCursor;
+      }
+      return rows;
     },
 
     async readThread(threadId) {
@@ -368,8 +410,8 @@ function createCodexRuntime({ log } = {}) {
     },
 
     async models() {
-      const b = await bin();
-      if (!b) return { installed: false, models: [], default: null, searched: await searched() };
+      const { path: b, searched } = await findCodex();
+      if (!b) return { installed: false, models: [], default: null, searched };
       await ensureServer();
       const r = await send('model/list', {});
       noteEfforts(r);
