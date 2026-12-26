@@ -4,9 +4,9 @@ import MemoryPage from './ui/MemoryPage';
 import { whyBridge } from '../lib/why-bridge';
 import { createPortal } from 'react-dom';
 import { AppWindow, Archive, ArrowDownUp, Link2, Folder, FolderOpen, Loader2, Plug, RefreshCw, RotateCcw, Search, Square, SquareCheckBig, SquareTerminal, Import, Trash2, X, Inbox } from 'lucide-react';
-import { scanSessions, groupByCwd, disabledRoots, setRootDisabled, type SessionCard, type AtlasGroup } from '../lib/atlas/discover';
+import { scanSessions, groupByCwd, disabledRoots, setRootDisabled, isCodexInstruction, type SessionCard, type AtlasGroup } from '../lib/atlas/discover';
 import { diffAgainstWatermark, markSeen, markAllSeen, changeKeyOf, type CardChange } from '../lib/atlas/watermark';
-import { useProjects, switchProject, setProjectArchived, subscribedSessionIds } from '../store/projects';
+import { useProjects, switchProject, setProjectArchived, subscribedSessionIds, type ProjectMeta } from '../store/projects';
 import { useT, t as ti, fmt } from '../i18n';
 import { withSubagents } from '../lib/atlas/subagents';
 import { toast } from '../lib/ui-store';
@@ -210,7 +210,7 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
       // when the scan found Codex sessions: asking starts the app-server.
       if (scanned.some((c) => c.runner === 'codex')) void window.desktopSessions?.codexThreads?.().then((threads) => {
         if (!threads) return;
-        setThreadNames(new Map(threads.filter((t) => t.name && t.sessionId).map((t) => [t.sessionId, t.name!])));
+        setThreadNames(new Map(threads.filter((t) => t.name?.trim() && (t.sessionId || t.id)).map((t) => [t.sessionId || t.id, t.name!])));
         setThreadForks(new Map(threads.filter((t) => t.forkedFromId && t.sessionId).map((t) => [t.sessionId, t.forkedFromId!])));
       }).catch(() => {});
       // twin-badge arrival: land on the folder that holds the session
@@ -243,7 +243,14 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
   // REAL thread name when the store lends one, the parsed title
   // otherwise. Search or sort on a different string than the one on
   // screen reads as a broken atlas.
-  const displayTitle = useCallback((c: SessionCard): string => threadNames.get(c.sessionId) ?? c.title, [threadNames]);
+  const displayTitle = useCallback((c: SessionCard): string =>
+    c.runner === 'codex' ? threadNames.get(c.sessionId) ?? c.title : c.title, [threadNames]);
+
+  // Repair legacy placeholder labels in the atlas only. Never rename a saved canvas.
+  const codexTitles = useMemo(() => new Map((cards ?? []).filter((c) => c.runner === 'codex')
+    .map((c) => [c.sessionId, displayTitle(c)])), [cards, displayTitle]);
+  const canvasName = (p: ProjectMeta) => p.sourceSession?.runner === 'codex' && isCodexInstruction(p.name)
+    ? codexTitles.get(p.sourceSession.sessionId) ?? threadNames.get(p.sourceSession.sessionId) ?? p.name : p.name;
 
   // filters shape the whole atlas: folder counts follow them too
   const visible = useMemo(() => (cards ?? []).filter((c) =>
@@ -272,6 +279,17 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
     setChanges((m) => { const n = new Map(m); n.delete(changeKeyOf(card)); return n; });
   };
 
+  // A new mirror should open under the name the user picked. Existing
+  // subscriptions keep their own canvas names when the importer appends.
+  const readMirror = async (card: SessionCard) => {
+    const { streamRunnerConversation } = await import('../lib/adapters');
+    const { shellSessionReader } = await import('../lib/atlas/canonical');
+    const conv = await withSubagents(await streamRunnerConversation(shellSessionReader(card.rootKey, card.rel)), card.rootKey, card.rel, cards);
+    if (conv?.source !== 'codex' || conv.sessionId !== card.sessionId) return conv;
+    const title = threadNames.get(card.sessionId) ?? (isCodexInstruction(conv.title) ? card.title : conv.title);
+    return { ...conv, title };
+  };
+
   const importCard = async (card: SessionCard) => {
     if (busyRel) return;
     setBusyRel(card.rel);
@@ -279,9 +297,8 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
     try {
       // streamed end to end: a session bigger than one V8 string can hold
       // (600MB+ rollouts exist) must never be read whole
-      const { streamRunnerConversation } = await import('../lib/adapters');
-      const { importOrAppendConversation, shellSessionReader } = await import('../lib/atlas/canonical');
-      const conv = await withSubagents(await streamRunnerConversation(shellSessionReader(card.rootKey, card.rel)), card.rootKey, card.rel, cards);
+      const { importOrAppendConversation } = await import('../lib/atlas/canonical');
+      const conv = await readMirror(card);
       const result = await importOrAppendConversation(conv);
       if (!result) throw new Error(ti('handoff.notASession'));
       if (result.kind === 'appended') toast('success', fmt(ti('atlas.appended'), { n: result.turns }), 9000);
@@ -331,16 +348,15 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
     const { confirmDialog } = await import('../lib/ui-store');
     const ok = await confirmDialog({
       title: ti('confirm.recastTitle'),
-      message: fmt(ti('confirm.recast'), { name: twin.name }),
+      message: fmt(ti('confirm.recast'), { name: canvasName(twin) }),
       confirmLabel: ti('confirm.recastTitle'),
       danger: true,
     });
     if (!ok) return;
     setBusyRel(card.rel);
     try {
-      const { streamRunnerConversation } = await import('../lib/adapters');
-      const { importOrAppendConversation, shellSessionReader } = await import('../lib/atlas/canonical');
-      const conv = await withSubagents(await streamRunnerConversation(shellSessionReader(card.rootKey, card.rel)), card.rootKey, card.rel, cards);
+      const { importOrAppendConversation } = await import('../lib/atlas/canonical');
+      const conv = await readMirror(card);
       if (!conv) throw new Error(ti('handoff.notASession'));
       const { deleteProject } = await import('../store/projects');
       await deleteProject(twin.id);
@@ -495,7 +511,7 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
                 {p.sourceSession?.sessionId
                   ? <span className="text-2xs font-mono border border-line rounded px-1 py-px shrink-0 text-ink-faint">{p.sourceSession.runner}</span>
                   : <Inbox size={13} strokeWidth={1.75} className="shrink-0 text-ink-faint" />}
-                <span className="flex-1 truncate text-sm">{p.name}</span>
+                <span className="flex-1 truncate text-sm">{canvasName(p)}</span>
               </button>
             ))}
             <div className="border-t border-line mt-2 pt-2 px-4 py-1 text-2xs uppercase tracking-wide text-ink-faint">{t('atlas.folders')}</div>
@@ -550,7 +566,7 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
                   <div key={p.id} className="group flex items-center flex-wrap gap-2 border border-line rounded-xl px-4 py-3 hover:bg-wash transition-colors cursor-pointer"
                     onClick={() => { onClose(); void switchProject(p.id).then(onSwitched); }}>
                     <div className="flex-1 min-w-0">
-                      <div className="text-sm text-ink font-medium truncate">{p.name}</div>
+                      <div className="text-sm text-ink font-medium truncate">{canvasName(p)}</div>
                       <div className="text-2xs text-ink-faint mt-0.5 flex items-center gap-1.5">
                         <span>{dateLabel(p.updatedAt)}</span>
                         {!!p.sourceSession?.sessionId && <span className="font-mono border border-line rounded px-1 py-px">{p.sourceSession.runner}</span>}
@@ -596,7 +612,7 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
                           data-atlas-archived-item
                         >
                           <div className="text-sm text-ink truncate flex items-center gap-1.5">
-                            <span className="truncate">{p.name}</span>
+                            <span className="truncate">{canvasName(p)}</span>
                             {!!p.sourceSession?.sessionId && <span className="text-2xs font-mono border border-line rounded px-1 py-px shrink-0 text-ink-faint">{p.sourceSession.runner}</span>}
                           </div>
                           <div className="text-2xs text-ink-faint mt-0.5">{dateLabel(p.updatedAt)}</div>
@@ -696,7 +712,7 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
                           ) : (() => {
                             const home = canvasOf(card.sessionId);
                             return home ? (
-                              <span className="text-2xs text-ink-faint border border-line rounded px-1 py-px shrink-0" title={home.name} data-atlas-badge="canvas">{t('atlas.onCanvas')}</span>
+                              <span className="text-2xs text-ink-faint border border-line rounded px-1 py-px shrink-0" title={canvasName(home)} data-atlas-badge="canvas">{t('atlas.onCanvas')}</span>
                             ) : null;
                           })()}
                         </div>
@@ -834,7 +850,7 @@ export default function SessionAtlas({ onClose, onSwitched, focusSessionId, init
                     })();
                   }}
                 >
-                  {p.name}
+                  {canvasName(p)}
                 </button>
               ))}
             </div>
