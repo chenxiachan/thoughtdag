@@ -28,7 +28,7 @@ async function writeMaterials(cwd, files) {
   const dir = path.join(cwd, '.thoughtdag', 'materials');
   await fsp.mkdir(dir, { recursive: true });
   const written = [];
-  for (const f of files.slice(0, 40)) {
+  for (const f of files.slice(0, 80)) {
     const name = String(f?.name ?? '').replace(/[/\\:*?"<>|]/g, '_').slice(0, 120);
     if (!name || typeof f.content !== 'string') continue;
     const target = path.join(dir, name);
